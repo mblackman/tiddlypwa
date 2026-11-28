@@ -21,6 +21,13 @@ Formatted with `deno fmt`.
 		{ name: 'ecLevel', default: 'M' },
 	];
 
+	/**
+	 * Renders a QR code SVG string for the given text.
+	 * @param {string} text - Content to encode in the QR code.
+	 * @param {string} [margin] - Quiet zone margin in modules (parsed as base-10 integer, default 4).
+	 * @param {string} [ecLevel] - Error correction level ('L', 'M', 'Q', or 'H'; default 'M').
+	 * @returns {string} SVG markup or an error HTML snippet.
+	 */
 	exports.run = function (text, margin, ecLevel) {
 		if (!text) return '';
 		try {

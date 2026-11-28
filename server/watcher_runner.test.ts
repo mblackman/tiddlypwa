@@ -639,7 +639,7 @@ Deno.test('P1-7 & P2-5: parseXml exposes guid/description aliases, safeHostFetch
 			</channel>
 		</rss>
 	`;
-	const parsed: any = parseXml(rss);
+	const parsed = parseXml(rss) as { feedTitle: string; items: Array<Record<string, unknown>> };
 	assertEquals(parsed.items[0].id, 'guid-1');
 	assertEquals(parsed.items[0].guid, 'guid-1');
 	assertEquals(parsed.items[0].summary, 'Summary body');

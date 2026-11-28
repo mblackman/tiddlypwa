@@ -1,6 +1,6 @@
 # Development, Build & Operations Guide
 
-This guide covers setting up a local development environment, compiling the standalone TiddlyWiki client bundles, containerizing the sync server, and running a production-hardened deployment.
+This guide covers setting up a local development environment, linting and type-checking, running the unit and Playwright E2E test suites, compiling the standalone TiddlyWiki client bundles, containerizing the sync server, and running a production-hardened deployment.
 
 ---
 
@@ -8,67 +8,73 @@ This guide covers setting up a local development environment, compiling the stan
 
 ### Prerequisites
 
-- **Deno 2.x**: The modern runtime for the server, test suite, and formatting.
-- **Node.js 18+ & npm**: Required only when compiling the TiddlyWiki client HTML bundles (`tiddlywiki.info`).
+- **Deno 2.x**: Runtime for the sync server, unit/integration tests, formatting, linting, type-checking, and TiddlyWiki builds (`npm:tiddlywiki@5.4.1`).
+- **Node.js 22+ & npm**: Required for running the Playwright real-browser E2E test suite (`e2e/`).
 
-### 1.1 Code Formatting & Linting
+### 1.1 Formatting, Linting & Type-Checking
 
-All code in the repository is formatted according to Deno's opinionated rules defined in [`deno.json`](file:///Users/mblackman/workspace/gh/tiddlypwa/deno.json):
-
-```json
-{
-	"fmt": {
-		"useTabs": true,
-		"lineWidth": 120,
-		"singleQuote": true,
-		"proseWrap": "preserve"
-	},
-	"lint": {
-		"rules": {
-			"exclude": ["no-explicit-any"]
-		}
-	}
-}
-```
-
-Format the entire codebase:
+Code formatting, linting, and task definitions live in [`deno.json`](../../deno.json):
 
 ```shell
-deno fmt
+# Format plugins, server, scripts, and tiddlers (excluding CSS)
+deno task fmt
+
+# Verify formatting in CI
+deno fmt --check --ignore='**/*.css' plugins server scripts tiddlers
+
+# Run Deno linter (with no-explicit-any enforced across server/, scripts/, and plugins/)
+deno task lint
+
+# Type-check server/ and scripts/ TypeScript modules
+deno task check
 ```
 
-Check formatting and lint rules in CI:
+### 1.2 Unit & Integration Test Suite
+
+Run all Deno unit and integration tests across `server/` and `plugins/` (testing delta sync, OCC conflict simulation, `node:sqlite` WAL/migrations, Web Push RFC 8291/8292, sandboxed watchers, scheduler, biometric crypto, encoding, and Service Worker behavior):
 
 ```shell
-deno fmt --check
-deno lint
+deno task test
 ```
 
-### 1.2 Automated Test Suite
+(`deno test -A server/ plugins/`)
 
-The server test suite ([`server/app.test.ts`](file:///Users/mblackman/workspace/gh/tiddlypwa/server/app.test.ts)) tests delta sync, multi-tenant isolation, large blob storage, and SQLite schema migrations:
+### 1.3 Playwright E2E Test Suite (`e2e/`)
+
+The `e2e/` suite runs real Chromium against a live local Deno server (`server/run.ts`) with a real Service Worker, real IndexedDB, and real WebCrypto AES-GCM encryption (see [`e2e/README.md`](../../e2e/README.md) for full details).
+
+One-time setup:
 
 ```shell
-deno test
+npm --prefix e2e ci
+npm --prefix e2e exec -- playwright install chromium
+# On Linux (Ubuntu/Debian), also install OS browser dependencies:
+npm --prefix e2e exec -- playwright install-deps chromium
 ```
 
-Tests run in-memory against a fresh `SQLiteDatastore` instance and execute in under 1 second.
+Running E2E tests:
+
+```shell
+# Run the full Playwright E2E and offline chaos suite
+deno task test:e2e
+
+# Run only the fast @smoke-tagged critical-path tests
+deno task test:e2e:smoke
+```
+
+`e2e/harness/global-setup.ts` automatically verifies that `server/default_app/` is up to date relative to `plugins/`, `themes/`, and `scripts/`, running `deno task build:all` if missing or stale (override with `E2E_SKIP_BUILD=1` or `E2E_FORCE_BUILD=1`).
 
 ---
 
-## 2. Compiling the Standalone Client HTML
+## 2. Compiling the Standalone Client HTML & Default App
 
-TiddlyPWA builds standalone HTML bundles via the TiddlyWiki CLI as configured in [`tiddlywiki.info`](file:///Users/mblackman/workspace/gh/tiddlypwa/tiddlywiki.info):
+TiddlyPWA builds standalone HTML bundles via TiddlyWiki CLI as configured in [`tiddlywiki.info`](../../tiddlywiki.info):
 
 ```json
 {
 	"description": "TiddlyPWA",
 	"plugins": ["notebook-mobile"],
-	"themes": [
-		"tiddlywiki/vanilla",
-		"tiddlywiki/snowwhite",
-		"notebook"
-	],
+	"themes": ["tiddlywiki/vanilla", "tiddlywiki/snowwhite", "notebook"],
 	"build": {
 		"index": [
 			"--render",
@@ -89,7 +95,7 @@ TiddlyPWA builds standalone HTML bundles via the TiddlyWiki CLI as configured in
 			"text/plain",
 			"",
 			"publishFilter",
-			"-[tag:[TiddlyPWA Docs]] -[[$:/DefaultTiddlers]]",
+			"-[tag:[TiddlyPWA Docs]] -[[$:/SiteTitle]] -[[$:/SiteSubtitle]] -[[$:/StoryList]]",
 			"--render",
 			"$:/plugins/mblackman/tiddlypwa/sw.js",
 			"app/sw.js",
@@ -100,68 +106,104 @@ TiddlyPWA builds standalone HTML bundles via the TiddlyWiki CLI as configured in
 			"text/plain",
 			"",
 			"bootState",
-			"localonly"
+			"localonly",
+			"--render",
+			"$:/plugins/mblackman/tiddlypwa",
+			"tiddlypwa.json",
+			"text/plain",
+			"$:/core/templates/exporters/JsonFile",
+			"exportFilter",
+			"[[$:/plugins/mblackman/tiddlypwa]]",
+			"--render",
+			"$:/plugins/mblackman/web-app-manifest",
+			"web-app-manifest.json",
+			"text/plain",
+			"$:/core/templates/exporters/JsonFile",
+			"exportFilter",
+			"[[$:/plugins/mblackman/web-app-manifest]]"
 		]
 	}
 }
 ```
 
-### Build Outputs (`output/`)
-
-1. **`output/index.html`**: Documentation and installer site containing the introductory guides.
-2. **`output/bootstrap.json`**: Initializer declaring `{ "state": "docs" }`.
-3. **`output/app/app.html`**: The clean standalone wiki application stripped of documentation tiddlers.
-4. **`output/app/sw.js`**: The compiled Service Worker bundle.
-5. **`output/app/bootstrap.json`**: Standalone offline configuration declaring `{ "state": "localonly" }`.
-
-### Executing the Build
-
-Assuming the [Paul Rouse Notebook theme](https://github.com/paul-rouse/Notebook) is checked out locally:
+### Build Commands & Outputs
 
 ```shell
-TIDDLYWIKI_THEME_PATH=$HOME/src/github.com/paul-rouse/Notebook/themes \
-TIDDLYWIKI_PLUGIN_PATH=$HOME/src/github.com/paul-rouse/Notebook/plugins \
-npx tiddlywiki@5.4.1 --build
+# 1. Build standalone HTML, SW, bootstrap.json, and plugin JSON exports into output/
+deno task build
+
+# 2. Brotli-compress output/app/{app.html,sw.js} using native node:zlib into server/default_app/
+deno task build:default-app
+
+# Or run both in sequence:
+deno task build:all
 ```
+
+Key outputs:
+
+1. **`output/index.html` & `output/bootstrap.json`**: Documentation/installer site (`{ "state": "docs" }`).
+2. **`output/app/app.html`, `output/app/sw.js`, `output/app/bootstrap.json`**: Clean standalone wiki application (`{ "state": "localonly" }`).
+3. **`output/tiddlypwa.json` & `output/web-app-manifest.json`**: Exported plugin bundles.
+4. **`server/default_app/{app.html,sw.js}.{br,meta.json}`**: Pre-compressed Brotli (quality 8 via `node:zlib` in [`scripts/build_default_app.ts`](../../scripts/build_default_app.ts)) default app assets served automatically for wikis without custom overrides.
 
 ---
 
 ## 3. Containerization Architecture
 
-The production Docker container is defined in [`Dockerfile`](file:///Users/mblackman/workspace/gh/tiddlypwa/Dockerfile) and automated via [`docker-entrypoint.sh`](file:///Users/mblackman/workspace/gh/tiddlypwa/docker-entrypoint.sh).
+The production Docker container is defined in [`Dockerfile`](../../Dockerfile) and automated via [`docker-entrypoint.sh`](../../docker-entrypoint.sh).
 
-### 3.1 Dockerfile Design
+### 3.1 Two-Stage Dockerfile Design
 
-- **Base Image**: `denoland/deno:2.9.7`
-- **Volume Mount**: `/data` (holds the SQLite database file)
-- **Process Supervision**: Uses `tini` as `PID 1` to handle signal propagation (`SIGTERM`) and reap zombie child processes.
-- **Dependency Caching**: Explicitly pre-caches `deno.json`, `deno.lock`, and server entrypoints during the image build step.
+- **Stage 1 (`builder`, `denoland/deno:2.9.7`)**: Runs `deno task build:all` to compile `server/default_app/`.
+- **Stage 2 (Production, `denoland/deno:2.9.7`)**:
+  - Copies `deno.json`, `deno.lock`, `server/`, and built `server/default_app/`.
+  - Pre-caches `server/run.ts`, `server/argon_worker.ts`, and `server/hash-admin-password.ts` with `deno cache --frozen`.
+  - Runs as the non-root `deno` user with `/data` mounted as the writable SQLite volume.
+  - Uses `tini` as `PID 1` for proper `SIGTERM`/`SIGINT` forwarding and zombie reaping.
+  - Declares a built-in `HEALTHCHECK` probing `GET /healthz` (respecting `PORT` and `BASE_PATH`).
 
 ### 3.2 Entrypoint Dispatch (`docker-entrypoint.sh`)
 
 The container entrypoint multiplexes commands:
 
-- **Default (`server/run.ts`)**: Boots the Deno sync server.
-- **Hash Utility (`docker run ... hash`)**: Executes `server/hash-admin-password.ts` to interactively generate admin password salts and hashes.
-- **Deno CLI Passthrough (`docker run ... test / fmt`)**: Delegates directly to the Deno CLI.
+- **Default (`server/run.ts` or flags like `--port 8000`)**: Boots the Deno sync server with `--unstable-worker-options --allow-net --allow-env` and scoped `--allow-read`/`--allow-write` permissions limited to `/app`, `/data`, `/deno-dir`, `DB_PATH`'s parent directory, and `SOCKET`'s parent directory (when configured).
+- **Hash Utility (`docker run ... hash`)**: Executes `server/hash-admin-password.ts` to interactively generate Base64URL admin password salts and hashes.
+- **Deno CLI Passthrough (`docker run ... test / fmt / lint`)**: Delegates directly to the Deno CLI.
 
 ---
 
 ## 4. Production Deployment & Operations
 
-### 4.1 Environment Configuration Reference
+### 4.1 Environment Configuration Reference (`server/run.ts`)
 
-| Environment Variable  | CLI Flag Equivalent | Default Value                                | Description                                             |
-| :-------------------- | :------------------ | :------------------------------------------- | :------------------------------------------------------ |
-| `ADMIN_PASSWORD_HASH` | `--adminpwhash`     | _(Required for admin)_                       | Base64URL encoded Argon2 admin password hash            |
-| `ADMIN_PASSWORD_SALT` | `--adminpwsalt`     | _(Required for admin)_                       | Base64URL encoded Argon2 admin salt                     |
-| `DB_PATH`             | `--db`              | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Absolute or relative filesystem path to SQLite database |
-| `HOST`                | `--host`            | `0.0.0.0`                                    | Network interface to bind to                            |
-| `PORT`                | `--port`            | `8000`                                       | TCP port to listen on                                   |
-| `SOCKET`              | `--socket`          | _(None)_                                     | Filesystem path for Unix Domain Socket binding          |
-| `BASE_PATH`           | `--basepath`        | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath |
+| Environment Variable      | CLI Flag Equivalent   | Default Value                                | Description                                                                                      |
+| :------------------------ | :-------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------- |
+| `ADMIN_PASSWORD_HASH`     | `--adminpwhash`       | _(Required)_                                 | Base64URL Argon2 admin password hash (32 or 64 decoded bytes)                                    |
+| `ADMIN_PASSWORD_SALT`     | `--adminpwsalt`       | _(Required)_                                 | Base64URL Argon2 admin salt (>= 16 decoded bytes)                                                |
+| `DB_PATH`                 | `--db`                | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Filesystem path to the `node:sqlite` WAL database                                                |
+| `HOST`                    | `--host`              | `0.0.0.0`                                    | Network interface to bind to                                                                     |
+| `PORT`                    | `--port`              | `8000`                                       | TCP port to listen on                                                                            |
+| `SOCKET`                  | `--socket`            | _(None)_                                     | Filesystem path for Unix Domain Socket binding                                                   |
+| `BASE_PATH`               | `--basepath`          | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                          |
+| `VAPID_SUBJECT`           | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
+| `SCHEDULER_INTERVAL_MS`   | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
+| `ALLOW_CUSTOM_APP_UPLOAD` | _(Env only)_          | `false`                                      | Set to `true` to enable `op: "uploadapp"`; disabled by default (`403 EFORBIDDEN`)                |
+| `TRUST_PROXY`             | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
+| `MAX_BODY_BYTES`          | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
+| `CORS_ORIGIN`             | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
+| _(CLI only)_              | `--dotenv`            | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                            |
 
-### 4.2 Step-by-Step Production Setup
+### 4.2 Graceful Shutdown & Maintenance
+
+On `SIGTERM` or `SIGINT`, `server/run.ts` executes an orderly shutdown:
+
+1. Stops the background scheduler loop (`scheduler.stop()`).
+2. Aborts all active SSE monitor streams (`app.shutdown()`).
+3. Signals `Deno.serve` to stop accepting new connections and drains in-flight requests (up to 5 seconds).
+4. Runs `PRAGMA wal_checkpoint(TRUNCATE);` and closes SQLite cleanly (`app.db.checkpointAndClose()`).
+5. Removes the Unix socket file if `SOCKET` was configured.
+
+### 4.3 Step-by-Step Production Setup
 
 #### 1. Generate Admin Credentials
 
@@ -190,6 +232,8 @@ services:
       - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}
       - ADMIN_PASSWORD_SALT=${ADMIN_PASSWORD_SALT}
       - DB_PATH=/data/pwa.db
+      - TRUST_PROXY=true
+      - VAPID_SUBJECT=mailto:you@example.com
     volumes:
       - tiddly_data:/data
 
@@ -208,14 +252,16 @@ docker compose up -d
 ## 5. Reverse Proxy Configuration (Nginx & Caddy)
 
 > [!IMPORTANT]
-> TiddlyPWA **requires HTTPS** in production. Modern Web APIs including [WebCrypto](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API), [Service Workers](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API), and the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) are strictly restricted to Secure Contexts (`https://` or `localhost`).
+> TiddlyPWA **requires HTTPS** in production. Modern Web APIs including [WebCrypto](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API), [Service Workers](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API), [WebAuthn](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API), and the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) require a Secure Context (`https://` or loopback `localhost` / `127.0.0.1` / `[::1]`).
+>
+> Only set `TRUST_PROXY=true` when TiddlyPWA is unreachable directly from the internet and sits behind a reverse proxy that overwrites or appends the real client IP in `X-Forwarded-For` (TiddlyPWA reads the rightmost entry of `X-Forwarded-For`, then falls back to `X-Real-IP` and `CF-Connecting-IP`).
 
 ### 5.1 Nginx Reverse Proxy
 
 Key requirements for Nginx:
 
-- **SSE Buffering Disabled**: Must disable proxy buffering on `/tid.dly` to ensure real-time Server-Sent Events stream immediately.
-- **Pass Through Headers**: Forward `Host`, `X-Real-IP`, and `X-Forwarded-For`.
+- **SSE Buffering Disabled**: Disable proxy buffering on `/tid.dly` so real-time Server-Sent Events stream immediately.
+- **Pass Through Headers**: Forward `Host`, `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto`.
 
 ```nginx
 server {

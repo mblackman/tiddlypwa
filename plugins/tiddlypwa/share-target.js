@@ -13,10 +13,16 @@ Licensed under 0BSD, see license.tid.
 	exports.after = ['story'];
 	exports.synchronous = true;
 
+	/**
+	 * Handles incoming Web Share Target query parameters on startup by creating
+	 * a new tiddler, navigating to it, and cleaning the URL query string.
+	 * @returns {void}
+	 */
 	exports.startup = function () {
-		if (typeof window === 'undefined' || !window.location) return;
+		const win = typeof window !== 'undefined' ? window : globalThis;
+		if (!win || !win.location) return;
 
-		const params = new URLSearchParams(window.location.search);
+		const params = new URLSearchParams(win.location.search);
 		if (params.get('share-target') === '1') {
 			const sharedTitle = params.get('title') || '';
 			const sharedText = params.get('text') || '';
@@ -47,8 +53,8 @@ Licensed under 0BSD, see license.tid.
 			story.navigateTiddler(title);
 
 			// Clean up the URL without reloading the page
-			const cleanUrl = window.location.pathname + window.location.hash;
-			window.history.replaceState({}, document.title, cleanUrl);
+			const cleanUrl = win.location.pathname + win.location.hash;
+			win.history.replaceState({}, document.title, cleanUrl);
 		}
 	};
 })();

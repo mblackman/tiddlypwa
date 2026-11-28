@@ -23,6 +23,12 @@ Formatted with `deno fmt`.
 	// Safety net: never hold the UI back for longer than this, whatever happens.
 	const MAX_WAIT_MS = 15000;
 
+	/**
+	 * Waits for the sync adaptor boot gate (or MAX_WAIT_MS timeout) before invoking
+	 * the TiddlyWiki startup callback.
+	 * @param {() => void} callback - TiddlyWiki async startup completion callback.
+	 * @returns {void}
+	 */
 	exports.startup = function (callback) {
 		const gate = $tw.syncadaptor && $tw.syncadaptor.bootGate;
 		if (!gate) return callback();

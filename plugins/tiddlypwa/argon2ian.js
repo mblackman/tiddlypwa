@@ -7,6 +7,7 @@ Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
 /// <reference types="npm:tw5-typed" />
+// deno-lint-ignore-file -- Vendored minified argon2ian WASM worker bundle
 (function () {
 	'use strict';
 

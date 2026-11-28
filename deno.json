@@ -6,7 +6,9 @@
 		"test": "deno test -A server/ plugins/",
 		"test:e2e": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts",
 		"test:e2e:smoke": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --grep @smoke",
-		"fmt": "deno fmt --ignore='**/*.css' plugins server scripts tiddlers"
+		"fmt": "deno fmt --ignore='**/*.css' plugins server scripts tiddlers",
+		"lint": "deno lint server scripts plugins",
+		"check": "deno check server/*.ts scripts/*.ts plugins/tiddlypwa/*.test.ts"
 	},
 	"fmt": {
 		"useTabs": true,
@@ -23,11 +25,6 @@
 		"argon2ian": "https://deno.land/x/argon2ian@2.0.0/src/argon2.ts",
 		"cliffy/prompt/secret": "https://deno.land/x/cliffy@v0.25.7/prompt/secret.ts",
 		"tiddlywiki": "npm:tiddlywiki@5.4.1"
-	},
-	"lint": {
-		"rules": {
-			"exclude": ["no-explicit-any"]
-		}
 	},
 	"unstable": ["worker-options"]
 }

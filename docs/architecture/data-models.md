@@ -2,8 +2,8 @@
 
 TiddlyPWA relies on a dual-layer data architecture:
 
-1. **Server Storage**: Embedded SQLite database operating in `STRICT` mode with multi-tenant isolation.
-2. **Client Storage**: Browser IndexedDB database scoped uniquely to the instance URL path.
+1. **Server Storage**: Embedded `node:sqlite` (`DatabaseSync`) database operating in `STRICT` + WAL mode with multi-tenant isolation (`user_version = 5`).
+2. **Client Storage**: Browser IndexedDB databases scoped uniquely to the instance URL path and Service Worker registration scope.
 
 ---
 
@@ -14,19 +14,31 @@ erDiagram
     WIKIS ||--o{ WIKIFILES : "hosts"
     FILES ||--o{ WIKIFILES : "referenced_by"
     WIKIS ||--o{ TIDDLERS : "contains"
+    WIKIS ||--o{ PUSH_SUBSCRIPTIONS : "subscribes"
+    WIKIS ||--o{ WATCHER_MODULES : "runs"
+    WIKIS ||--o{ PENDING_WATCHER_PATCHES : "stages"
+    WIKIS ||--o{ SCHEDULED_NOTIFICATIONS : "schedules"
+
+    SERVER_CONFIG {
+        text key PK "Server key (vapid_jwk, vapid_public_key, tombstone_horizon)"
+        text value "Serialized config value"
+    }
 
     WIKIS {
         text token PK "32-byte Base64URL string"
         text authcode "HMAC-SHA-256 verification hash"
         text salt "Base64 encoded 32-byte salt"
         text note "Human readable admin note"
+        text watcher_pubkey "Base64URL Ed25519 public key"
+        integer tombstone_horizon "Pruned tombstone cutoff (epoch ms)"
+        integer last_mtime "Monotonic high-water mtime (epoch ms)"
     }
 
     FILES {
         blob etag PK "SHA-1 content digest (20 bytes)"
         integer rawsize "Uncompressed payload size in bytes"
         text ctype "MIME content type"
-        blob body "Brotli-compressed binary payload"
+        blob body "Brotli-compressed binary payload (node:zlib)"
     }
 
     WIKIFILES {
@@ -45,25 +57,84 @@ erDiagram
         integer mtime "Monotonic millisecond epoch timestamp"
         integer deleted "Boolean flag (0 = active, 1 = deleted)"
     }
+
+    PUSH_SUBSCRIPTIONS {
+        text token PK,FK "References wikis(token)"
+        text endpoint PK "Web Push endpoint URL (capped at 32/wiki)"
+        text p256dh "Client P-256 public key"
+        text auth "Client 16-byte auth secret"
+        text ua_hint "Optional user-agent hint"
+        integer created_at "Epoch ms"
+    }
+
+    WATCHER_MODULES {
+        text token PK,FK "References wikis(token)"
+        text watcher_id PK "Watcher identifier"
+        text code_hash "SHA-256 Base64URL of code_source"
+        text code_source "ES module source"
+        text allowed_hosts "Comma-separated allowed hostnames"
+        text schedule_cron "5-field cron expression"
+        text timezone "IANA timezone (default UTC)"
+        text watched_items "Canonical JSON snapshot"
+        text signature "Ed25519 Base64URL signature"
+        text state_json "Persistent JSON state (max 64 KiB)"
+        integer last_run_at "Epoch ms"
+        text last_error "Last error string or NULL"
+    }
+
+    PENDING_WATCHER_PATCHES {
+        text token PK,FK "References wikis(token)"
+        text patch_id PK "Deterministic SHA-256 patch ID"
+        text watcher_id "Originating watcher ID"
+        text patch_json "JSON patch payload"
+        integer created_at "Epoch ms"
+    }
+
+    SCHEDULED_NOTIFICATIONS {
+        text token PK,FK "References wikis(token)"
+        text schedule_id PK "Schedule identifier"
+        integer trigger_at "Epoch ms to fire"
+        text payload_json "Encrypted (or plain) push envelope JSON"
+        text target_endpoint "Optional single-device endpoint"
+        integer created_at "Epoch ms (monotonic for race-safe delete)"
+    }
 ```
 
 ---
 
 ## 2. Server-Side SQLite Schema (`server/sqlite.ts`)
 
-The SQLite database uses `STRICT` tables to enforce type safety.
+`SQLiteDatastore` uses Deno's native `node:sqlite` (`DatabaseSync` and `StatementSync`) with `STRICT` tables and prepared statement caching.
 
-### 2.1 Complete DDL Specification
+### 2.1 Runtime PRAGMAs & Transaction Model
+
+- **File-backed databases**:
+  ```sql
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA journal_size_limit = 67108864;
+  ```
+- **All databases (including `:memory:`)**:
+  ```sql
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA trusted_schema = OFF;
+  ```
+- **Transactions**: Top-level `transaction()` calls execute `BEGIN IMMEDIATE` (acquiring the write lock upfront to avoid lock-upgrade deadlocks) and nested calls use `SAVEPOINT` / `RELEASE SAVEPOINT`.
+- **Checkpointing**: Daily maintenance runs `PRAGMA wal_checkpoint(PASSIVE);` and graceful server shutdown (`checkpointAndClose()`) runs `PRAGMA wal_checkpoint(TRUNCATE);` before closing the handle.
+
+### 2.2 Complete DDL Specification (`user_version = 5`)
 
 ```sql
-PRAGMA foreign_keys = ON;
-
 -- 1. Tenants / Wikis Table
 CREATE TABLE wikis (
     token TEXT PRIMARY KEY NOT NULL,
     authcode TEXT,
     salt TEXT,
-    note TEXT
+    note TEXT,
+    watcher_pubkey TEXT,
+    tombstone_horizon INTEGER NOT NULL DEFAULT 0,
+    last_mtime INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- 2. Deduplicated File Asset Blob Store
@@ -91,10 +162,6 @@ CREATE TRIGGER files_cleanup AFTER DELETE ON wikifiles BEGIN
       AND (SELECT COUNT(*) FROM wikifiles WHERE etag = OLD.etag) = 0;
 END;
 
-> [!TIP]
-> **Default App Fallback & Reset**:
-> If a tenant slot in `wikis` has no custom entries in `wikifiles`, `GET /:halftoken/app.html` and `GET /:halftoken/sw.js` transparently fall back to pre-compressed default assets bundled in `server/default_app/`. Calling `op: 'resetapp'` dissociates any custom files (`DELETE FROM wikifiles WHERE token = :token`), which fires `files_cleanup` and immediately restores fallback to server defaults.
-
 -- 5. Encrypted Tiddler Revisions Table
 CREATE TABLE tiddlers (
     token TEXT NOT NULL,
@@ -109,41 +176,98 @@ CREATE TABLE tiddlers (
     PRIMARY KEY (token, thash)
 ) STRICT;
 
--- 6. Monotonic Sync Index
 CREATE INDEX idx_tiddlers_token_mtime ON tiddlers (token, mtime);
+
+-- 6. Server-Wide Key-Value Config (VAPID keys, global tombstone horizon)
+CREATE TABLE server_config (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+) STRICT;
+
+-- 7. Web Push Subscriptions (capped at 32 per wiki)
+CREATE TABLE push_subscriptions (
+    token TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    ua_hint TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE,
+    PRIMARY KEY (token, endpoint)
+) STRICT;
+
+-- 8. Tier 1 Ed25519-Signed Server Watcher Modules
+CREATE TABLE watcher_modules (
+    token TEXT NOT NULL,
+    watcher_id TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    code_source TEXT NOT NULL,
+    allowed_hosts TEXT NOT NULL,
+    schedule_cron TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    watched_items TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    last_run_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE,
+    PRIMARY KEY (token, watcher_id)
+) STRICT;
+
+-- 9. Staged Watcher Tiddler Patches (capped at 200 per wiki, 30-day TTL)
+CREATE TABLE pending_watcher_patches (
+    patch_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    watcher_id TEXT NOT NULL,
+    patch_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE,
+    PRIMARY KEY (token, patch_id)
+) STRICT;
+
+-- 10. Tier 2 & Tier 3 Scheduled Push Notifications
+CREATE TABLE scheduled_notifications (
+    token TEXT NOT NULL,
+    schedule_id TEXT NOT NULL,
+    trigger_at INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    target_endpoint TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE,
+    PRIMARY KEY (token, schedule_id)
+) STRICT;
+
+CREATE INDEX idx_scheduled_notif_trigger ON scheduled_notifications (trigger_at);
 ```
 
-### 2.2 Version Migration Rationale (v1 to v2)
+> [!TIP]
+> **Default App Fallback & Reset**:
+> If a tenant slot in `wikis` has no custom entries in `wikifiles`, `GET /:halftoken/app.html` and `GET /:halftoken/sw.js` transparently fall back to pre-compressed default assets bundled in `server/default_app/`. Calling `op: 'resetapp'` (or `op: 'resetallapps'`) deletes `wikifiles` entries, firing `files_cleanup` and restoring fallback to server defaults.
 
-In early versions (schema `user_version = 1`), the `tiddlers` table was indexed solely by `thash PRIMARY KEY`.
+### 2.3 Schema Migration History (`v1 -> v5`)
 
-- **The Defect**: If two independent wikis hosted on the same server contained a tiddler with identical title hashes (or during testing with shared tokens), one tenant's sync write would overwrite the other's row.
-- **The v2 Migration**:
-  1. Purged dangling tiddlers without matching parent wikis.
-  2. Transitioned `tiddlers` to a **composite primary key `(token, thash)`**.
-  3. Added the covering index `idx_tiddlers_token_mtime (token, mtime)` to guarantee $O(\log N)$ delta sync queries.
-  4. Enabled `PRAGMA foreign_keys = ON` with cascading deletes, ensuring that deleting a wiki automatically cleans all encrypted tiddlers and file mappings.
+- **v1 -> v2**: Purged dangling tiddlers, transitioned `tiddlers` from single-column `thash PRIMARY KEY` to composite `PRIMARY KEY (token, thash)`, added `idx_tiddlers_token_mtime (token, mtime)`, and enforced cascading foreign keys.
+- **v2 -> v3**: Added `wikis.watcher_pubkey`, `server_config`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, `scheduled_notifications`, and `idx_scheduled_notif_trigger`.
+- **v3 -> v4**: Seeded `server_config('tombstone_horizon', '0')` for 90-day tombstone pruning coordination.
+- **v4 -> v5**: Added per-wiki `wikis.tombstone_horizon` and `wikis.last_mtime` (backfilled from `MAX(tiddlers.mtime)`) so per-tenant tombstone horizons and monotonic `maxMtime` remain accurate even after old tombstones are pruned.
 
 ---
 
-## 3. Client-Side IndexedDB Schema
+## 3. Client-Side IndexedDB Schemas
 
-Browser persistence is maintained in an IndexedDB database named:
+Browser persistence uses two scope-isolated IndexedDB databases:
 
-```text
-tiddlypwa:${location.pathname}
-```
+1. **Primary Wiki Database**: `tiddlypwa:${location.pathname}` (scoped to the wiki path so multiple wikis on the same origin never collide).
+2. **Service Worker Push Database**: `tiddlypwa-push:${scopePathname}` (object store `state`, holding the non-extractable `pushKey` `CryptoKey` and a `pendingClicks` queue capped at 50 entries).
 
-Scoping to `location.pathname` ensures multiple wikis hosted on the same origin (e.g. `https://example.com/wiki1/app.html` and `https://example.com/wiki2/app.html`) never collide in storage.
+### 3.1 Primary Database Object Stores (`tiddlypwa:${location.pathname}`)
 
-### 3.1 Object Stores Reference
-
-| Object Store      | Key Path      | Auto Increment | Record Structure                                                            | Purpose                                                         |
-| :---------------- | :------------ | :------------- | :-------------------------------------------------------------------------- | :-------------------------------------------------------------- |
-| **`metadata`**    | _Out-of-line_ | Yes            | `{ salt: Uint8Array }`                                                      | Stores the wiki's 32-byte master salt                           |
-| **`session`**     | _Out-of-line_ | Yes            | `{ enckeys: CryptoKey[], mackey: CryptoKey }`                               | Stores derived WebCrypto keys if "Remember Password" is toggled |
-| **`syncservers`** | _Out-of-line_ | Yes            | `{ url: string, token: string, lastSync: Date }`                            | Configuration and high-water timestamps for remote sync servers |
-| **`tiddlers`**    | `thash`       | No             | `{ thash: ArrayBuffer, iv, ct, sbiv, sbct, mtime: Date, deleted: boolean }` | Canonical local encrypted tiddler repository                    |
+| Object Store      | Key Path      | Auto Increment | Record Structure                                                                                                  | Purpose                                                                    |
+| :---------------- | :------------ | :------------- | :---------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------- |
+| **`metadata`**    | _Out-of-line_ | Yes            | `{ salt: Uint8Array }`                                                                                            | Stores the wiki's 32-byte master salt                                      |
+| **`session`**     | _Out-of-line_ | Yes            | Remembered keys (`enckeys`, `mackey`, `pushKey`, `watcherSignKey`, `watcherPubKeyB64`) or `mode: 'biometric_prf'` | Stores remembered WebCrypto keys or WebAuthn PRF-wrapped `basebits`        |
+| **`syncservers`** | _Out-of-line_ | Yes            | `{ url: string, token: string, lastSync: Date }`                                                                  | Configuration and high-water timestamps for remote sync servers            |
+| **`tiddlers`**    | `thash`       | No             | `{ thash: ArrayBuffer, iv, ct, sbiv, sbct, mtime: Date, deleted: boolean, baseMtime?, serverSyncState? }`         | Canonical local encrypted tiddler repository and per-server OCC sync state |
 
 ---
 
@@ -153,25 +277,31 @@ TiddlyPWA exposes its internal state to the TiddlyWiki reactive macro/widget eng
 
 ### 4.1 Status Tiddlers (`$:/status/TiddlyPWA*`)
 
-| Tiddler Title                         | Values                 | Description                                                                     |
-| :------------------------------------ | :--------------------- | :------------------------------------------------------------------------------ |
-| `$:/status/TiddlyPWAOnline`           | `yes`, `no`            | Network connectivity indicator wired to browser `online`/`offline` events       |
-| `$:/status/TiddlyPWASyncing`          | `yes`, `no`            | Active sync lock indicator (applies `.tiddlypwa-syncing` CSS class to `<body>`) |
-| `$:/status/TiddlyPWASyncingWith`      | URL string             | The server URL currently executing a sync operation                             |
-| `$:/status/TiddlyPWARealtime`         | Status string          | SSE connection state (`connecting to...`, `connected to...`, `no sync servers`) |
-| `$:/status/TiddlyPWARemembered`       | `yes`, `no`            | Whether derived encryption keys are saved in IndexedDB `session` store          |
-| `$:/status/TiddlyPWAConflictsCount`   | Integer string         | Count of tiddlers currently tagged with `$:/tags/TiddlyPWA/Conflict`            |
-| `$:/status/TiddlyPWAStoragePersisted` | `yes`, `no`, `unavail` | Result of `navigator.storage.persisted()`                                       |
-| `$:/status/TiddlyPWAStorageQuota`     | Formatted string       | Human-readable quota breakdown: `<used> of <total> (<percent>%)`                |
-| `$:/status/TiddlyPWASalt`             | Base64 string          | Encoded salt value displayed in settings for manual wiki initialization         |
-| `$:/status/TiddlyPWAUpdateAvailable`  | `yes`                  | Set by Service Worker when background revalidation discovers a newer app build  |
-| `$:/status/TiddlyPWADocsMode`         | `yes`                  | Flags that the instance is running in read-only documentation/installer mode    |
+| Tiddler Title                            | Values                 | Description                                                                     |
+| :--------------------------------------- | :--------------------- | :------------------------------------------------------------------------------ |
+| `$:/status/TiddlyPWAOnline`              | `yes`, `no`            | Network connectivity indicator wired to browser `online`/`offline` events       |
+| `$:/status/TiddlyPWASyncing`             | `yes`, `no`            | Active sync lock indicator (applies `.tiddlypwa-syncing` CSS class to `<body>`) |
+| `$:/status/TiddlyPWASyncingWith`         | URL string             | The server URL currently executing a sync operation                             |
+| `$:/status/TiddlyPWARealtime`            | Status string          | SSE connection state (`connecting to...`, `connected to...`, `disconnected...`) |
+| `$:/status/TiddlyPWARemembered`          | `yes`, `no`            | Whether derived encryption keys are saved in IndexedDB `session` store          |
+| `$:/status/TiddlyPWABiometricAvailable`  | `yes`, `no`            | Whether WebAuthn (`PublicKeyCredential`) is available in a Secure Context       |
+| `$:/status/TiddlyPWABiometricConfigured` | `yes`, `no`            | Whether a WebAuthn PRF biometric session is currently stored                    |
+| `$:/status/TiddlyPWAPushSupported`       | `yes`, `no`            | Whether browser Web Push (`PushManager` + Service Worker) is supported          |
+| `$:/status/TiddlyPWAPushPermission`      | Permission string      | Notification permission (`default`, `granted`, `denied`, `unsupported`)         |
+| `$:/status/TiddlyPWAPushSubscribed`      | `yes`, `no`            | Whether this device has an active Web Push subscription                         |
+| `$:/status/TiddlyPWAConflictsCount`      | Integer string         | Count of tiddlers currently tagged with `$:/tags/TiddlyPWA/Conflict`            |
+| `$:/status/TiddlyPWAStoragePersisted`    | `yes`, `no`, `unavail` | Result of `navigator.storage.persisted()`                                       |
+| `$:/status/TiddlyPWAStorageQuota`        | Formatted string       | Human-readable quota breakdown: `<used> of <total> (<percent>%)`                |
+| `$:/status/TiddlyPWASalt`                | Base64 string          | Encoded salt value displayed in settings for manual wiki initialization         |
+| `$:/status/TiddlyPWAUpdateAvailable`     | `yes`                  | Set by Service Worker when background revalidation discovers a newer app build  |
+| `$:/status/TiddlyPWADocsMode`            | `yes`                  | Flags that the instance is running in read-only documentation/installer mode    |
 
 ### 4.2 Temporary & Control Tiddlers (`$:/temp/TiddlyPWA*`)
 
 | Tiddler Title                    | Purpose                                                              |
 | :------------------------------- | :------------------------------------------------------------------- |
 | `$:/temp/TiddlyPWAServers/<key>` | Dynamically generated representation of each configured sync server  |
+| `$:/temp/TiddlyPWAPairUrl`       | Generated pairing URL (with `#token=...&salt=...`, optional `&key=`) |
 | `$:/temp/HideConflictBanner`     | Set to `yes` when the user dismisses the top conflict warning banner |
 
 ### 4.3 Control Panel Tabs (`$:/tags/ControlPanel/TiddlyPWA`)
@@ -180,6 +310,7 @@ The TiddlyPWA settings panel (`$:/plugins/mblackman/tiddlypwa/config`) renders c
 
 - **`config-storage.tid`**: Storage persistence, quota inspection, and database deletion.
 - **`config-sync.tid`**: Remote server URL and token management with connection testing.
-- **`config-crypto.tid`**: Password remembering toggle and salt export.
+- **`config-crypto.tid`**: Password remembering, WebAuthn biometric unlock, and salt export.
+- **`config-pair.tid`**: QR-code and pairing URL generator for adding new devices.
+- **`config-push.tid`**: Web Push subscription toggle, test push, and server watcher management.
 - **`config-conflicts.tid`**: Dedicated side-by-side conflict review and resolution workspace.
-- **`config-support.tid`**: Sponsor and upstream contribution information.

@@ -22,6 +22,22 @@ Formatted with `deno fmt`.
 			<path fill="#F9F9F7" d="M333.49,240.399H200.546c-7.953,0-14.4-6.447-14.4-14.4v-50.115c0-7.953,6.447-14.4,14.4-14.4H333.49c7.953,0,14.4,6.447,14.4,14.4v50.115C347.89,233.952,341.443,240.399,333.49,240.399z"/>
 		</svg>`;
 
+	/**
+	 * @typedef {object} SplashPersonalizationData
+	 * @property {string} [bg] - Background CSS color token.
+	 * @property {string} [surface] - Surface CSS color token.
+	 * @property {string} [fg] - Foreground CSS color token.
+	 * @property {string} [muted] - Muted text CSS color token.
+	 * @property {string} [accent] - Accent CSS color token.
+	 * @property {string} [colorScheme] - CSS color-scheme value ('light' or 'dark').
+	 * @property {string} [title] - Cached wiki title.
+	 * @property {string} [subtitle] - Cached wiki subtitle.
+	 */
+
+	/**
+	 * Returns a time-of-day greeting string for the splash and unlock modal.
+	 * @returns {string} Greeting text.
+	 */
 	function getTimeGreeting() {
 		const h = new Date().getHours();
 		if (h < 5) return 'Working late';
@@ -30,6 +46,10 @@ Formatted with `deno fmt`.
 		return 'Good evening';
 	}
 
+	/**
+	 * Reads cached splash personalization tokens from localStorage for the current pathname.
+	 * @returns {SplashPersonalizationData | null} Parsed personalization data or null.
+	 */
 	function getCachedSplashData() {
 		try {
 			const raw = localStorage.getItem(`tiddlypwa-splash:${location.pathname}`);
@@ -39,6 +59,9 @@ Formatted with `deno fmt`.
 		}
 	}
 
+	/**
+	 * Manages the pre-boot splash screen and interactive unlock / pairing modal.
+	 */
 	module.exports.BootstrapModal = class {
 		wrapper = dm('div', {
 			class: 'tc-modal-wrapper tiddlypwa-modal-wrapper',
@@ -55,6 +78,10 @@ Formatted with `deno fmt`.
 			this.ensureSplash();
 		}
 
+		/**
+		 * Inserts the splash screen element if the wiki has not rendered yet.
+		 * @returns {void}
+		 */
 		ensureSplash() {
 			if (!document.body || document.getElementById('tiddlypwa-splash')) return;
 			if (document.querySelector('.tc-page-container-wrapper')) return;
@@ -76,6 +103,11 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Applies cached theme tokens, greeting, and wiki title/subtitle to a target container.
+		 * @param {HTMLElement | null} targetEl - Splash or modal wrapper element.
+		 * @returns {void}
+		 */
 		applySplashPersonalization(targetEl) {
 			if (!targetEl) return;
 			const gEl = targetEl.querySelector('#tiddlypwa-splash-greeting');
@@ -98,6 +130,10 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Removes the splash screen element from the document if present.
+		 * @returns {void}
+		 */
 		removeSplash() {
 			const splashEl = document.getElementById('tiddlypwa-splash');
 			if (splashEl && splashEl.parentNode) {
@@ -105,6 +141,10 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Displays the interactive bootstrap modal and removes the splash screen.
+		 * @returns {void}
+		 */
 		showModal() {
 			if (this.modalShown) return;
 			this.modalShown = true;
@@ -134,10 +174,19 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Schedules the modal to be displayed after a delay.
+		 * @param {number} when - Delay in milliseconds.
+		 * @returns {void}
+		 */
 		showModalDelayed(when) {
 			this.modalTimeout = setTimeout(() => this.showModal(), when);
 		}
 
+		/**
+		 * Closes the bootstrap modal and cleans up timers and splash elements.
+		 * @returns {void}
+		 */
 		close() {
 			clearTimeout(this.modalTimeout);
 			this.abortGiveUpButton();
@@ -154,10 +203,21 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Sets the modal copy HTML content.
+		 * @param {string} html - Trusted HTML string for modal body copy.
+		 * @returns {void}
+		 */
 		setBody(html) {
 			this.bodyContent.innerHTML = html;
 		}
 
+		/**
+		 * Updates the splash and/or modal progress bar and status text.
+		 * @param {number | null} percent - Completion percentage (0-100) or null for indeterminate.
+		 * @param {string} [statusText] - Optional status label.
+		 * @returns {void}
+		 */
 		setProgress(percent, statusText) {
 			const clamped = typeof percent === 'number' ? Math.max(0, Math.min(100, Math.round(percent))) : null;
 			const splashStatus = document.getElementById('tiddlypwa-splash-status');
@@ -207,6 +267,12 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Schedules a "Give up waiting" button to appear after the specified delay.
+		 * @param {number} when - Delay in milliseconds.
+		 * @param {(evt: Event) => void} handlerFunction - Click handler for the button.
+		 * @returns {void}
+		 */
 		showGiveUpButtonDelayed(when, handlerFunction) {
 			this.timeoutGiveUpBtn = setTimeout(() => {
 				this.giveUpBtn = dm('button', {
@@ -224,6 +290,10 @@ Formatted with `deno fmt`.
 			}, when);
 		}
 
+		/**
+		 * Cancels any pending give-up button timer and removes the button if mounted.
+		 * @returns {void}
+		 */
 		abortGiveUpButton() {
 			clearTimeout(this.timeoutGiveUpBtn);
 			if (this.giveUpBtn && this.giveUpBtn.parentNode) {
@@ -252,6 +322,11 @@ Formatted with `deno fmt`.
 		submit = dm('button', { class: 'tiddlypwa-btn-primary', attributes: { type: 'submit' }, text: 'Log in' });
 		feedback = dm('div', {});
 
+		/**
+		 * Wraps a password input element with a Show/Hide toggle button.
+		 * @param {HTMLInputElement} inputEl - Password input element.
+		 * @returns {HTMLDivElement} Wrapper element containing the input and toggle button.
+		 */
 		makePasswordField(inputEl) {
 			inputEl.required = true;
 			const wrap = dm('div', { class: 'tiddlypwa-password-wrap' });
@@ -277,6 +352,13 @@ Formatted with `deno fmt`.
 		}
 
 		biometricBox = null;
+
+		/**
+		 * Displays the biometric unlock prompt with a master password fallback button.
+		 * @param {(evt: Event) => void} onBiometricClick - Handler for the biometric unlock button.
+		 * @param {() => void} [onPasswordFallbackClick] - Optional handler for switching to password unlock.
+		 * @returns {void}
+		 */
 		showBiometricPrompt(onBiometricClick, onPasswordFallbackClick) {
 			this.showModal();
 			if (this.biometricBox) return;
@@ -312,6 +394,10 @@ Formatted with `deno fmt`.
 			this.modalBody.insertBefore(this.biometricBox, this.bodyContent.nextSibling);
 		}
 
+		/**
+		 * Removes the biometric prompt container from the modal if present.
+		 * @returns {void}
+		 */
 		clearBiometricPrompt() {
 			if (this.biometricBox && this.biometricBox.parentNode) {
 				this.biometricBox.parentNode.removeChild(this.biometricBox);
@@ -319,6 +405,11 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Prepends a pairing status notice banner to the modal body.
+		 * @param {string} message - Trusted HTML message for the notice.
+		 * @returns {void}
+		 */
 		setPairedNotice(message) {
 			const notice = dm('div', {
 				class: 'tiddlypwa-paired-notice',
@@ -327,6 +418,11 @@ Formatted with `deno fmt`.
 			this.modalBody.insertBefore(notice, this.modalBody.firstChild);
 		}
 
+		/**
+		 * Sets feedback HTML inside the form and mirrors plain text to the splash status when closed.
+		 * @param {string} html - Trusted HTML feedback content.
+		 * @returns {void}
+		 */
 		setFeedback(html) {
 			this.feedback.innerHTML = html;
 			if (!this.modalShown && html) {
@@ -340,6 +436,10 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Configures the password form for fresh wiki creation with confirmation input.
+		 * @returns {void}
+		 */
 		setFresh() {
 			this.isFresh = true;
 			this.passInput.setAttribute('autocomplete', 'new-password');
@@ -363,10 +463,20 @@ Formatted with `deno fmt`.
 			this.submit.textContent = 'Create & Encrypt Wiki';
 		}
 
+		/**
+		 * Registers a validation callback for the optional salt input field.
+		 * @param {(value: string) => string | null | undefined} fn - Returns an error message or falsy when valid.
+		 * @returns {void}
+		 */
 		setSaltValidator(fn) {
 			this.saltValidator = fn;
 		}
 
+		/**
+		 * Renders and appends the login/setup form to the modal.
+		 * @param {boolean} [empty] - When true, renders only the feedback container without password inputs.
+		 * @returns {void}
+		 */
 		showForm(empty) {
 			if (this.formShown) return;
 			this.formShown = true;
@@ -385,14 +495,29 @@ Formatted with `deno fmt`.
 			this.modalBody.appendChild(this.form);
 		}
 
+		/**
+		 * Schedules the login/setup form to be displayed after a delay.
+		 * @param {number} when - Delay in milliseconds.
+		 * @param {boolean} [empty] - Whether to show an empty feedback-only form.
+		 * @returns {void}
+		 */
 		showFormDelayed(when, empty) {
 			this.modalTimeout = setTimeout(() => this.showForm(empty), when);
 		}
 
+		/**
+		 * Enables or disables all input and button controls inside the form.
+		 * @param {boolean} enabled - True to enable inputs, false to disable.
+		 * @returns {void}
+		 */
 		setInputsEnabled(enabled) {
 			for (const el of this.form.querySelectorAll('input,button')) el.disabled = !enabled;
 		}
 
+		/**
+		 * Enables the form and resolves with the submitted password once validation passes.
+		 * @returns {Promise<string>} Entered password string.
+		 */
 		formSubmitted() {
 			this.setInputsEnabled(true);
 			this.form.querySelector('input')?.focus();
@@ -420,6 +545,13 @@ Formatted with `deno fmt`.
 			});
 		}
 
+		/**
+		 * Appends the sync token input field to the form.
+		 * @param {(evt: Event) => void} handlerFunction - Change/input event listener.
+		 * @param {string} [initialValue] - Optional pre-filled sync token value.
+		 * @param {boolean} [isPaired=false] - Whether the token was supplied via a pairing link.
+		 * @returns {void}
+		 */
 		addTokenInput(handlerFunction, initialValue, isPaired = false) {
 			const tokLbl = dm('label', {
 				attributes: { for: 'tiddlypwa-sync-token' },
@@ -446,6 +578,11 @@ Formatted with `deno fmt`.
 			this.form.appendChild(tokLbl);
 		}
 
+		/**
+		 * Appends the collapsible salt input section for syncing an existing wiki.
+		 * @param {(evt: Event) => void} handlerFunction - Change/input event listener.
+		 * @returns {void}
+		 */
 		addSaltInput(handlerFunction) {
 			const saltDtl = dm('details', {
 				innerHTML: `

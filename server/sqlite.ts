@@ -1,4 +1,4 @@
-import { DatabaseSync, StatementSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
 	Datastore,
 	File,
@@ -19,13 +19,13 @@ function parseTime(x: number) {
 	return time;
 }
 
-type BindParams = Record<string, any>;
+type BindParams = Record<string, SQLInputValue>;
 
 function normalizeParams(params?: Record<string, unknown>): BindParams | undefined {
 	if (!params) return undefined;
 	const out: BindParams = {};
 	for (const [k, v] of Object.entries(params)) {
-		out[k] = v === undefined ? null : v;
+		out[k] = (v === undefined ? null : v) as SQLInputValue;
 	}
 	return out;
 }

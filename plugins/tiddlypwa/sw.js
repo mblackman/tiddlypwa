@@ -14,20 +14,47 @@ const DEFAULT_NOTIFICATION_ICON = 'data:image/svg+xml;charset=utf-8,' +
 		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2a5a9e"/><path d="M18 34l10 10 18-22" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 	);
 
+/**
+ * @typedef {object} PendingPushClick
+ * @property {string} id - Unique identifier for the click event.
+ * @property {number} clickedAt - Epoch timestamp in milliseconds.
+ * @property {string} action - Notification action identifier or 'default'.
+ * @property {string} tag - Notification tag string.
+ * @property {Record<string, unknown>} data - Notification payload data.
+ */
+
+/**
+ * Normalizes a Request or URL string into a query-less GET Request for Cache API lookups.
+ * @param {Request | string} req - Request or URL string.
+ * @returns {Request} Normalized GET Request key.
+ */
 function cacheKeyFor(req) {
 	const u = new URL(typeof req === 'string' ? req : req.url);
 	return new Request(u.origin + u.pathname, { method: 'GET' });
 }
 
+/**
+ * Strips the weak validator prefix (`W/`) from an ETag header value.
+ * @param {string | null} x - Raw ETag header value.
+ * @returns {string | null} Normalized ETag string or null.
+ */
 function stripWeakEtag(x) {
 	return x && (x.startsWith('W/') ? x.slice(2) : x);
 }
 
+/**
+ * Computes the scope-isolated IndexedDB database name for push state.
+ * @returns {string} IndexedDB database name.
+ */
 function getPushDbName() {
 	const scopeUrl = new URL('.', self.registration ? self.registration.scope : self.location.href);
 	return `tiddlypwa-push:${scopeUrl.pathname}`;
 }
 
+/**
+ * Opens the Service Worker push state IndexedDB database.
+ * @returns {Promise<IDBDatabase>} Open IndexedDB connection.
+ */
 function openPushDb() {
 	return new Promise((resolve, reject) => {
 		const req = indexedDB.open(getPushDbName(), 1);
@@ -42,6 +69,11 @@ function openPushDb() {
 	});
 }
 
+/**
+ * Reads a value from the push state IndexedDB object store.
+ * @param {string} key - Store key to retrieve.
+ * @returns {Promise<unknown>} Stored value, if present.
+ */
 async function readPushState(key) {
 	const db = await openPushDb();
 	try {
@@ -56,6 +88,11 @@ async function readPushState(key) {
 	}
 }
 
+/**
+ * Appends a notification click event to the bounded IndexedDB pendingClicks queue.
+ * @param {PendingPushClick} clickEvent - Click event metadata to persist.
+ * @returns {Promise<void>}
+ */
 async function appendPendingClick(clickEvent) {
 	const db = await openPushDb();
 	try {
@@ -78,6 +115,11 @@ async function appendPendingClick(clickEvent) {
 	}
 }
 
+/**
+ * Decodes a base64 or base64url string into a Uint8Array.
+ * @param {string} b64 - Encoded base64/base64url string.
+ * @returns {Uint8Array} Decoded byte array.
+ */
 function b64ToBytes(b64) {
 	const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
 	const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
@@ -87,6 +129,12 @@ function b64ToBytes(b64) {
 	return out;
 }
 
+/**
+ * Decrypts an AES-GCM encrypted push notification envelope using the stored push key.
+ * @param {string} ivB64 - Base64/base64url encoded initialization vector.
+ * @param {string} ctB64 - Base64/base64url encoded ciphertext.
+ * @returns {Promise<Record<string, unknown> | null>} Decrypted notification object, or null if no key is stored.
+ */
 async function decryptPushEnvelope(ivB64, ctB64) {
 	const record = await readPushState('pushKey');
 	const pushKey = record?.key || record;
@@ -97,6 +145,13 @@ async function decryptPushEnvelope(ivB64, ctB64) {
 	return JSON.parse(new TextDecoder().decode(plainBuf));
 }
 
+/**
+ * Fetches a request from the network (using conditional ETag revalidation when cached),
+ * updates the Cache API entry on change, and notifies open clients to refresh.
+ * @param {Request} req - Request to fetch.
+ * @param {Response} [cacheResp] - Existing cached response (or headers-only clone) for ETag comparison.
+ * @returns {Promise<Response>} Network or fallback cached response.
+ */
 async function fromNetCaching(req, cacheResp) {
 	const keyReq = cacheKeyFor(req);
 	try {
@@ -142,6 +197,11 @@ async function fromNetCaching(req, cacheResp) {
 	}
 }
 
+/**
+ * Serves a fetch event stale-while-revalidate from the scope cache, falling back to network.
+ * @param {FetchEvent} evt - Service Worker fetch event.
+ * @returns {Promise<Response>} Cached or fetched response.
+ */
 async function fromCache(evt) {
 	const cache = await caches.open(CACHE);
 	const keyReq = cacheKeyFor(evt.request);

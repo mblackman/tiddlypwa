@@ -109,6 +109,49 @@ Formatted with `deno fmt`.
 		);
 	const { BootstrapModal } = require('$:/plugins/mblackman/tiddlypwa/bootstrap.js');
 
+	/**
+	 * @typedef {Object} EncryptedTiddlerRecord
+	 * @property {ArrayBuffer} thash HMAC-SHA-256 title hash (IndexedDB primary key)
+	 * @property {Uint8Array|undefined} iv 12-byte AES-GCM IV for tiddler metadata JSON
+	 * @property {ArrayBuffer|undefined} ct AES-GCM ciphertext for tiddler metadata JSON
+	 * @property {Uint8Array|undefined} [sbiv] 12-byte AES-GCM IV for separate body ciphertext
+	 * @property {ArrayBuffer|undefined} [sbct] AES-GCM ciphertext for separate body or binary payload
+	 * @property {Date} mtime Local modification timestamp used for sync ordering
+	 * @property {boolean} [deleted] Tombstone flag for deleted tiddlers
+	 * @property {Date|null} [baseMtime] Last synced server mtime for conflict detection
+	 * @property {Record<string, { baseMtime: string|Date|null }>} [serverSyncState] Per-server sync watermarks
+	 */
+
+	/**
+	 * @typedef {Object} SyncServerRecord
+	 * @property {string} url Sync endpoint URL
+	 * @property {string} token Per-wiki sync token
+	 * @property {Date|string} [lastSync] Last completed sync watermark
+	 */
+
+	/**
+	 * @typedef {Object} BiometricSessionRecord
+	 * @property {'biometric_prf'} mode
+	 * @property {ArrayBuffer} credId WebAuthn credential rawId
+	 * @property {Uint8Array} prfSalt 32-byte PRF evaluation salt
+	 * @property {Uint8Array} iv 12-byte AES-GCM IV wrapping basebits
+	 * @property {ArrayBuffer} ciphertext AES-GCM encrypted master basebits
+	 * @property {Date} createdAt
+	 */
+
+	/**
+	 * @typedef {Object} VerifyAuthResult
+	 * @property {boolean} ok
+	 * @property {string} [reason]
+	 * @property {unknown} [error]
+	 */
+
+	/**
+	 * Wrap an IndexedDB request in a Promise.
+	 * @template T
+	 * @param {IDBRequest<T>} req
+	 * @returns {Promise<T>}
+	 */
 	function adb(req) {
 		return new Promise((resolve, reject) => {
 			req.onerror = (evt) => {
@@ -121,7 +164,12 @@ Formatted with `deno fmt`.
 		});
 	}
 
-	// WARNING! DO NOT INTERMIX WITH OTHER AWAITS!
+	/**
+	 * Async generator over an IndexedDB cursor request.
+	 * WARNING! DO NOT INTERMIX WITH OTHER AWAITS!
+	 * @param {IDBRequest<IDBCursorWithValue|null>} req
+	 * @returns {AsyncGenerator<any, void, unknown>}
+	 */
 	async function* adbiter(req) {
 		let res, rej;
 		let cursor = await new Promise((resolve, reject) => {
@@ -409,7 +457,7 @@ Formatted with `deno fmt`.
 					});
 					return;
 				}
-				if (!window.PublicKeyCredential || !window.isSecureContext) {
+				if (!globalThis.PublicKeyCredential || !globalThis.isSecureContext) {
 					this.wiki.addTiddler({
 						title: '$:/status/TiddlyPWABiometricNotice',
 						text: 'WebAuthn biometrics is not supported in this browser or context (HTTPS is required).',
@@ -421,7 +469,7 @@ Formatted with `deno fmt`.
 					const credential = await navigator.credentials.create({
 						publicKey: {
 							challenge: crypto.getRandomValues(new Uint8Array(32)),
-							rp: { name: 'TiddlyPWA', id: window.location.hostname },
+							rp: { name: 'TiddlyPWA', id: globalThis.location.hostname },
 							user: {
 								id: crypto.getRandomValues(new Uint8Array(16)),
 								name: 'tiddlypwa-user',
@@ -501,7 +549,7 @@ Formatted with `deno fmt`.
 				}
 			});
 
-			$tw.rootWidget.addEventListener('tiddlypwa-disable-biometrics', async (_evt) => {
+			$tw.rootWidget.addEventListener('tiddlypwa-disable-biometrics', (_evt) => {
 				const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
 				sessionStore.clear();
 				this.biometricSession = null;
@@ -742,11 +790,11 @@ Formatted with `deno fmt`.
 		}
 
 		async reflectPushStatus() {
-			const supported = typeof window !== 'undefined' &&
+			const supported = typeof globalThis !== 'undefined' &&
 				'serviceWorker' in navigator &&
-				'PushManager' in window &&
-				'Notification' in window &&
-				window.isSecureContext;
+				'PushManager' in globalThis &&
+				'Notification' in globalThis &&
+				globalThis.isSecureContext;
 			this.wiki.addTiddler({
 				title: '$:/status/TiddlyPWAPushSupported',
 				text: supported ? 'yes' : 'no',
@@ -2363,21 +2411,31 @@ Formatted with `deno fmt`.
 			if (this.wrappedSaverHandler || !$tw.saverHandler?.saveWiki) return;
 			this.wrappedSaverHandler = true;
 			const origSaveWiki = $tw.saverHandler.saveWiki.bind($tw.saverHandler);
-			const self = this;
-			$tw.saverHandler.saveWiki = function (options = {}) {
+			$tw.saverHandler.saveWiki = (options = {}) => {
 				if (options.method === 'download') {
-					return self.hydrateWikiBlobsTemporarily(() => origSaveWiki(options));
+					return this.hydrateWikiBlobsTemporarily(() => origSaveWiki(options));
 				}
 				return origSaveWiki(options);
 			};
 		}
 
+		/**
+		 * Decrypt and parse a tiddler's encrypted metadata envelope.
+		 * @param {{ thash: ArrayBuffer|ArrayBufferView, iv: Uint8Array, ct: ArrayBuffer }} record
+		 * @returns {Promise<Record<string, any>>}
+		 */
 		async parseEncryptedTiddler({ thash, iv, ct }) {
 			return JSON.parse(
 				await decodeData(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, this.enckey(thash), ct)),
 			);
 		}
 
+		/**
+		 * Decrypt a stored IndexedDB tiddler record including any separate body or binary blob.
+		 * @param {EncryptedTiddlerRecord|null|undefined} record
+		 * @param {{ registerForTitle?: boolean }} [options]
+		 * @returns {Promise<Record<string, any>|null>}
+		 */
 		async decryptRawTiddler(record, { registerForTitle = false } = {}) {
 			if (!record || record.deleted || !record.ct || !record.iv) return null;
 			try {
@@ -2632,6 +2690,12 @@ Formatted with `deno fmt`.
 				.catch((e) => this.logger.alert('Failed to delete database!', e));
 		}
 
+		/**
+		 * Derive AES-GCM tiddler encryption keys, HMAC title key, push encryption key,
+		 * and Ed25519 watcher signing key from 32-byte master key material via HKDF-SHA-256.
+		 * @param {BufferSource} basebits
+		 * @returns {Promise<void>}
+		 */
 		async deriveKeysFromBasebits(basebits) {
 			const basekey = await crypto.subtle.importKey('raw', basebits, 'HKDF', false, ['deriveKey', 'deriveBits']);
 			this.enckeys = await Promise.all(
@@ -2709,11 +2773,16 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Unlock the wiki using a WebAuthn PRF-wrapped biometric session record.
+		 * @param {BiometricSessionRecord} sessionRecord
+		 * @returns {Promise<boolean>}
+		 */
 		async unlockWithBiometrics(sessionRecord) {
 			const assertion = await navigator.credentials.get({
 				publicKey: {
 					challenge: crypto.getRandomValues(new Uint8Array(32)),
-					rpId: window.location.hostname,
+					rpId: globalThis.location.hostname,
 					allowCredentials: [{
 						id: sessionRecord.credId,
 						type: 'public-key',
@@ -2788,6 +2857,12 @@ Formatted with `deno fmt`.
 			this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairUrl', text: pairUrl });
 		}
 
+		/**
+		 * Verify the derived authcode against a sync server before completing unlock.
+		 * @param {string} url
+		 * @param {string} token
+		 * @returns {Promise<VerifyAuthResult>}
+		 */
 		async verifyAuthWithServer(url, token) {
 			if (!url || !token || !this.mackey) return { ok: true };
 			try {
@@ -2849,6 +2924,10 @@ Formatted with `deno fmt`.
 					if (pairToken || pairSalt || pairKey) {
 						isPaired = true;
 						history.replaceState(null, '', location.pathname + location.search);
+						$tw.locationHash = '#';
+						if ($tw.wiki && $tw.wiki.tiddlerExists('$:/info/url/hash')) {
+							$tw.wiki.addTiddler({ title: '$:/info/url/hash', text: '' });
+						}
 					}
 				} catch (e) {
 					console.error('Failed to parse URL hash pairing params', e);
@@ -2856,7 +2935,9 @@ Formatted with `deno fmt`.
 			}
 			this.wiki.addTiddler({
 				title: '$:/status/TiddlyPWABiometricAvailable',
-				text: (typeof window !== 'undefined' && window.PublicKeyCredential && window.isSecureContext) ? 'yes' : 'no',
+				text: (typeof globalThis !== 'undefined' && globalThis.PublicKeyCredential && globalThis.isSecureContext)
+					? 'yes'
+					: 'no',
 			});
 			if (!this.db) {
 				const req = indexedDB.open(`tiddlypwa:${location.pathname}`, 1);
@@ -3274,7 +3355,9 @@ Formatted with `deno fmt`.
 				});
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWABiometricAvailable',
-					text: (typeof window !== 'undefined' && window.PublicKeyCredential && window.isSecureContext) ? 'yes' : 'no',
+					text: (typeof globalThis !== 'undefined' && globalThis.PublicKeyCredential && globalThis.isSecureContext)
+						? 'yes'
+						: 'no',
 				});
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWABiometricConfigured',
@@ -3343,12 +3426,21 @@ Formatted with `deno fmt`.
 			$tw.syncer?.updateDirtyStatus?.();
 		}
 
+		/**
+		 * Compute the HMAC-SHA-256 hash of a tiddler title (or token) using the derived MAC key.
+		 * @param {string} x
+		 * @returns {Promise<ArrayBuffer>}
+		 */
 		titlehash(x) {
 			// keyed (hmac) because sync servers don't need to be able to compare contents between different users
 			return crypto.subtle.sign('HMAC', this.mackey, utfenc.encode(x));
 		}
 
-		/** @param {ArrayBuffer|ArrayBufferView} thash */
+		/**
+		 * Select the AES-GCM encryption key shard for a given title hash.
+		 * @param {ArrayBuffer|ArrayBufferView} thash
+		 * @returns {CryptoKey}
+		 */
 		enckey(thash) {
 			const byte0 = (thash instanceof Uint8Array || ArrayBuffer.isView(thash))
 				? thash[0]
@@ -3356,6 +3448,11 @@ Formatted with `deno fmt`.
 			return this.enckeys[byte0 % this.enckeys.length];
 		}
 
+		/**
+		 * Encrypt and store a tiddler (and optional separate body/binary blob) in IndexedDB.
+		 * @param {import('tiddlywiki').Tiddler} tiddler
+		 * @returns {Promise<void>}
+		 */
 		async _saveTiddler(tiddler) {
 			const thash = await this.titlehash(tiddler.fields.title);
 			const b64thash = await b64enc(thash);
@@ -3483,6 +3580,11 @@ Formatted with `deno fmt`.
 			});
 		}
 
+		/**
+		 * Load and decrypt a tiddler by title from IndexedDB.
+		 * @param {string} title
+		 * @returns {Promise<Record<string, any>|null>}
+		 */
 		async _loadTiddler(title) {
 			const thash = await this.titlehash(title);
 			const obj = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').get(thash));
@@ -3520,6 +3622,11 @@ Formatted with `deno fmt`.
 			});
 		}
 
+		/**
+		 * Write an encrypted tombstone record for a deleted tiddler in IndexedDB.
+		 * @param {string} title
+		 * @returns {Promise<void>}
+		 */
 		async _deleteTiddler(title) {
 			const thash = await this.titlehash(title);
 			const b64thash = await b64enc(thash);
@@ -3728,6 +3835,13 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Synchronize encrypted tiddler changes with a single remote sync server.
+		 * Caller must hold the per-wiki navigator Web Lock.
+		 * @param {SyncServerRecord} server
+		 * @param {boolean} [all=false] When true, push all local records regardless of dirty state.
+		 * @returns {Promise<Date>} Updated sync watermark timestamp.
+		 */
 		async _syncOneUnlocked(server, all = false) {
 			const { url, token, lastSync = new Date(0) } = server;
 			const serverKey = this.getServerSyncKey(server);
@@ -4223,6 +4337,11 @@ Formatted with `deno fmt`.
 			return newestChg;
 		}
 
+		/**
+		 * Synchronize with all configured sync servers sequentially while holding the wiki lock.
+		 * @param {boolean} all
+		 * @returns {Promise<void>}
+		 */
 		async _syncManyUnlocked(all) {
 			let hadSuccess = false;
 			let lastError = '';
@@ -4296,6 +4415,11 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/**
+		 * Trigger a full or incremental sync across all configured sync servers.
+		 * @param {boolean} [all]
+		 * @returns {Promise<void>|undefined}
+		 */
 		sync(all) {
 			if (this.isSyncing) {
 				this.wantResync = true;

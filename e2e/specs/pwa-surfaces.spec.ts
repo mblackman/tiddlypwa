@@ -471,10 +471,6 @@ test.describe('PWA surfaces & auth flows', () => {
 	});
 
 	test('PWASaver save-dialog works on loopback 127.0.0.1 secure context', async ({ page, server }) => {
-		test.fail(
-			true,
-			'Real bug in plugins/tiddlypwa/saver.js:36 - canSave checks location.hostname === "localhost" instead of isSecureContext, so 127.0.0.1 skips PWASaver. See e2e/FINDINGS.md.',
-		);
 		const wiki = await server.createWiki('saver-loopback-bug');
 		await unlockFreshWiki(page, wiki, 'saver-loopback-passphrase-11!');
 		await waitForSyncIdle(page);
@@ -483,15 +479,11 @@ test.describe('PWA surfaces & auth flows', () => {
 		const saveWikiBtn = page.getByRole('button', { name: 'save changes', exact: true }).first();
 		await saveWikiBtn.click();
 
-		// Expected: TiddlyPWA save-dialog modal opens (currently fails on 127.0.0.1)
+		// TiddlyPWA save-dialog modal opens on 127.0.0.1 loopback secure contexts
 		await expect(page.locator('.tc-modal-wrapper .tc-modal')).toBeVisible({ timeout: 3_000 });
 	});
 
 	test('pairing URL hash secrets (token/salt/key) stay scrubbed after boot-gate releases story', async ({ browser, server }) => {
-		test.fail(
-			true,
-			'Real bug in plugins/tiddlypwa/main.js:2851 - history.replaceState scrubs location.hash without clearing $tw.locationHash, so TiddlyWiki story startup re-injects #token=...&salt=...&key=... back into location.hash. See e2e/FINDINGS.md.',
-		);
 		const wiki = await server.createWiki('pairing-hash-scrub-bug');
 		const passphrase = 'pairing-hash-scrub-passphrase-11!';
 
@@ -514,7 +506,7 @@ test.describe('PWA surfaces & auth flows', () => {
 			await pageB.goto(pairUrl, { waitUntil: 'domcontentloaded' });
 			await expect(pageB.locator('.tiddlypwa-paired-notice')).toContainText('Device Paired');
 
-			// Expected: pairing secrets remain scrubbed from window.location.hash
+			// Pairing secrets remain scrubbed from window.location.hash
 			expect(await pageB.evaluate(() => window.location.hash)).toBe('');
 		} finally {
 			await Promise.all([ctxA.close(), ctxB.close()]);

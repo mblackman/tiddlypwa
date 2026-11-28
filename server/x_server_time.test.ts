@@ -8,7 +8,7 @@ const app = new TiddlyPWASyncApp(
 	'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 );
 
-const api = (data: any) =>
+const api = (data: Record<string, unknown>) =>
 	app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',

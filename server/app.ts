@@ -66,55 +66,77 @@ async function readJsonBounded(req: Request, maxBytes: number): Promise<unknown>
 
 // Pending: https://github.com/denoland/deno/issues/19160
 
-function route(methods: string[], pathname: string, skipIf?: (groups: Record<string, string | undefined>) => boolean) {
+function route<
+	This extends { corsHeaders?: () => Record<string, string> },
+	Args extends unknown[],
+	Return,
+>(
+	methods: string[],
+	pathname: string,
+	skipIf?: (groups: Record<string, string | undefined>) => boolean,
+) {
 	const pat = new URLPattern({ pathname });
 	const methodSet = new Set(methods);
 	const allow = methods.join(', ');
-	return function (orig: any, _context: ClassMethodDecoratorContext) {
-		return function (this: any, req: Request, ...extraArgs: unknown[]) {
+	return function (
+		orig: (this: This, req: Request, ...args: Args) => Return,
+		_context: ClassMethodDecoratorContext<This, (this: This, req: Request, ...args: Args) => Return>,
+	) {
+		return function (this: This, req: Request, ...extraArgs: Args): Return {
 			const match = pat.exec(req.url);
-			if (!match) return null;
-			if (skipIf && skipIf(match.pathname.groups)) return null;
+			if (!match) return null as Return;
+			if (skipIf && skipIf(match.pathname.groups)) return null as Return;
 			if (!methodSet.has(req.method)) {
 				const cors = typeof this?.corsHeaders === 'function' ? this.corsHeaders() : respHdrs;
-				return new Response(null, { status: 405, headers: { ...cors, allow } });
+				return new Response(null, { status: 405, headers: { ...cors, allow } }) as Return;
 			}
-			return orig.apply(this, [req, match.pathname.groups, ...extraArgs]);
+			return orig.apply(this, [req, match.pathname.groups, ...extraArgs] as unknown as [Request, ...Args]);
 		};
 	};
 }
 
-function adminAuth(orig: any, _context: ClassMethodDecoratorContext) {
-	return async function (this: any, data: Record<string, unknown>) {
-		const app = this as TiddlyPWASyncApp;
+function adminAuth<This extends TiddlyPWASyncApp>(
+	orig: (this: This, data: Record<string, unknown>) => Response | Promise<Response>,
+	_context: ClassMethodDecoratorContext<
+		This,
+		(this: This, data: Record<string, unknown>) => Response | Promise<Response>
+	>,
+) {
+	return async function (this: This, data: Record<string, unknown>): Promise<Response> {
 		if (typeof data.atoken !== 'string') {
-			return Response.json({ error: 'EPROTO' }, { headers: app.corsHeaders(), status: 400 });
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
-		if (app.isAdminVerifySaturated()) {
+		if (this.isAdminVerifySaturated()) {
 			return Response.json(
 				{ error: 'ERATELIMIT' },
-				{ headers: app.corsHeaders({ 'retry-after': '1' }), status: 429 },
+				{ headers: this.corsHeaders({ 'retry-after': '1' }), status: 429 },
 			);
 		}
-		if (!(await app.adminPasswordCorrect(data.atoken))) {
-			return Response.json({ error: 'EAUTH' }, { headers: app.corsHeaders(), status: 401 });
+		if (!(await this.adminPasswordCorrect(data.atoken))) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
-		return orig.apply(this, [data]);
+		return orig.call(this, data);
 	};
 }
 
 function getWiki(error: string) {
-	return function (orig: any, _context: ClassMethodDecoratorContext) {
-		return function (this: any, data: Record<string, unknown>, ...args: unknown[]) {
-			const app = this as TiddlyPWASyncApp;
+	return function <
+		This extends TiddlyPWASyncApp,
+		Args extends unknown[],
+		Return extends Response | Promise<Response>,
+	>(
+		orig: (this: This, data: Record<string, unknown>, ...args: Args) => Return,
+		_context: ClassMethodDecoratorContext<This, (this: This, data: Record<string, unknown>, ...args: Args) => Return>,
+	) {
+		return function (this: This, data: Record<string, unknown>, ...args: Args): Return {
 			if (typeof data.token !== 'string') {
-				return Response.json({ error: 'EPROTO' }, { headers: app.corsHeaders(), status: 400 });
+				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 }) as Return;
 			}
-			const wiki = app.db.getWiki(data.token);
+			const wiki = this.db.getWiki(data.token);
 			if (!wiki) {
-				return Response.json({ error }, { headers: app.corsHeaders(), status: 401 });
+				return Response.json({ error }, { headers: this.corsHeaders(), status: 401 }) as Return;
 			}
-			return orig.apply(this, [{ ...data, wiki }, ...args]);
+			return orig.call(this, { ...data, wiki }, ...args);
 		};
 	};
 }
@@ -1406,39 +1428,38 @@ export class TiddlyPWASyncApp {
 		return Response.json({}, { headers: this.corsHeaders(), status: 200 });
 	}
 	@getWiki('EAUTH')
-	async handleUploadApp(
-		{ wiki, token, authcode, browserToken, files }: {
-			wiki: Wiki;
-			token: string;
-			authcode: unknown;
-			browserToken: unknown;
-			files: unknown;
-		},
-	) {
+	async handleUploadApp({ wiki, token, authcode, browserToken, files }: Record<string, unknown>) {
 		if (!this.allowCustomAppUpload) {
 			return Response.json({ error: 'EFORBIDDEN' }, { headers: this.corsHeaders(), status: 403 });
 		}
-		if (typeof files !== 'object' || !files) {
+		if (typeof token !== 'string' || typeof files !== 'object' || !files) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		const fileEntries = Object.entries(files);
 		if (fileEntries.length === 0 || fileEntries.length > 20) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
+		const validatedEntries: Array<[string, { body: string; ctype: string }]> = [];
 		let totalBytes = 0;
 		for (const [filename, value] of fileEntries) {
 			if (
 				typeof filename !== 'string' || !Object.hasOwn(ALLOWED_APP_FILENAMES, filename) ||
-				typeof value !== 'object' || !value ||
-				typeof (value as any).body !== 'string' || typeof (value as any).ctype !== 'string' ||
-				(value as any).body.length > 25 * 1024 * 1024
+				typeof value !== 'object' || !value
 			) {
 				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 			}
-			totalBytes += (value as any).body.length;
+			const record = value as Record<string, unknown>;
+			if (
+				typeof record.body !== 'string' || typeof record.ctype !== 'string' ||
+				record.body.length > 25 * 1024 * 1024
+			) {
+				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+			}
+			totalBytes += record.body.length;
 			if (totalBytes > 50 * 1024 * 1024) {
 				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 			}
+			validatedEntries.push([filename, { body: record.body, ctype: record.ctype }]);
 		}
 		const storedAuth = (wiki as Wiki).authcode;
 		if (storedAuth) {
@@ -1455,8 +1476,7 @@ export class TiddlyPWASyncApp {
 			ctype: string;
 			compressed: Uint8Array | null;
 		}> = await Promise.all(
-			fileEntries.map(async ([filename, value]) => {
-				const { body } = value as any;
+			validatedEntries.map(async ([filename, { body }]) => {
 				const utf = utfenc.encode(body);
 				const etag = new Uint8Array(await crypto.subtle.digest('SHA-1', utf));
 				const exists = this.db.fileExists(etag);
@@ -1725,16 +1745,20 @@ export class TiddlyPWASyncApp {
 			return this.preflightResp('POST, GET, OPTIONS');
 		}
 		if (req.method === 'POST') {
-			let data: any;
+			let rawData: unknown;
 			try {
-				data = await readJsonBounded(req, this.maxBodyBytes);
+				rawData = await readJsonBounded(req, this.maxBodyBytes);
 			} catch (e) {
 				if (e instanceof BodyTooLargeError) {
 					return Response.json({ error: 'ETOOLARGE' }, { headers: this.corsHeaders(), status: 413 });
 				}
 				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 			}
-			if (typeof data !== 'object' || !data || data.tiddlypwa !== 1 || !data.op) {
+			if (typeof rawData !== 'object' || rawData === null || Array.isArray(rawData)) {
+				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+			}
+			const data = rawData as Record<string, unknown>;
+			if (data.tiddlypwa !== 1 || typeof data.op !== 'string' || !data.op) {
 				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 			}
 			if (ADMIN_OPS.has(data.op)) {

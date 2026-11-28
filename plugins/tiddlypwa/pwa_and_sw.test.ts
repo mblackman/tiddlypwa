@@ -17,7 +17,17 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 		pathname: '/half123/app.html',
 		href: 'https://wiki.example.com/half123/app.html#token=secret',
 	};
-	const _tw: any = {
+	const _tw: {
+		browser: boolean;
+		__tiddlypwa_manifest__?: string;
+		wiki: {
+			renderTiddler: (_type: string, title: string) => string;
+			getTiddlersWithTag: () => string[];
+			getTiddler: () => null;
+			addEventListener: () => void;
+		};
+		rootWidget: { addEventListener: () => void };
+	} = {
 		browser: true,
 		wiki: {
 			renderTiddler: (_type: string, title: string) => title.endsWith('/name') ? 'My Wiki' : '#ffffff',
@@ -27,19 +37,18 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 		},
 		rootWidget: { addEventListener: () => {} },
 	};
-	const _URL = {
-		...URL,
-		createObjectURL: () => 'blob:manifest',
-		revokeObjectURL: () => {},
-	};
 	// Preserve URL constructor while mocking createObjectURL/revokeObjectURL
-	const MockURL: any = function (input: string, base?: string) {
-		return new URL(input, base);
-	};
-	MockURL.createObjectURL = () => 'blob:manifest';
-	MockURL.revokeObjectURL = () => {};
+	const MockURL = Object.assign(
+		function (input: string, base?: string) {
+			return new URL(input, base);
+		},
+		{
+			createObjectURL: () => 'blob:manifest',
+			revokeObjectURL: () => {},
+		},
+	);
 
-	const exports: any = {};
+	const exports: { startup?: () => void } = {};
 	new Function('$tw', 'document', 'location', 'URL', 'Blob', 'exports', manifestSource)(
 		_tw,
 		_document,
@@ -48,9 +57,9 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 		Blob,
 		exports,
 	);
-	exports.startup();
+	exports.startup!();
 
-	const manifest = JSON.parse(_tw.__tiddlypwa_manifest__);
+	const manifest = JSON.parse(_tw.__tiddlypwa_manifest__ ?? '{}');
 	assertEquals(manifest.name, 'My Wiki');
 	assertEquals(manifest.short_name, 'My Wiki');
 	assertEquals(manifest.id, 'https://wiki.example.com/half123/app.html');
@@ -60,7 +69,12 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 });
 
 Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap.json, strips ?token=, and drops OPTIONS', async () => {
-	const listeners = new Map<string, (evt: any) => void>();
+	interface SwEvent {
+		waitUntil?: (p: Promise<unknown>) => void;
+		request?: Request;
+		respondWith?: (p: Promise<Response>) => void;
+	}
+	const listeners = new Map<string, (evt: SwEvent) => void>();
 	const store = new Map<string, Map<string, Response>>();
 	const deletedCaches: string[] = [];
 	const fetchedCalls: Array<{ url: string; method: string }> = [];
@@ -71,46 +85,53 @@ Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap
 	store.set('tiddlypwa:v2:/tenantB/', new Map());
 
 	const cachesMock = {
-		open: async (name: string) => {
+		open: (name: string) => {
 			if (!store.has(name)) store.set(name, new Map());
 			const m = store.get(name)!;
-			return {
-				match: async (req: Request | string) => {
+			return Promise.resolve({
+				match: (req: Request | string) => {
 					const u = typeof req === 'string' ? req : req.url;
-					return m.get(u);
+					return Promise.resolve(m.get(u));
 				},
-				put: async (req: Request | string, resp: Response) => {
+				put: (req: Request | string, resp: Response) => {
 					const u = typeof req === 'string' ? req : req.url;
 					m.set(u, resp);
+					return Promise.resolve();
 				},
-				keys: async () => [...m.keys()].map((u) => new Request(u)),
-			};
+				keys: () => Promise.resolve([...m.keys()].map((u) => new Request(u))),
+			});
 		},
-		keys: async () => [...store.keys()],
-		delete: async (name: string) => {
+		keys: () => Promise.resolve([...store.keys()]),
+		delete: (name: string) => {
 			deletedCaches.push(name);
-			return store.delete(name);
+			return Promise.resolve(store.delete(name));
 		},
 	};
 
-	const selfMock: any = {
+	const selfMock = {
 		registration: {
 			scope: 'https://wiki.example.com/tenantA/',
-			showNotification: async () => {},
+			showNotification: () => Promise.resolve(),
 		},
 		location: new URL('https://wiki.example.com/tenantA/sw.js'),
-		clients: { claim: async () => {}, openWindow: async () => {}, matchAll: async () => [] },
-		addEventListener: (type: string, fn: (evt: any) => void) => listeners.set(type, fn),
+		clients: {
+			claim: () => Promise.resolve(),
+			openWindow: () => Promise.resolve(),
+			matchAll: () => Promise.resolve([]),
+		},
+		addEventListener: (type: string, fn: (evt: SwEvent) => void) => listeners.set(type, fn),
 	};
 
-	const fetchMock = async (input: RequestInfo | URL, init?: RequestInit) => {
+	const fetchMock = (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 		const method = init?.method || (input instanceof Request ? input.method : 'GET');
 		fetchedCalls.push({ url, method });
-		return new Response('<html>app</html>', {
-			status: 200,
-			headers: { 'content-type': 'text/html; charset=utf-8', etag: '"abc"' },
-		});
+		return Promise.resolve(
+			new Response('<html>app</html>', {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8', etag: '"abc"' },
+			}),
+		);
 	};
 
 	new Function('self', 'location', 'caches', 'fetch', 'indexedDB', 'clients', swSource)(
@@ -123,8 +144,8 @@ Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap
 	);
 
 	// 1. Activate prunes legacy 'tiddlypwa' and stale v1 cache for tenantA, but preserves tenantB
-	let activatePromise = Promise.resolve();
-	listeners.get('activate')?.({ waitUntil: (p: Promise<any>) => (activatePromise = p) });
+	let activatePromise: Promise<unknown> = Promise.resolve();
+	listeners.get('activate')?.({ waitUntil: (p: Promise<unknown>) => (activatePromise = p) });
 	await activatePromise;
 	assert(deletedCaches.includes('tiddlypwa'));
 	assert(deletedCaches.includes('tiddlypwa:v1:/tenantA/'));

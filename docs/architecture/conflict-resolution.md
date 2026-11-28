@@ -7,9 +7,9 @@ In an offline-first system where devices operate disconnected for hours or days,
 ## 1. Conflict Detection Philosophy
 
 1. **Zero Data Loss**: When two devices diverge, neither edit is discarded. One version is chosen as canonical; the other is safely preserved as a dedicated conflict tiddler.
-2. **False Conflict Suppression**: If two devices make identical edits (or save without changing content), the engine detects payload equality and suppresses false conflict warnings.
+2. **False Conflict Suppression**: If two devices make identical edits (or save without changing content), the engine detects payload equality (including binary `_canonical_uri` blob SHA-256 digests) and suppresses false conflict warnings.
 3. **Transparent User Workflows**: Conflicts are announced via toast notifications, marked with a prominent banner, and managed within a dedicated Control Panel workspace.
-4. **Server-Guarded Optimistic Concurrency Control (OCC)**: While the server has zero knowledge of plaintext content, it enforces optimistic locking on ciphertext metadata: clients supply `baseMtime` (the timestamp of the version an edit was branched from). If the server already holds an update newer than `baseMtime`, the server rejects the overwrite, returns the conflicting title hash in `conflicts`, and streams the canonical server version to the client for non-destructive local resolution.
+4. **Server-Guarded Optimistic Concurrency Control (OCC)**: While the server has zero knowledge of plaintext content, it enforces optimistic locking on ciphertext metadata: clients supply `baseMtime` (the timestamp of the version an edit was branched from, or `null` for a new tiddler). If the server already holds an update newer than `baseMtime`, the server rejects the overwrite, returns the conflicting title hash in `conflicts`, and streams the canonical server version to the client for non-destructive local resolution.
 
 ---
 
@@ -58,40 +58,49 @@ flowchart TD
 
 ## 3. False Conflict Suppression (`tiddlersAreEqual`)
 
-To avoid spamming users with unnecessary conflict prompts when saving identical changes from multiple tabs or devices:
+To avoid spamming users with unnecessary conflict prompts when saving identical changes from multiple tabs or devices, `PWAStorage.tiddlersAreEqual()` compares decoded payloads while ignoring volatile timestamps and revision fields, and comparing binary blob tiddlers by their tracked SHA-256 digests (`blobRegistry`):
 
 ```javascript
-tiddlersAreEqual(a, b) {
+tiddlersAreEqual(a, b, { checkDraftTitle = false } = {}) {
     if (!a || !b) return false;
-    if ((a.text || '') !== (b.text || '')) return false;
-
-    // Volatile timestamps and revision tracking fields are excluded
-    const ignored = new Set(['modified', 'created', 'revision']);
-    const keysA = Object.keys(a).filter((k) => !ignored.has(k));
-    const keysB = Object.keys(b).filter((k) => !ignored.has(k));
-
-    if (keysA.length !== keysB.length) return false;
-    return keysA.every((k) => a[k] === b[k]);
+    if (checkDraftTitle && a['draft.title'] && b.title && a['draft.title'] !== b.title) {
+        return false;
+    }
+    // Binary blob tiddlers compare tracked SHA-256 content hashes via blobRegistry
+    // Plaintext tiddlers compare text and non-volatile fields (excluding modified/created/revision)
+    ...
 }
 ```
 
-If the payload fields and body text match exactly, the sync engine treats the collision as redundant and transparently accepts the server state.
+If the payload fields and body match, the sync engine treats the collision as redundant and transparently accepts the server state. Open drafts are also checked against incoming remote updates so remote edits arriving while a user is mid-draft produce a preserved conflict copy rather than silently overwriting the draft.
 
 ---
 
-## 4. Conflict Tiddler Data Model
+## 4. Tombstone Pruning, Reset & Bundled Plugin Safety
+
+1. **90-Day Tombstone Pruning & `tombstoneReset`**:
+   - During daily maintenance (`server/scheduler.ts`), the server prunes deleted tombstones older than 90 days and advances the wiki's `tombstone_horizon`.
+   - If a long-offline client reconnects with `lastSync < tombstone_horizon`, the server responds with `tombstoneReset: true` and streams all live tiddlers from `mtime = 0`.
+   - The client reconciles any clean local tiddler missing from the server's live set by converting it into a local tombstone (while preserving any dirty local edits not yet synced).
+2. **Bundled Plugin Tombstone Replay Guard**:
+   - On startup (`initialRead()`), TiddlyPWA replays IndexedDB deletion tombstones against file-baked tiddlers (`tiddlersInFile`) so deleted default tiddlers stay deleted.
+   - To prevent stale or accidental tombstones from breaking the wiki runtime, replay explicitly skips bundled runtime tiddlers: `$:/core`, any tiddler carrying `plugin-type` or `module-type`, and any `$:/...` tiddler with `type: application/javascript`. For eligible deleted file tiddlers, `$tw.syncer.tiddlerInfo[fileTitle]` is cleared before `this.wiki.deleteTiddler(fileTitle)`.
+
+---
+
+## 5. Conflict Tiddler Data Model
 
 When a superseded version is preserved, it is created as a first-class tiddler with standardized metadata:
 
 ### Naming Convention
 
-```javascript
+```text
 <Original Title> (Conflict YYYY-MM-DD HH:MM:SS)
 ```
 
 If multiple conflicts arise for the same title within the same second, an incrementing counter is appended:
 
-```javascript
+```text
 <Original Title> (Conflict YYYY-MM-DD HH:MM:SS 2)
 ```
 
@@ -104,11 +113,11 @@ If multiple conflicts arise for the same title within the same second, an increm
 
 ---
 
-## 5. User Interface & Resolution Workflow
+## 6. User Interface & Resolution Workflow
 
 ### 1. Alert Notification
 
-Upon completing a sync that produced conflict copies, the client displays an alert toast:
+Upon completing a sync that produced conflict copies, the client updates the conflict counter and ensures the conflict banner is visible:
 
 - Tiddler: `$:/plugins/mblackman/tiddlypwa/banner-conflict`
 - Status Counter: Updates `$:/status/TiddlyPWAConflictsCount`
@@ -117,12 +126,12 @@ Upon completing a sync that produced conflict copies, the client displays an ale
 
 A top-of-page warning banner is injected via `$:/tags/PageTemplate`:
 
-- Rendered by: [`plugins/tiddlypwa/banner-conflict.tid`](file:///Users/mblackman/workspace/gh/tiddlypwa/plugins/tiddlypwa/banner-conflict.tid)
+- Rendered by: [`plugins/tiddlypwa/banner-conflict.tid`](../../plugins/tiddlypwa/banner-conflict.tid)
 - Provides a direct action button: `Review Conflicts` (navigates to Control Panel).
 
 ### 3. Conflict Resolution Control Panel
 
-Located under **ControlPanel -> Storage and Sync -> Conflicts** ([`config-conflicts.tid`](file:///Users/mblackman/workspace/gh/tiddlypwa/plugins/tiddlypwa/config-conflicts.tid)):
+Located under **ControlPanel -> Storage and Sync -> Conflicts** ([`plugins/tiddlypwa/config-conflicts.tid`](../../plugins/tiddlypwa/config-conflicts.tid)):
 
 For each conflicted tiddler, the user can inspect both copies side by side and choose one of two actions:
 
@@ -136,7 +145,7 @@ For each conflicted tiddler, the user can inspect both copies side by side and c
 
 ---
 
-## 6. IndexedDB Transaction Decoupling (Critical Fix)
+## 7. IndexedDB Transaction Decoupling
 
 ### The Asynchronous Transaction Problem
 
@@ -152,18 +161,6 @@ TiddlyPWA enforces strict decoupling:
    - Perform all `crypto.subtle.decrypt` calls asynchronously outside of any IDB transaction.
    - Run `tiddlersAreEqual` and construct `idbWrites` and `conflictTiddlersToAdd` arrays in memory.
 2. **Phase 2: Synchronous Batch Commit**
-   - Open a single `readwrite` transaction on the `tiddlers` store:
-     ```javascript
-     const txn = this.db.transaction('tiddlers', 'readwrite');
-     const store = txn.objectStore('tiddlers');
-     for (const tid of idbWrites) {
-     	store.put(tid);
-     }
-     await new Promise((resolve, reject) => {
-     	txn.oncomplete = resolve;
-     	txn.onerror = () => reject(txn.error);
-     });
-     ```
-   - Commit all canonical writes in a single microtask turn.
+   - Open a single `readwrite` transaction on the `tiddlers` store and apply all `store.put(...)` writes synchronously in one turn before awaiting `txn.oncomplete`.
 3. **Phase 3: Runtime Notification**
    - Add conflict copies into the TiddlyWiki runtime store (`this.wiki.addTiddler(...)`), which automatically initiates background encryption and server replication for the newly generated conflict copies.

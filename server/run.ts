@@ -5,7 +5,21 @@ import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { startSchedulerLoop } from './scheduler.ts';
 
-export async function listen(args: any) {
+export interface ListenArgs {
+	dotenv?: boolean;
+	adminpwhash?: string;
+	adminpwsalt?: string;
+	basepath?: string;
+	vapidsubject?: string;
+	db?: string;
+	corsorigin?: string;
+	schedulerinterval?: string | number;
+	socket?: string;
+	port?: string | number;
+	host?: string;
+}
+
+export async function listen(args: ListenArgs) {
 	const denv = args.dotenv ? await dotenv.load() : {};
 	const envvar = (name: string) => Deno.env.get(name) ?? denv[name];
 	const adminpwhash = (args.adminpwhash ?? envvar('ADMIN_PASSWORD_HASH'))?.trim();

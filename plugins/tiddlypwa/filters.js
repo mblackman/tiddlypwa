@@ -11,6 +11,14 @@ Formatted with `deno fmt`.
 
 'use strict';
 
+/**
+ * TiddlyWiki `is[tiddlypwa]` filter operator.
+ * Matches tiddlers managed by TiddlyPWA storage (or file-backed tiddlers when negated).
+ * @param {(callback: (tiddler: unknown, title: string) => void) => void} source - Input tiddler iterator.
+ * @param {string} prefix - Filter operator prefix ('!' to negate).
+ * @param {object} _options - Filter execution options.
+ * @returns {string[]} Matching tiddler titles.
+ */
 exports.tiddlypwa = function (source, prefix, _options) {
 	const results = [];
 

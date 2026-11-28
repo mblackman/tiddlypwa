@@ -12,7 +12,11 @@ function setupTiddlyWiki() {
 		const pluginUpgrader = $tw.modules.execute('$:/core/modules/upgraders/plugins.js');
 		const origUpgrade = pluginUpgrader.upgrade;
 		if (typeof origUpgrade === 'function') {
-			pluginUpgrader.upgrade = function (wiki: any, titles: string[], tiddlers: Record<string, any>) {
+			pluginUpgrader.upgrade = function (
+				wiki: unknown,
+				titles: string[],
+				tiddlers: Record<string, Record<string, unknown>>,
+			) {
 				const origCheckVersions = $tw.utils.checkVersions;
 				$tw.utils.checkVersions = (vA: string, vB: string) => $tw.utils.compareVersions(vA, vB) === 1;
 				try {
@@ -171,7 +175,7 @@ Deno.test('Plugin Upgrade Flow: same-version plugin re-import is allowed while o
 	const currentVersion = existingPlugin.fields.version;
 
 	// 1. Re-importing same version (e.g. rebuilt plugin during development/hotfix) is NOT suppressed
-	const sameVerMap: Record<string, any> = {
+	const sameVerMap: Record<string, Record<string, unknown>> = {
 		'$:/plugins/mblackman/tiddlypwa': {
 			...existingPlugin.fields,
 			version: currentVersion,
@@ -183,7 +187,7 @@ Deno.test('Plugin Upgrade Flow: same-version plugin re-import is allowed while o
 	assertEquals(msgsSame['$:/plugins/mblackman/tiddlypwa'].includes('Blocked'), false);
 
 	// 2. Importing an older version IS suppressed
-	const olderVerMap: Record<string, any> = {
+	const olderVerMap: Record<string, Record<string, unknown>> = {
 		'$:/plugins/mblackman/tiddlypwa': {
 			...existingPlugin.fields,
 			version: '0.0.1',
@@ -265,11 +269,11 @@ Deno.test('Plugin Upgrade Flow: unpacking before uploadAppWiki updates shadow ti
 		'atob',
 		encodingSource.replace('(function () {', '').replace('})();', ''),
 	);
-	const encMod: any = { exports: {} };
+	const encMod: { exports: { b64urlEnc?: (buf: ArrayBuffer) => Promise<string> } } = { exports: {} };
 	moduleFn({ browser: true }, encMod, atob);
 
 	const utfenc = new TextEncoder();
-	const clientEtag = `"${await encMod.exports.b64urlEnc(
+	const clientEtag = `"${await encMod.exports.b64urlEnc!(
 		await crypto.subtle.digest('SHA-1', utfenc.encode(apphtml)),
 	)}-b"`;
 

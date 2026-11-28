@@ -3,81 +3,177 @@ import { assert, assertEquals } from '@std/assert';
 const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
 
+interface EncodingExports {
+	b64enc(buf: ArrayBuffer | ArrayBufferView): Promise<string>;
+	[key: string]: unknown;
+}
+
+interface IdbRequest<T = unknown> {
+	result?: T;
+	onsuccess?: (evt: { target: IdbRequest<T> }) => void;
+}
+
+interface IdbCursor {
+	key: string | number;
+	value: unknown;
+	continue: () => void;
+	update: (nv: unknown) => void;
+}
+
+interface IdbObjectStore {
+	get: (k: unknown) => IdbRequest<unknown>;
+	getAll: () => IdbRequest<unknown[]>;
+	put: (v: unknown, k?: unknown) => IdbRequest<string | number>;
+	delete: (k: unknown) => IdbRequest<undefined>;
+	openCursor: () => IdbRequest<IdbCursor | null>;
+}
+
+interface IdbTransaction {
+	oncomplete?: (evt: { target: IdbTransaction }) => void;
+	objectStore: () => IdbObjectStore;
+}
+
+interface MockIdbDatabase {
+	transaction: (names: string | string[]) => IdbTransaction;
+	close: () => void;
+}
+
+interface TiddlerRecord {
+	thash: ArrayBuffer | Uint8Array;
+	mtime: Date;
+	[key: string]: unknown;
+}
+
+interface MockClassListElement {
+	classList?: {
+		add?: (cls: string) => void;
+		remove?: (cls: string) => void;
+	};
+}
+
+interface SyncServerConfig {
+	url: string;
+	token: string;
+	lastSync: Date;
+}
+
+interface SyncStatusOptions {
+	syncing: boolean;
+	serverCount: number;
+	unsyncedCount: number;
+	error?: string;
+}
+
+interface WatcherPatchEntry {
+	patchId: string;
+	patch: {
+		createTiddler?: { title: string; text: string };
+	};
+}
+
+interface MockAdaptor {
+	db: MockIdbDatabase;
+	browserToken: string;
+	salt: Uint8Array;
+	storyListHash?: ArrayBuffer | Uint8Array;
+	tiddlersInFile?: Set<string>;
+	ackedPatchIds: Set<string>;
+	deriveKeysFromBasebits: (buf: ArrayBuffer) => Promise<void>;
+	titlehash: (title: string) => Promise<ArrayBuffer | Uint8Array>;
+	_saveTiddler: (tiddler: unknown) => Promise<unknown>;
+	_deleteTiddler: (title: string) => Promise<unknown>;
+	_syncOneUnlocked: (server: SyncServerConfig, full: boolean) => Promise<void>;
+	initialRead: () => Promise<boolean>;
+	applyPendingWatcherPatches: (patches: WatcherPatchEntry[]) => Promise<void>;
+	updateSyncUiStatus: (opts: SyncStatusOptions) => void;
+}
+
+interface MainExports {
+	adaptorClass: new (opts: { wiki: unknown }) => MockAdaptor;
+}
+
+interface SyncChangePayload {
+	thash: string;
+	baseMtime?: string | null;
+}
+
+interface SyncRequestBody {
+	clientChanges: SyncChangePayload[];
+}
+
 function createHarness() {
-	const encMod: any = { exports: {} };
+	const encMod: { exports: Partial<EncodingExports> } = { exports: {} };
 	new Function('$tw', 'module', encodingSource)({ browser: true }, encMod);
 
-	const tiddlersStore = new Map<string, any>();
-	const syncServersStore = new Map<number, any>();
-	const metadataStore = new Map<string, any>();
-	const toIdbKey = (k: any): string => {
+	const tiddlersStore = new Map<string, TiddlerRecord>();
+	const syncServersStore = new Map<number, Record<string, unknown>>();
+	const metadataStore = new Map<string, unknown>();
+	const toIdbKey = (k: unknown): string => {
 		if (k instanceof ArrayBuffer) return new Uint8Array(k).join(',');
 		if (ArrayBuffer.isView(k)) return new Uint8Array(k.buffer, k.byteOffset, k.byteLength).join(',');
 		return String(k);
 	};
-	const storeFor = (name: string): Map<any, any> => {
-		if (name === 'tiddlers') return tiddlersStore;
-		if (name === 'syncservers') return syncServersStore as any;
-		return metadataStore;
+	const storeFor = (name: string): Map<string | number, unknown> => {
+		if (name === 'tiddlers') return tiddlersStore as unknown as Map<string | number, unknown>;
+		if (name === 'syncservers') return syncServersStore as unknown as Map<string | number, unknown>;
+		return metadataStore as unknown as Map<string | number, unknown>;
 	};
-	const makeReq = <T>(val: T) => {
-		const req: any = { result: val };
+	const makeReq = <T>(val: T): IdbRequest<T> => {
+		const req: IdbRequest<T> = { result: val };
 		queueMicrotask(() => req.onsuccess?.({ target: req }));
 		return req;
 	};
-	const mockDb: any = {
+	const mockDb: MockIdbDatabase = {
 		transaction: (names: string | string[]) => {
 			const storeName = Array.isArray(names) ? names[0] : names;
 			const map = storeFor(storeName);
-			const txn: any = {};
-			queueMicrotask(() => txn.oncomplete?.({ target: txn }));
-			txn.objectStore = () => ({
-				get: (k: any) => makeReq(map.get(storeName === 'syncservers' ? Number(k) : toIdbKey(k))),
-				getAll: () => makeReq([...map.values()]),
-				put: (v: any, k?: any) => {
-					const key = storeName === 'syncservers' ? (k !== undefined ? Number(k) : 1) : toIdbKey(k ?? v.thash);
-					map.set(key, v);
-					return makeReq(key);
-				},
-				delete: (k: any) => {
-					map.delete(storeName === 'syncservers' ? Number(k) : toIdbKey(k));
-					return makeReq(undefined);
-				},
-				openCursor: () => {
-					const req: any = {};
-					const entries = [...map.entries()];
-					let idx = 0;
-					const step = () => {
-						if (idx >= entries.length) {
-							req.result = null;
+			const txn: IdbTransaction = {
+				objectStore: () => ({
+					get: (k: unknown) => makeReq(map.get(storeName === 'syncservers' ? Number(k) : toIdbKey(k))),
+					getAll: () => makeReq([...map.values()]),
+					put: (v: unknown, k?: unknown) => {
+						const record = (v && typeof v === 'object') ? v as Record<string, unknown> : null;
+						const key = storeName === 'syncservers' ? (k !== undefined ? Number(k) : 1) : toIdbKey(k ?? record?.thash);
+						map.set(key, v);
+						return makeReq(key);
+					},
+					delete: (k: unknown) => {
+						map.delete(storeName === 'syncservers' ? Number(k) : toIdbKey(k));
+						return makeReq(undefined);
+					},
+					openCursor: () => {
+						const req: IdbRequest<IdbCursor | null> = {};
+						const entries = [...map.entries()];
+						let idx = 0;
+						const step = () => {
+							if (idx >= entries.length) {
+								req.result = null;
+								req.onsuccess?.({ target: req });
+								return;
+							}
+							const [k, v] = entries[idx++];
+							req.result = {
+								key: k,
+								value: v,
+								continue: () => queueMicrotask(step),
+								update: (nv: unknown) => map.set(k, nv),
+							};
 							req.onsuccess?.({ target: req });
-							return;
-						}
-						const [k, v] = entries[idx++];
-						req.result = {
-							key: k,
-							value: v,
-							continue: () => queueMicrotask(step),
-							update: (nv: any) => map.set(k, nv),
 						};
-						req.onsuccess?.({ target: req });
-					};
-					queueMicrotask(step);
-					return req;
-				},
-			});
+						queueMicrotask(step);
+						return req;
+					},
+				}),
+			};
+			queueMicrotask(() => txn.oncomplete?.({ target: txn }));
 			return txn;
 		},
 		close() {},
 	};
 
-	const wikiMap = new Map<string, any>();
-	const statusHistory: Array<{ title: string; text: string }> = [];
-	const deletedTiddlers: string[] = [];
-
 	class MockTiddler {
-		fields: Record<string, any>;
-		constructor(fields: Record<string, any>) {
+		fields: Record<string, unknown>;
+		constructor(fields: Record<string, unknown>) {
 			this.fields = { ...fields };
 		}
 		getFieldString(name: string) {
@@ -91,7 +187,11 @@ function createHarness() {
 		}
 	}
 
-	const $tw: any = {
+	const wikiMap = new Map<string, { fields: Record<string, unknown> }>();
+	const statusHistory: Array<{ title: string; text: string }> = [];
+	const deletedTiddlers: string[] = [];
+
+	const $tw = {
 		browser: true,
 		Tiddler: MockTiddler,
 		config: { contentTypeInfo: { 'text/vnd.tiddlywiki': { encoding: 'utf8' } } },
@@ -110,17 +210,17 @@ function createHarness() {
 				querySelector: () => null,
 				querySelectorAll: () => [],
 			}),
-			addClass: (el: any, cls: string) => el?.classList?.add?.(cls),
-			removeClass: (el: any, cls: string) => el?.classList?.remove?.(cls),
+			addClass: (el: MockClassListElement | null | undefined, cls: string) => el?.classList?.add?.(cls),
+			removeClass: (el: MockClassListElement | null | undefined, cls: string) => el?.classList?.remove?.(cls),
 			toggleClass() {},
 			htmlEncode: (s: string) => String(s),
-			parseStringArray: (v: any) => Array.isArray(v) ? v : typeof v === 'string' && v ? v.split(' ') : [],
+			parseStringArray: (v: unknown) => Array.isArray(v) ? v : typeof v === 'string' && v ? v.split(' ') : [],
 			getPassword: () => '',
 		},
 		hooks: { invokeHook: () => {} },
 		syncer: {
-			tiddlerInfo: {} as Record<string, any>,
-			storeTiddler: (f: any) => wikiMap.set(f.title, new MockTiddler(f)),
+			tiddlerInfo: {} as Record<string, Record<string, unknown>>,
+			storeTiddler: (f: Record<string, unknown>) => wikiMap.set(String(f.title), new MockTiddler(f)),
 			syncFromServer: () => {},
 			updateDirtyStatus: () => {},
 			processTaskQueue: () => {},
@@ -131,11 +231,12 @@ function createHarness() {
 			isBinaryTiddler: () => false,
 			tiddlerExists: (t: string) => wikiMap.has(t),
 			isShadowTiddler: () => false,
-			addTiddler: (t: any) => {
+			addTiddler: (t: MockTiddler | Record<string, unknown>) => {
 				const fields = t instanceof MockTiddler ? t.fields : t;
-				wikiMap.set(fields.title, new MockTiddler(fields));
-				if (String(fields.title).startsWith('$:/status/TiddlyPWA')) {
-					statusHistory.push({ title: fields.title, text: String(fields.text ?? '') });
+				const title = String(fields.title);
+				wikiMap.set(title, new MockTiddler(fields));
+				if (title.startsWith('$:/status/TiddlyPWA')) {
+					statusHistory.push({ title, text: String(fields.text ?? '') });
 				}
 			},
 			deleteTiddler: (t: string) => {
@@ -145,7 +246,7 @@ function createHarness() {
 			getTiddlers: () => [...wikiMap.keys()],
 			getTiddlersWithTag: (tag: string) =>
 				[...wikiMap.values()].filter((t) => Array.isArray(t.fields.tags) && t.fields.tags.includes(tag)).map((t) =>
-					t.fields.title
+					String(t.fields.title)
 				),
 			filterTiddlers: () => [],
 			allTitles: () => [...wikiMap.keys()],
@@ -168,9 +269,14 @@ function createHarness() {
 		querySelector: () => null,
 	};
 	const _window = { addEventListener() {} };
-	const _navigator = { onLine: true, locks: { request: async (_n: string, fn: any) => await fn({}) } };
+	const _navigator = {
+		onLine: true,
+		locks: {
+			request: async (_n: string, fn: (lock: Record<string, never>) => Promise<unknown>) => await fn({}),
+		},
+	};
 
-	const mainMod: any = { exports: {} };
+	const mainMod: { exports: Partial<MainExports> } = { exports: {} };
 	new Function(
 		'$tw',
 		'require',
@@ -201,13 +307,13 @@ function createHarness() {
 		mainMod.exports,
 	);
 
-	const adaptor = new mainMod.exports.adaptorClass({ wiki: $tw.wiki });
+	const adaptor = new mainMod.exports.adaptorClass!({ wiki: $tw.wiki });
 	adaptor.db = mockDb;
 	adaptor.browserToken = 'browser-1';
 	adaptor.salt = new Uint8Array(16).fill(7);
 	return {
 		adaptor,
-		enc: encMod.exports,
+		enc: encMod.exports as EncodingExports,
 		$tw,
 		wikiMap,
 		tiddlersStore,
@@ -219,7 +325,7 @@ function createHarness() {
 	};
 }
 
-async function initCrypto(adaptor: any) {
+async function initCrypto(adaptor: MockAdaptor) {
 	const raw = new Uint8Array(32).fill(5);
 	await adaptor.deriveKeysFromBasebits(raw.buffer);
 }
@@ -243,25 +349,27 @@ Deno.test('P0-4: Multi-server sync tracks serverSyncState per server and sends e
 	const localMtimeMs = rawRec.mtime.getTime();
 	const thashB64 = await enc.b64enc(rawRec.thash);
 
-	const sentBodies: Array<{ url: string; body: any }> = [];
+	const sentBodies: Array<{ url: string; body: SyncRequestBody }> = [];
 	const origFetch = globalThis.fetch;
-	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+	globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
-		const body = JSON.parse(String(init?.body));
+		const body = JSON.parse(String(init?.body)) as SyncRequestBody;
 		sentBodies.push({ url, body });
 		// Server 1 has a clock BEHIND the client (localMtimeMs - 5000); Server 2 is ahead (+ 2000)
 		const srvTime = url.includes('s1.') ? localMtimeMs - 5000 : localMtimeMs + 2000;
-		return new Response(
-			JSON.stringify({
-				serverChanges: [],
-				successes: body.clientChanges.map((c: any) => ({ thash: c.thash, mtime: srvTime })),
-			}),
-			{
-				status: 200,
-				headers: { 'content-type': 'application/json', 'x-server-time': new Date(srvTime).toISOString() },
-			},
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					serverChanges: [],
+					successes: body.clientChanges.map((c: SyncChangePayload) => ({ thash: c.thash, mtime: srvTime })),
+				}),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json', 'x-server-time': new Date(srvTime).toISOString() },
+				},
+			),
 		);
-	}) as any;
+	}) as typeof fetch;
 
 	try {
 		await adaptor._syncOneUnlocked(server1, false);
@@ -343,9 +451,7 @@ Deno.test('P2-6 & P1-4: Tombstone keeps bundled app tiddler deleted across initi
 	assertEquals(wikiMap.has('$:/core'), true);
 
 	// Watcher patch durability: if _saveTiddler fails, patchId must NOT enter ackedPatchIds
-	adaptor._saveTiddler = async () => {
-		throw new Error('IDB QuotaExceededError');
-	};
+	adaptor._saveTiddler = () => Promise.reject(new Error('IDB QuotaExceededError'));
 	await adaptor.applyPendingWatcherPatches([
 		{
 			patchId: 'patch-fail-1',

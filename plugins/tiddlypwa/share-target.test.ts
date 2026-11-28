@@ -2,13 +2,37 @@ import { assert, assertEquals } from '@std/assert';
 
 const shareTargetSource = Deno.readTextFileSync('./plugins/tiddlypwa/share-target.js');
 
+interface ShareTiddlerFields {
+	title: string;
+	text?: string;
+	tags?: string[];
+	[key: string]: unknown;
+}
+
+interface MockShareWindow {
+	location: {
+		search: string;
+		pathname?: string;
+		hash?: string;
+		replaced?: string;
+	};
+	history?: {
+		replaceState: (_state: unknown, _title: string, url: string) => void;
+	};
+}
+
+interface ShareTargetExports {
+	after?: string[];
+	startup?: () => void;
+}
+
 Deno.test('share-target runs after story and creates/deduplicates tiddlers cleanly', () => {
 	const existingTitles = new Set<string>(['Shared Note: Hello']);
-	const tiddlers: any[] = [];
-	const navigated: any[] = [];
+	const tiddlers: ShareTiddlerFields[] = [];
+	const navigated: string[] = [];
 	const _tw = {
 		wiki: {
-			addTiddler: (t: any) => {
+			addTiddler: (t: ShareTiddlerFields) => {
 				tiddlers.push(t);
 				existingTitles.add(t.title);
 			},
@@ -20,13 +44,13 @@ Deno.test('share-target runs after story and creates/deduplicates tiddlers clean
 			},
 		},
 		Tiddler: class {
-			constructor(fields: any) {
+			constructor(fields: ShareTiddlerFields) {
 				Object.assign(this, fields);
 			}
 		},
 		Story: class {
 			constructor() {}
-			navigateTiddler(t: any) {
+			navigateTiddler(t: string) {
 				navigated.push(t);
 			}
 		},
@@ -35,7 +59,7 @@ Deno.test('share-target runs after story and creates/deduplicates tiddlers clean
 		},
 	};
 
-	const _window: any = {
+	const _window: MockShareWindow = {
 		location: {
 			search: '?share-target=1&title=Hello&text=World&url=https://example.com',
 			pathname: '/app.html',
@@ -43,7 +67,7 @@ Deno.test('share-target runs after story and creates/deduplicates tiddlers clean
 			replaced: '',
 		},
 		history: {
-			replaceState: (_state: any, _title: any, url: any) => {
+			replaceState: (_state: unknown, _title: string, url: string) => {
 				_window.location.replaced = url;
 			},
 		},
@@ -56,13 +80,13 @@ Deno.test('share-target runs after story and creates/deduplicates tiddlers clean
 		'exports',
 		shareTargetSource.replace('(function () {', '').replace('})();', ''),
 	);
-	const exports: any = {};
+	const exports: ShareTargetExports = {};
 	moduleFn(_tw, _window, { title: 'Test Doc' }, exports);
 
 	assert(Array.isArray(exports.after) && exports.after.includes('story'));
 
 	// Duplicate title should deduplicate via generateNewTitle
-	exports.startup();
+	exports.startup!();
 	assertEquals(tiddlers.length, 1);
 	assertEquals(tiddlers[0].title, 'Shared Note: Hello 1');
 	assertEquals(tiddlers[0].text, 'World\n\nhttps://example.com');
@@ -72,16 +96,16 @@ Deno.test('share-target runs after story and creates/deduplicates tiddlers clean
 
 	// Titleless share should call formatDateString as a function (never return [object Object])
 	_window.location.search = '?share-target=1&text=QuickNote';
-	exports.startup();
+	exports.startup!();
 	assertEquals(tiddlers.length, 2);
 	assertEquals(tiddlers[1].title, 'Shared Note: 2026-11-23 12:00:00');
 	assertEquals(tiddlers[1].title.includes('[object Object]'), false);
 });
 
 Deno.test('share-target does nothing if share-target=1 is missing', () => {
-	const tiddlers: any[] = [];
-	const _tw = { wiki: { addTiddler: (t: any) => tiddlers.push(t) } };
-	const _window: any = { location: { search: '?title=Hello' } };
+	const tiddlers: ShareTiddlerFields[] = [];
+	const _tw = { wiki: { addTiddler: (t: ShareTiddlerFields) => tiddlers.push(t) } };
+	const _window: MockShareWindow = { location: { search: '?title=Hello' } };
 
 	const moduleFn = new Function(
 		'$tw',
@@ -90,10 +114,10 @@ Deno.test('share-target does nothing if share-target=1 is missing', () => {
 		'exports',
 		shareTargetSource.replace('(function () {', '').replace('})();', ''),
 	);
-	const exports: any = {};
+	const exports: ShareTargetExports = {};
 	moduleFn(_tw, _window, {}, exports);
 
-	exports.startup();
+	exports.startup!();
 
 	assertEquals(tiddlers.length, 0);
 });

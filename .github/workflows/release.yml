@@ -25,8 +25,11 @@ jobs:
       - name: Check formatting
         run: deno fmt --check --ignore='**/*.css' plugins server scripts tiddlers
 
-      - name: Lint server and scripts
-        run: deno lint server scripts
+      - name: Lint code
+        run: deno task lint
+
+      - name: Type check
+        run: deno task check
 
       - name: Build default app
         run: deno task build:all

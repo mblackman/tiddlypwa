@@ -6,6 +6,7 @@ module-type: library
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
+// deno-lint-ignore-file -- Vendored third-party QR code generator (qrcode-generator adaptation)
 (function () {
 	'use strict';
 

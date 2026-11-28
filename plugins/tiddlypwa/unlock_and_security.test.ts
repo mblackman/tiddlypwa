@@ -1,7 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 
-const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
 const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
 const qrMacroSource = Deno.readTextFileSync('./plugins/tiddlypwa/macro-qrcode.js');

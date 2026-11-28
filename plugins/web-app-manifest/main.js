@@ -12,6 +12,19 @@ Formatted with `deno fmt`.
 
 	if (!$tw.browser) return;
 
+	/**
+	 * @typedef {object} ManifestIcon
+	 * @property {string} src - Data URI for the icon image.
+	 * @property {string} type - MIME type of the icon tiddler.
+	 * @property {string} sizes - Icon dimensions string or 'any'.
+	 * @property {string} purpose - Web app manifest icon purpose.
+	 */
+
+	/**
+	 * Initializes dynamic Web App Manifest generation and keeps the document
+	 * `<link rel="manifest">` synchronized with relevant wiki tiddler changes.
+	 * @returns {void}
+	 */
 	exports.startup = function () {
 		let link = document.querySelector('head > link[rel=manifest]');
 		if (!link) {
@@ -20,12 +33,22 @@ Formatted with `deno fmt`.
 			document.head.appendChild(link);
 		}
 
+		/**
+		 * Checks whether a changed tiddler title may affect the generated web app manifest.
+		 * @param {string} x - Tiddler title.
+		 * @returns {boolean} True if the tiddler could affect manifest output.
+		 */
 		function isTiddlerMaybeRelevant(x) {
 			return x !== '$:/StoryList' && x !== '$:/HistoryList' && x.startsWith('$:/') && !x.startsWith('$:/state') &&
 				!x.startsWith('$:/temp') &&
 				!x.startsWith('$:/status');
 		}
 
+		/**
+		 * Converts an icon tiddler into a Web App Manifest icon entry.
+		 * @param {string} x - Tiddler title.
+		 * @returns {ManifestIcon} Manifest icon descriptor.
+		 */
 		function parseIconTiddler(x) {
 			const fields = $tw.wiki.getTiddler(x).fields;
 
@@ -39,6 +62,10 @@ Formatted with `deno fmt`.
 			};
 		}
 
+		/**
+		 * Rebuilds the Web App Manifest JSON blob and updates `<link rel="manifest">`.
+		 * @returns {void}
+		 */
 		function render() {
 			try {
 				URL.revokeObjectURL(link.href);

@@ -1,6 +1,6 @@
 # System Overview & Architecture
 
-**TiddlyPWA** is an offline-first, client-side encrypted personal wiki solution. It embeds [TiddlyWiki 5](https://tiddlywiki.com) within a modern Progressive Web App (PWA) architecture backed by zero-knowledge synchronization to a lightweight server.
+**TiddlyPWA** is an offline-first, client-side encrypted personal wiki solution. It embeds [TiddlyWiki 5](https://tiddlywiki.com) within a modern Progressive Web App (PWA) architecture backed by zero-knowledge synchronization to a lightweight Deno server.
 
 ---
 
@@ -10,8 +10,8 @@
 2. **Zero-Knowledge Security**: The server is treated as an untrusted carrier. It stores only ciphertexts, Initialization Vectors (IVs), cryptographic salts, keyed HMAC digests, and monotonic timestamps. It has no mechanism to decrypt wiki contents.
 3. **Dual Storage Model**:
    - **Wiki Content (Tiddlers)**: Stored individually in encrypted form in client IndexedDB and synchronized with server SQLite.
-   - **Wiki Engine & Core Extensions (App HTML)**: Standalone compiled HTML file containing the TiddlyWiki boot kernel, themes, and plugins. New wikis automatically fall back to the server's pre-compressed default build (`server/default_app/`), requiring zero manual seeding. Users can customize their app and upload overrides, or revert back to default at any time.
-4. **Multi-Tenancy & Lightweight Footprint**: A single backend server instance written in Deno and backed by an embedded SQLite database can securely host hundreds of independent wikis with strict data isolation.
+   - **Wiki Engine & Core Extensions (App HTML)**: Standalone compiled HTML file containing the TiddlyWiki boot kernel, themes, and plugins. New wikis automatically fall back to the server's pre-compressed default build (`server/default_app/`), requiring zero manual seeding. Custom app uploads (`op: "uploadapp"`) are disabled by default for security and can be opted into via `ALLOW_CUSTOM_APP_UPLOAD=true`; admins can revert any wiki back to the default build via `resetapp` or `resetallapps`.
+4. **Multi-Tenancy & Lightweight Footprint**: A single backend server instance written in Deno and backed by an embedded `node:sqlite` database can securely host hundreds of independent wikis with strict data isolation.
 
 ---
 
@@ -24,8 +24,8 @@ flowchart TD
         Syncer["TiddlyWiki Core Syncer"]
         Adaptor["TiddlyPWA Adaptor (PWAStorage)"]
         Crypto["WebCrypto + Argon2id WASM"]
-        IDB[("Client IndexedDB\n(tiddlypwa:path)")]
-        SW["Service Worker (sw.js)\nCache: 'tiddlypwa'"]
+        IDB[("Client IndexedDB\n(tiddlypwa:path & tiddlypwa-push:scope)")]
+        SW["Service Worker (sw.js)\nCache: 'tiddlypwa:v2:<scope>'"]
         Tabs["BroadcastChannel\n& Web Locks API"]
 
         UI <--> Syncer
@@ -36,19 +36,24 @@ flowchart TD
         SW -->|Intercepts document requests| UI
     end
 
-    subgraph Network ["Transport (HTTPS / WSS)"]
+    subgraph Network ["Transport (HTTPS)"]
         HTTPS_RPC["POST /tid.dly (JSON-RPC)"]
         SSE_MONITOR["GET /tid.dly?op=monitor (SSE)"]
         STATIC_APP["GET /:halftoken/app.html"]
+        HEALTHZ["GET /healthz"]
     end
 
     subgraph ServerNode ["Sync Server (Deno 2.x)"]
         App["TiddlyPWASyncApp (server/app.ts)"]
+        ArgonW["Argon2 Worker (server/argon_worker.ts)"]
+        Sched["Scheduler Loop (server/scheduler.ts)"]
         Chan["Deno BroadcastChannel (In-Process Bus)"]
         SQLiteEngine["SQLiteDatastore (server/sqlite.ts)"]
-        DB[("Embedded SQLite DB\n(WAL Mode / Strict)")]
+        DB[("Embedded node:sqlite DB\n(WAL Mode / STRICT)")]
 
         App <--> SQLiteEngine
+        App -.->|Admin Auth| ArgonW
+        Sched <--> SQLiteEngine
         SQLiteEngine <--> DB
         App <--> Chan
     end
@@ -59,6 +64,7 @@ flowchart TD
     HTTPS_RPC --> App
     SSE_MONITOR --> App
     STATIC_APP --> App
+    HEALTHZ --> App
 ```
 
 ---
@@ -72,28 +78,31 @@ flowchart TD
 The central coordinator implementing TiddlyWiki's `syncadaptor` interface. It:
 
 - Intercepts tiddler CRUD operations (`saveTiddler`, `loadTiddler`, `deleteTiddler`).
-- Orchestrates cryptographic derivation via WebCrypto and the Argon2 WebAssembly worker.
-- Manages local persistence across IndexedDB object stores (`tiddlers`, `metadata`, `session`, `syncservers`).
-- Implements background synchronization loops, multi-tab coordination, and conflict resolution workflows.
+- Orchestrates cryptographic derivation via WebCrypto, the Argon2id WebAssembly worker, and optional WebAuthn PRF biometric unlock.
+- Scrubs pairing URL hash parameters (`#token=...&salt=...&key=...`) immediately upon boot using `history.replaceState(...)`, resetting `$tw.locationHash = '#'`, and clearing `$:/info/url/hash` so pairing secrets never persist in `window.location.hash` or open bogus missing tiddlers when `boot-gate.js` releases.
+- Manages local persistence across IndexedDB object stores (`tiddlers`, `metadata`, `session`, `syncservers`) plus the Service Worker push state DB (`tiddlypwa-push:<scopePathname>`).
+- Skips bundled runtime tiddlers (`$:/core`, `plugin-type`, `module-type`, and `$:/...` `application/javascript` modules) during initial tombstone replay so stale tombstones cannot delete bundled plugins or core modules.
+- Implements background synchronization loops, multi-tab coordination, push/watcher registration, and non-destructive conflict resolution.
 
-#### `BootstrapModal` (`plugins/tiddlypwa/bootstrap.js`)
+#### `boot-gate.js` & `BootstrapModal` (`plugins/tiddlypwa/boot-gate.js`, `plugins/tiddlypwa/bootstrap.js`)
 
 Responsible for first-boot orchestration:
 
-- Fetches `bootstrap.json` to identify whether the instance is in documentation mode (`docs`), fresh synchronized mode (`fresh`), existing synchronized mode (`existing`), or standalone local mode (`localonly`).
-- Renders an interactive login modal for password entry, token configuration, and salt ingestion.
-- Displays responsive progress feedback during initial Argon2id key derivation and tiddler decryption.
+- `boot-gate.js` defers TiddlyWiki's `story` and `render` startup tasks until `PWAStorage` finishes initial decryption or needs to display interactive unlock UI (with a 15-second safety timeout), preventing a flash of unencrypted/file-baked tiddlers.
+- `BootstrapModal` fetches `bootstrap.json` to identify whether the instance is in documentation mode (`docs`), fresh synchronized mode (`fresh`), existing synchronized mode (`existing`), or standalone local mode (`localonly`).
+- Renders a personalized splash screen and interactive login modal for password entry, biometric unlock, token configuration, and salt ingestion, with live progress feedback during Argon2id key derivation and tiddler decryption.
 
 #### `PWASaver` & `DummySaver` (`plugins/tiddlypwa/saver.js`, `plugins/tiddlypwa/kill-put-saver.js`)
 
-- `PWASaver` intercepts manual save clicks and routes them to either local storage commit or full application HTML upload.
+- `PWASaver` intercepts manual save clicks and routes them to the save/export modal. `exports.canSave` aligns with `globalThis.isSecureContext` (with a safe fallback checking `https:`, `localhost`, `127.0.0.1`, and `[::1]` when `isSecureContext` is undefined), enabling saving on all secure and loopback origins.
 - `DummySaver` neutralizes TiddlyWiki's legacy `$:/core/modules/savers/put.js` module, which unhelpfully emits premature `OPTIONS` and `HEAD` network requests during startup.
 
 #### `sw.js` (Service Worker)
 
-- Employs a **Stale-While-Revalidate (SWR)** caching strategy for document requests.
-- Caches the compiled `app.html` bundle into CacheStorage (`tiddlypwa`).
-- Revalidates in the background against the server; if the server serves a newer ETag, broadcasts an `{ op: 'refresh' }` message to client tabs to prompt for an instant update.
+- Employs a **Stale-While-Revalidate (SWR)** caching strategy for same-origin `GET` requests (excluding `/tid.dly` and `/bootstrap.json`).
+- Isolates CacheStorage per registration scope using `tiddlypwa:v2:${SCOPE_PATH}` (derived from `self.registration.scope` pathname). Multiple wikis hosted on the same origin under different paths never share or overwrite each other's cached `app.html`. On `activate`, legacy `'tiddlypwa'` and superseded caches for the same scope are pruned.
+- Revalidates in the background using conditional `If-None-Match` requests (short-circuiting on `304 Not Modified`) and a body-less header clone to avoid double-buffering multi-megabyte HTML in memory; if the server serves a newer ETag, broadcasts `{ op: 'refresh' }` to client tabs.
+- Handles incoming RFC 8291 Web Push events (decrypting client-encrypted Tier 2/3 envelopes via `pushKey` in `tiddlypwa-push:<scopePathname>`) and `notificationclick` routing.
 
 #### Web App Manifest Generator (`plugins/web-app-manifest/main.js`)
 
@@ -109,34 +118,40 @@ Responsible for first-boot orchestration:
 The unified HTTP request handler:
 
 - Implements route decorators (`@route`, `@adminAuth`, `@getWiki`) over web-standard `Request` and `Response`.
-- Handles JSON-RPC operations at `/tid.dly` (`sync`, `uploadapp`, `list`, `create`, `delete`, `reauth`).
-- Streams real-time Server-Sent Events (SSE) at `/tid.dly?op=monitor`.
-- Serves static wiki bundles at `/:halftoken/:filename` with Brotli decompression or pass-through based on `Accept-Encoding` headers.
-- Employs streaming JSON chunking (`streamsponse`) for syncing large tiddler deltas without excessive memory buffering.
+- Handles JSON-RPC operations at `/tid.dly` (`sync`, `verify_auth`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_info`, `push_subscribe`, `push_unsubscribe`, `push_test`, `sync_schedules`, `sync_watchers`, `list_watchers`, `run_watcher`) and liveness checks at `GET /healthz`.
+- Isolates admin password Argon2 verification inside a zero-permission Deno Worker (`server/argon_worker.ts`) with a 5-second timeout and concurrency cap (`ADMIN_VERIFY_MAX_INFLIGHT = 4`), paired with per-IP and global admin auth failure rate limiting (honoring proxy headers only when `TRUST_PROXY=true`).
+- Locks down `op: "uploadapp"` by default (`403 EFORBIDDEN`) unless `ALLOW_CUSTOM_APP_UPLOAD=true`.
+- Streams real-time Server-Sent Events (SSE) at `GET /tid.dly?op=monitor` with 25-second keepalive pings and clean teardown on `shutdown()`.
+- Serves static wiki bundles at `/:halftoken/:filename` using native `node:zlib` Brotli compression/decompression (quality 8, 50 MiB decompression cap) with pass-through when the client advertises `Accept-Encoding: br`.
+- Streams large sync deltas via keyset-paginated (`tiddlersChangedPage`, `PAGE_SIZE = 16`) chunked JSON (`streamsponse`) without buffering entire wikis in server RAM.
 
 #### `SQLiteDatastore` (`server/sqlite.ts`)
 
-- Wraps embedded SQLite using `sqlite` library with strict PRAGMAs (`foreign_keys = ON; user_version = 2`).
-- Provides atomic transactions for multi-row sync operations.
+- Built on Deno's native `node:sqlite` (`DatabaseSync` and `StatementSync`), requiring no external SQLite driver.
+- Configures file-backed databases with `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;` and all databases with `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;` (`user_version = 5`).
+- Wraps multi-row write operations in `BEGIN IMMEDIATE` transactions (with nested `SAVEPOINT` support) to prevent lock-upgrade deadlocks under concurrent writers.
 - Enforces multi-tenant data isolation by composite primary keys `(token, thash)` on `tiddlers` and `(token, name)` on `wikifiles`.
-- Executes monotonic Last-Write-Wins (LWW) upserts:
+- Executes atomic Optimistic Concurrency Control (OCC) upserts:
   ```sql
+  -- 1. Try insert for new tiddlers
   INSERT INTO tiddlers (token, thash, iv, ct, sbiv, sbct, mtime, deleted)
   VALUES (:token, :thash, :iv, :ct, :sbiv, :sbct, :mtime, :deleted)
-  ON CONFLICT (token, thash) DO UPDATE SET
-      iv = excluded.iv,
-      ct = excluded.ct,
-      sbiv = excluded.sbiv,
-      sbct = excluded.sbct,
-      mtime = excluded.mtime,
-      deleted = excluded.deleted
-  WHERE excluded.mtime > mtime;
+  ON CONFLICT (token, thash) DO NOTHING;
+
+  -- 2. If row exists, conditionally update only when server mtime <= baseMtime
+  UPDATE tiddlers SET
+      iv = :iv, ct = :ct, sbiv = :sbiv, sbct = :sbct,
+      mtime = :mtime, deleted = :deleted
+  WHERE token = :token AND thash = :thash AND mtime <= :baseMtime;
   ```
+  (Legacy clients omitting `baseMtime` fall back to `WHERE mtime < :clientMtime` with `clientMtime` clamped to `now + 60s`.)
 
-#### CLI Runners & Utilities (`server/run.ts`, `server/hash-admin-password.ts`)
+#### Scheduler, Watchers & CLI Runners (`server/scheduler.ts`, `server/watcher_runner.ts`, `server/run.ts`, `server/hash-admin-password.ts`)
 
-- `run.ts`: Bootstraps the application over TCP (`--port`, `--host`) or Unix domain sockets (`--socket`), parsing command-line flags and environment variables via `@std/dotenv` and `@std/cli`.
-- `hash-admin-password.ts`: Interactive CLI utility prompting for an administrative secret and generating Argon2 salt and hash strings for production environment configuration.
+- `scheduler.ts`: Runs a non-overlapping background loop (default every 30s, configurable via `SCHEDULER_INTERVAL_MS`) that dispatches due `scheduled_notifications`, evaluates cron-matched `watcher_modules`, and executes daily maintenance (pruning tombstones older than 90 days, pruning old/excess pending patches, cleaning orphaned file blobs, and running `PRAGMA wal_checkpoint(PASSIVE)`).
+- `watcher_runner.ts`: Executes Ed25519-signed watcher modules inside a concurrency-capped (`MAX_CONCURRENT_WATCHERS = 2`) pool of zero-permission Deno Workers with SSRF-guarded `host.fetch`.
+- `run.ts`: Bootstraps the application over TCP (`--port`, `--host`) or Unix domain sockets (`--socket`), parsing CLI flags and environment variables via `@std/dotenv` and `@std/cli/parse-args`. Handles `SIGTERM`/`SIGINT` gracefully by stopping the scheduler, aborting active SSE streams (`app.shutdown()`), draining in-flight HTTP requests (up to 5s), running `PRAGMA wal_checkpoint(TRUNCATE)` via `checkpointAndClose()`, and removing any Unix socket file.
+- `hash-admin-password.ts`: Interactive CLI utility prompting for an administrative secret and generating Base64URL Argon2 salt and hash strings for production configuration.
 
 ---
 
@@ -146,12 +161,17 @@ The following state diagram illustrates the client lifecycle from initial HTTP b
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Bootstrapping: Load HTML / SW Cache
-    Bootstrapping --> CheckSession: Open IndexedDB (tiddlypwa:path)
+    [*] --> Bootstrapping: Load HTML / SW Cache (boot-gate defers render)
+    Bootstrapping --> ScrubPairUrl: Parse & scrub #token/#salt/#key & $:/info/url/hash
+    ScrubPairUrl --> CheckSession: Open IndexedDB (tiddlypwa:path)
 
     state CheckSession <<choice>>
-    CheckSession --> DecryptAll: Session keys remembered in IDB
+    CheckSession --> DecryptAll: Session keys remembered / instant pairKey
+    CheckSession --> BiometricUnlock: WebAuthn PRF session stored
     CheckSession --> FetchBootstrap: Fresh load or no session
+
+    BiometricUnlock --> DecryptAll: PRF unwrap basebits
+    BiometricUnlock --> FetchBootstrap: User cancels / falls back
 
     FetchBootstrap --> PromptPassword: Server state = fresh / existing / localonly
     FetchBootstrap --> DocsMode: Server state = docs
@@ -163,10 +183,11 @@ stateDiagram-v2
         [*] --> FetchEncryptedRows: Load all rows from IDB
         FetchEncryptedRows --> DecryptMetadata: AES-GCM (Skinny Tiddlers)
         DecryptMetadata --> DecryptBody: Eager load system & tags
-        DecryptBody --> BatchCommitWiki: Synchronous storeTiddler()
+        DecryptBody --> ReplayTombstones: Replay deletes (skip bundled core/plugins)
+        ReplayTombstones --> BatchCommitWiki: Synchronous storeTiddler()
     }
 
-    DecryptAll --> ActiveRuntime: ready = true
+    DecryptAll --> ActiveRuntime: ready = true (release boot-gate)
     DocsMode --> [*]
 
     state ActiveRuntime {
@@ -176,7 +197,7 @@ stateDiagram-v2
         EncryptAndStore --> BroadcastTab: postMessage to BroadcastChannel
         BroadcastTab --> ScheduleSync: Debounce (1000ms)
         ScheduleSync --> PerformSync: Acquire Web Lock & POST /tid.dly
-        PerformSync --> Idle: Update lastSync timestamp
+        PerformSync --> Idle: Update lastSync & per-server sync state
     }
 ```
 
@@ -185,12 +206,12 @@ stateDiagram-v2
 ## 5. Offline & Network Resilience Guarantees
 
 1. **Read Offline Availability**:
-   - The Service Worker serves the entire application envelope (`app.html`) instantly from `CacheStorage`.
+   - The Service Worker serves the entire application envelope (`app.html`) instantly from its scope-isolated `CacheStorage` bucket (`tiddlypwa:v2:<scope>`).
    - IndexedDB loads the encrypted wiki payload locally, allowing complete offline decryption and viewing.
 2. **Write Offline Durability**:
    - Tiddler changes are encrypted and written to IndexedDB immediately upon saving in the UI.
-   - If the network is unreachable, `backgroundSync()` fails gracefully, leaving local timestamps intact.
-   - Once the browser fires an `online` event or visibility returns (`visibilitychange`), `backgroundSync()` triggers automatically and synchronizes accumulated deltas.
+   - If the network is unreachable, `backgroundSync()` fails gracefully, leaving local timestamps and dirty state intact.
+   - Once the browser fires an `online` event or visibility returns (`visibilitychange`), `backgroundSync()` triggers automatically and synchronizes accumulated deltas; `pagehide` / `visibilitychange` (`hidden`) also flushes pending local syncs.
 3. **Multi-Tab Safety**:
    - `BroadcastChannel("tiddlypwa-changes:<path>")` keeps multiple open browser tabs synchronized locally in real time.
    - `navigator.locks.request("tiddlypwa:<path>")` serializes remote sync network executions so concurrent tabs never cause race conditions against the server.

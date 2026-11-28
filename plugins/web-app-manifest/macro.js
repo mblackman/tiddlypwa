@@ -16,6 +16,10 @@ Formatted with `deno fmt`.
 
 	exports.params = [];
 
+	/**
+	 * Returns the current web app manifest JSON encoded as a URI component wrapped in backticks.
+	 * @returns {string} Backtick-wrapped URI-encoded manifest string.
+	 */
 	exports.run = function () {
 		return '`' + encodeURIComponent($tw.__tiddlypwa_manifest__) + '`';
 	};

@@ -2,7 +2,18 @@ import { assertEquals, assertRejects } from '@std/assert';
 
 const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 
-function loadEncoding(mockAtob = atob) {
+interface MockBlobInstance {
+	parts: Uint8Array[];
+	options: { type: string };
+}
+
+interface EncodingExports {
+	decodeDataToBlob(buf: ArrayBuffer | ArrayBufferView, mime: string): Promise<Blob>;
+	encodeBinaryBytes(bytes: Uint8Array, pad: number): Promise<Uint8Array>;
+	decodeDataToBytes(buf: ArrayBuffer | ArrayBufferView): Promise<Uint8Array>;
+}
+
+function loadEncoding(mockAtob = atob): EncodingExports {
 	const _tw = { browser: true };
 	const moduleFn = new Function(
 		'$tw',
@@ -10,9 +21,9 @@ function loadEncoding(mockAtob = atob) {
 		'atob',
 		encodingSource.replace('(function () {', '').replace('})();', ''),
 	);
-	const module: { exports: Record<string, (...args: any[]) => any> } = { exports: {} };
+	const module: { exports: Partial<EncodingExports> } = { exports: {} };
 	moduleFn(_tw, module, mockAtob);
-	return module.exports;
+	return module.exports as EncodingExports;
 }
 
 Deno.test('decodeDataToBlob returns correct Blob for binary data', async () => {
@@ -39,7 +50,7 @@ Deno.test('decodeDataToBlob returns correct Blob for binary data', async () => {
 		const ui8 = new Uint8Array(buffer);
 		ui8.set([10, 20, 30], 5);
 
-		const blob = await mod.decodeDataToBlob(buffer, 'image/png');
+		const blob = (await mod.decodeDataToBlob(buffer, 'image/png')) as unknown as MockBlobInstance;
 		assertEquals(blob.options.type, 'image/png');
 		assertEquals(blob.parts[0].length, 3);
 		assertEquals(blob.parts[0][0], 10);

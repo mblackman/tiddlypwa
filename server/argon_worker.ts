@@ -1,12 +1,25 @@
 import * as argon from 'argon2ian';
 
-self.onmessage = (e: MessageEvent<{ pw: Uint8Array; salt: Uint8Array; hash: Uint8Array }>) => {
+interface ArgonVerifyRequest {
+	pw: Uint8Array;
+	salt: Uint8Array;
+	hash: Uint8Array;
+}
+
+interface WorkerSelf {
+	onmessage: ((e: MessageEvent<ArgonVerifyRequest>) => void) | null;
+	postMessage(message: { ok: boolean } | { ready: true }): void;
+}
+
+const workerSelf = self as unknown as WorkerSelf;
+
+workerSelf.onmessage = (e: MessageEvent<ArgonVerifyRequest>) => {
 	try {
 		const ok = argon.verify(e.data.pw, e.data.salt, e.data.hash);
-		self.postMessage({ ok });
+		workerSelf.postMessage({ ok });
 	} catch (_err) {
-		self.postMessage({ ok: false });
+		workerSelf.postMessage({ ok: false });
 	}
 };
 
-self.postMessage({ ready: true });
+workerSelf.postMessage({ ready: true });

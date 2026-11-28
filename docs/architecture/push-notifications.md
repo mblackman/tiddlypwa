@@ -8,8 +8,8 @@
 
 Before authoring notifications, enable Web Push on your device:
 
-1. Ensure your TiddlyPWA wiki is synced with a TiddlyPWA server (`$:/ControlPanel` → **TiddlyPWA** → **Synchronization**).
-2. Scroll down to **Push Notifications** in the TiddlyPWA Control Panel tab (or open `$:/plugins/mblackman/tiddlypwa/config-push`).
+1. Ensure your TiddlyPWA wiki is synced with a TiddlyPWA server (`$:/ControlPanel` -> **Storage and Sync** -> **Synchronization**).
+2. Open the **Push Notifications** tab in the TiddlyPWA Control Panel (`$:/plugins/mblackman/tiddlypwa/config-push`).
 3. Click **Enable Push Notifications on This Device** and grant browser notification permission.
 4. Click **Send Test Push** to verify end-to-end delivery.
 
@@ -31,9 +31,9 @@ TiddlyPWA provides three complementary tiers depending on how your notification 
 
 ## 3. Tier 1: Sandboxed Server Watchers (`module-type: pwa-watcher`)
 
-Tier 1 watchers are JavaScript ES module tiddlers that you write in your TiddlyWiki. When you create or edit a watcher tiddler, TiddlyPWA signs its code and configuration with your client-side Ed25519 key (`watcherSignKey`) and syncs it to the server.
+Tier 1 watchers are JavaScript ES module tiddlers that you write in your TiddlyWiki. When you create or edit a watcher tiddler, TiddlyPWA signs its code hash and configuration with your client-side Ed25519 key (`watcherSignKey`) and syncs it to the server.
 
-The server executes your watcher on its cron schedule inside an **isolated, zero-permission Deno Worker** (`permissions: "none"`, 10-second timeout) and proxies outbound HTTP requests only to domains listed in your `allowed-hosts` field (with DNS/IP SSRF validation).
+The server executes your watcher on its cron schedule inside an **isolated, zero-permission Deno Worker** (all permissions explicitly `false`, 8-second default timeout, concurrency capped at `MAX_CONCURRENT_WATCHERS = 2` with per-watcher in-flight deduplication) and proxies outbound HTTP requests only to exact hostnames listed in `allowed-hosts` (with DNS/IP SSRF validation).
 
 ### 3.1 Watcher Tiddler Fields
 
@@ -43,64 +43,61 @@ Create a tiddler with `type: application/javascript` and `module-type: pwa-watch
 | :-------------- | :------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `type`          | **Yes**  | Must be `application/javascript`.                                                                                                                                                                                                 |
 | `module-type`   | **Yes**  | Must be `pwa-watcher`. (TiddlyPWA automatically excludes `pwa-watcher` tiddlers from browser boot execution and reload warnings.)                                                                                                 |
-| `watcher-id`    | **Yes**  | Unique identifier for this watcher (e.g., `myplugin.hn.rss`). Used to scope persistent server state (`state_json`).                                                                                                               |
+| `watcher-id`    | **Yes**  | Unique identifier for this watcher (e.g., `myplugin.hn.rss`). Used to scope persistent server state (`state_json`, max 64 KiB).                                                                                                   |
 | `schedule-cron` | **Yes**  | Standard 5-field cron expression (`minute hour day-of-month month day-of-week`, e.g., `0 */6 * * *` for every 6 hours, or `*/15 * * * *` for every 15 minutes). Evaluated in your browser's IANA timezone (synced automatically). |
-| `allowed-hosts` | **Yes**  | Comma-separated list of allowed outbound hostnames (e.g., `news.ycombinator.com, api.github.com`). Subdomains of listed hosts are also permitted.                                                                                 |
-| `config-filter` | No       | TiddlyWiki filter selecting tiddlers to snapshot and pass into `context.items` on the server (e.g., `[tag[Watchlist]!has[draft.of]]`).                                                                                            |
+| `allowed-hosts` | **Yes**  | Comma- or whitespace-separated list of exact allowed outbound hostnames (e.g., `news.ycombinator.com, api.github.com`). Subdomains must be listed explicitly.                                                                     |
+| `config-filter` | No       | TiddlyWiki filter selecting tiddlers to snapshot and pass into `items` on the server (e.g., `[tag[Watchlist]!has[draft.of]]`).                                                                                                    |
 | `enabled`       | No       | Set to `no` or `false` to disable the watcher on the server without deleting the tiddler. Defaults to enabled (`yes`).                                                                                                            |
 
-### 3.2 Module Contract: `export async function evaluate(context, host)`
+### 3.2 Module Contract: `export async function evaluate(items, host)`
 
-Your watcher tiddler must export an async `evaluate(context, host)` function:
+Your watcher tiddler must export an async `evaluate(items, host)` function:
 
 ```javascript
-export async function evaluate(context, host) {
-	// context.watcherId: string ("myplugin.hn.rss")
-	// context.now: number (epoch ms)
-	// context.items: Array<{ title, text, tags, fields }> (tiddlers matched by config-filter)
-	// context.state: Record<string, any> (persistent JSON state from previous runs)
+export async function evaluate(items, host) {
+	// items: Array<{ title: string, fields: Record<string, string> }> (tiddlers matched by config-filter)
 	return [];
 }
 ```
 
 ### 3.3 The `host` Scraping & State API
 
-Inside `evaluate(context, host)`, the `host` object provides asynchronous helpers:
+Inside `evaluate(items, host)`, the `host` object provides helpers:
 
 - **`await host.fetch(url, options?)`**
-  Fetches an HTTP/HTTPS URL whose hostname matches `allowed-hosts`. Automatically sends cached `If-None-Match` (`ETag`) and `If-Modified-Since` (`Last-Modified`) headers from previous runs.
-  - `options`: `{ method?: 'GET' | 'HEAD', headers?: Record<string, string>, timeoutMs?: number }`
+  Fetches an HTTP/HTTPS `GET` URL whose hostname matches `allowed-hosts` (follows up to 3 redirects manually, re-validating each hop; pins resolved IP for `http:` requests to prevent DNS-rebinding TOCTOU). When `options.cacheKey` is supplied, automatically sends cached `If-None-Match` (`ETag`) and `If-Modified-Since` (`Last-Modified`) headers from previous runs.
+  - `options`: `{ cacheKey?: string, headers?: Record<string, string> }` (`host`, `authorization`, and `cookie` headers are stripped).
   - Returns:
     ```ts
     {
     	ok: boolean; // true if status is 200..299 (false on 304 Not Modified)
     	status: number; // HTTP status code
     	notModified: boolean; // true if server returned 304 Not Modified
-    	body: string; // Response text (up to 2 MB)
+    	body: string; // Response text (up to 2 MiB)
     	headers: Record<string, string>;
     }
     ```
 - **`await host.extractJsonLd(html, schemaType?)`**
   Extracts and parses all `<script type="application/ld+json">` blocks from an HTML string (flattening `@graph` arrays). If `schemaType` is provided (e.g., `'Product'` or `'Book'`), filters to matching `@type` objects.
 - **`await host.queryHtml(html, cssSelector)`**
-  Parses HTML using `linkedom` on the server and returns an array of matching elements:
+  Parses HTML using the built-in zero-dependency HTML/CSS selector engine inside the worker and returns an array of matching elements:
   `Array<{ tag: string, text: string, html: string, attrs: Record<string, string> }>`.
 - **`await host.parseXml(xml)`**
-  Parses RSS 2.0 (`<item>`) or Atom (`<entry>`) XML feeds and returns:
-  `{ items: Array<{ title: string, link: string, guid: string, pubDate: string, description: string }> }`.
-- **`await host.matchRegex(text, pattern, flags?)`**
-  Runs `new RegExp(pattern, flags)` against `text` and returns an array of match capture arrays (`string[][]`).
+  Parses RSS 1.0/2.0 (`<item>`) or Atom (`<entry>`) XML feeds and returns:
+  `{ feedTitle: string, items: Array<{ title, link, id, guid, pubDate, summary, description, content }> }`.
+- **`host.matchRegex(str, pattern, flags?)`**
+  Runs `new RegExp(pattern, flags).exec(str)` and returns the regex match array (or `null`).
 - **`await host.getState(key)` / `await host.setState(key, value)`**
-  Reads or updates a key in the watcher's persistent server-side `state_json` (committed transactionally when the run succeeds).
+  Reads or updates a key in the watcher's persistent server-side `state_json` (capped at `64 KiB`, committed transactionally only when the run succeeds).
 
 ### 3.4 Return Value Contract
 
-`evaluate(context, host)` returns an array of result objects (up to 25 per run). Each item can send a push notification, stage a tiddler patch/creation for the next wiki sync, or attach deferred patches to notification action buttons:
+`evaluate(items, host)` returns an array of result objects (up to 25 per run). Each item can send a push notification (envelope capped at `4096` bytes), stage a tiddler patch/creation (capped at `64 KiB`) for the next wiki sync, or attach deferred patches to notification action buttons:
 
 ```javascript
 return [
 	{
-		// Optional: target title if patching a specific tiddler from context.items
+		// Optional: target title if patching a specific tiddler from items
 		itemTitle: 'My Tracked Item',
 
 		// Optional: send a Web Push notification
@@ -121,9 +118,7 @@ return [
 		// Optional: automatically patch `itemTitle` (or `patchTarget.title`) on next wiki sync
 		patchTarget: {
 			title: 'My Tracked Item',
-			setFields: { 'current-price': '9.99', 'last-checked': '20261025120000000' },
-			addTags: ['OnSale'],
-			removeTags: ['Waiting'],
+			fields: { 'current-price': '9.99', 'last-checked': '20261025120000000' },
 		},
 
 		// Optional: automatically create a new tiddler on next wiki sync
@@ -139,8 +134,7 @@ return [
 			'mark-bought': {
 				patchTarget: {
 					title: 'My Tracked Item',
-					setFields: { status: 'bought' },
-					addTags: ['Purchased'],
+					fields: { status: 'bought' },
 				},
 			},
 			'open-store': {
@@ -163,8 +157,8 @@ Create a tiddler titled `$:/config/my-watchers/hn-rss.js` with the following fie
 - `enabled`: `yes`
 
 ```javascript
-export async function evaluate(context, host) {
-	const res = await host.fetch('https://news.ycombinator.com/rss');
+export async function evaluate(_items, host) {
+	const res = await host.fetch('https://news.ycombinator.com/rss', { cacheKey: 'hn-rss' });
 	if (!res.ok || res.notModified || !res.body) return [];
 
 	const feed = await host.parseXml(res.body);
@@ -209,7 +203,7 @@ export async function evaluate(context, host) {
 
 ### 3.6 Testing & Debugging Watchers
 
-- **Control Panel**: Open `$:/ControlPanel` → **TiddlyPWA** → **Push Notifications**. Under **Registered Server Watchers**, click **Run Now** next to any watcher to execute it immediately on the server (ignoring its cron schedule) and view `lastRunAt` or `lastError`.
+- **Control Panel**: Open `$:/ControlPanel` -> **Storage and Sync** -> **Push Notifications**. Under **Registered Server Watchers**, click **Run Now** next to any watcher to execute it immediately on the server (ignoring its cron schedule) and view `lastRunAt` or `lastError`.
 - **Wikitext Button**: Trigger a watcher from anywhere in your wiki using `<$action-sendmessage>`:
   ```tid
   <$button>
@@ -222,7 +216,7 @@ export async function evaluate(context, host) {
 
 ## 4. Tier 2: Declarative Due-Date Rules (`$:/tags/NotificationRule`)
 
-Tier 2 lets you schedule notifications purely declaratively from TiddlyWiki filters and date fields—without writing any JavaScript.
+Tier 2 lets you schedule notifications purely declaratively from TiddlyWiki filters and date fields, without writing any JavaScript.
 
 Whenever tiddlers matching a rule change, TiddlyPWA computes the firing timestamp on the client, encrypts the notification payload using your client-side `pushKey` (`AES-GCM-256`), and syncs the encrypted schedule to the server. **The server only knows _when_ to send the push, never the tiddler title or notification text.**
 
@@ -290,7 +284,7 @@ Send `tm-pwa-schedule-notification` via `<$action-sendmessage>` or `$tw.rootWidg
 | `navigate-to` / `navigateTo`     | No                                  | Tiddler title to open in TiddlyWiki when the notification is clicked.                                                           |
 | `open-url` / `openUrl`           | No                                  | External URL to open when the notification is clicked.                                                                          |
 | `click-action` / `clickAction`   | No                                  | `'navigate'`, `'url'`, or `'none'`.                                                                                             |
-| `scope`                          | No                                  | `'device'` (default — sends only to the current browser/device) or `'all'` (broadcasts to all subscribed devices on this wiki). |
+| `scope`                          | No                                  | `'device'` (default - sends only to the current browser/device) or `'all'` (broadcasts to all subscribed devices on this wiki). |
 | `tag`                            | No                                  | Notification replacement tag (defaults to `id`).                                                                                |
 | `actions`                        | No                                  | JSON string or array of `{ action, title }` buttons.                                                                            |
 | `hook-data` / `hookData`         | No                                  | JSON string or object passed to `th-pwa-notification-action` hook handlers when clicked.                                        |
@@ -304,7 +298,7 @@ Send `tm-pwa-schedule-notification` via `<$action-sendmessage>` or `$tw.rootWidg
     id="pomodoro-timer"
     delay-seconds="1500"
     title="Pomodoro Complete!"
-    body="25 minutes elapsed — time for a 5 minute break."
+    body="25 minutes elapsed - time for a 5 minute break."
     navigate-to="Pomodoro Tracker"
   />
   Start 25m Pomodoro
@@ -364,18 +358,25 @@ $tw.hooks.addHook('th-pwa-notification-action', function (event) {
 
 ---
 
-## 6. Security & Cryptographic Architecture
+## 6. Security, SSRF & Scheduler Fan-Out Safeguards
 
 1. **VAPID & RFC 8291 Web Push (`server/webpush.ts`)**:
    - On first start, the server generates an ECDSA P-256 VAPID keypair and stores it in SQLite (`server_config`).
    - All push payloads are encrypted per subscription using ECDH P-256 + HKDF-SHA-256 + AES-128-GCM (`aes128gcm` content encoding, RFC 8291).
-   - Stale subscriptions (`404 Not Found` / `410 Gone` from push services) are pruned automatically.
+   - Both subscription registration (`push_subscribe`) and delivery (`sendWebPushNotification`) validate push endpoint URLs via `validatePublicEndpointUrl()` (HTTPS only, no credentials, blocks `localhost`/`.local`/`.internal`, loopback, RFC 1918, CGNAT `100.64.0.0/10`, link-local/cloud metadata `169.254.0.0/16`, IPv6 ULA/link-local/mapped-v4, with `redirect: 'manual'` and a 10-second timeout).
+   - Stale subscriptions (`404 Not Found` / `410 Gone`) are pruned automatically.
 2. **Client-Side Zero-Knowledge Encryption for Tiers 2 & 3**:
-   - The client derives an `AES-GCM-256` `pushKey` from the master password via HKDF (`info: "push-payload"`).
+   - The client derives an `AES-GCM-256` `pushKey` from `basebits` via HKDF (`salt: "tiddly.pwa.push"`).
    - `pushKey` is stored as a non-extractable `CryptoKey` in a scope-keyed IndexedDB (`tiddlypwa-push:<scopePathname>`) accessible to `sw.js`.
    - Tier 2 and Tier 3 notification titles, bodies, URLs, and actions are encrypted before leaving the client and decrypted inside `sw.js` upon receipt.
 3. **Ed25519 Signed Watchers & Zero-Permission Deno Sandbox (`server/watcher_runner.ts`)**:
-   - The client derives a deterministic Ed25519 signing keypair from the master key (`info: "watcher-ed25519"`).
-   - Every `sync_watchers` request is verified against the wiki's pinned Ed25519 public key before storing or updating watcher code.
-   - Watchers execute in a `new Worker(..., { deno: { permissions: "none" } })` isolate with no filesystem, environment, or direct network access.
-   - `host.fetch()` validates every URL (and redirect hop) against `allowed-hosts` and resolves DNS via `Deno.resolveDns` to block loopback, link-local, RFC 1918 private networks, and cloud metadata IPs.
+   - The client derives a deterministic Ed25519 signing keypair from `basebits` via HKDF (`salt: "tiddly.pwa.watchers.ed25519"`).
+   - Every `sync_watchers`, scheduled cron tick, and `run_watcher` request verifies the code SHA-256 hash and Ed25519 signature against the wiki's pinned `watcher_pubkey`.
+   - Watchers execute in a `new Worker(..., { deno: { permissions: { read: false, write: false, net: false, env: false, run: false, ffi: false, sys: false, import: false } } })` isolate.
+   - `host.fetch()` validates every URL and redirect hop (max 3) against exact `allowed-hosts` entries, resolves DNS via `Deno.resolveDns` to block private/reserved/metadata IPs, pins resolved IPs for `http:` requests, and caps responses at `2 MiB`.
+4. **Scheduler Fan-Out Caps & Graceful Shutdown (`server/scheduler.ts`, `server/sqlite.ts`)**:
+   - **Per-wiki subscription cap**: `enforcePushSubscriptionCap(token, 32)` limits each wiki to at most 32 active push subscriptions (evicting oldest entries).
+   - **Batched delivery fan-out**: `broadcastWikiPush()` dispatches pushes in bounded batches of `8` concurrent requests (`BATCH_SIZE = 8`).
+   - **Watcher worker pool**: Concurrent watcher worker isolates are capped at `MAX_CONCURRENT_WATCHERS = 2`, with per-watcher deduplication preventing overlapping runs of the same watcher.
+   - **Pending patch retention**: Daily maintenance (`runMaintenance`) prunes pending watcher patches older than 30 days and enforces a cap of `200` pending patches per wiki.
+   - **Graceful shutdown**: `startSchedulerLoop()` exposes `stop()` which `server/run.ts` invokes on `SIGTERM`/`SIGINT` before draining HTTP connections and checkpointing SQLite.

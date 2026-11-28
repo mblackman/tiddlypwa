@@ -4,8 +4,9 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
 // Global mock for $tw if not already present
-if (typeof (globalThis as any).$tw === 'undefined') {
-	(globalThis as any).$tw = { browser: true };
+const globalWithTw = globalThis as typeof globalThis & { $tw?: { browser: boolean } };
+if (typeof globalWithTw.$tw === 'undefined') {
+	globalWithTw.$tw = { browser: true };
 }
 
 const { generateQRCodeSvg, QRCode } = require('../plugins/tiddlypwa/qrcode.js');
