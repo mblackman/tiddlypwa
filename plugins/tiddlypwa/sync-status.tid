@@ -29,6 +29,17 @@ title: $:/plugins/mblackman/tiddlypwa/sync-status
 ''Currently syncing'' with {{$:/status/TiddlyPWASyncingWith}}, <$button message="tiddlypwa-sync-cancel">cancel</$button>?
 </$reveal>
 
+<p class="tiddlypwa-realtime-status" style="opacity: 0.8; font-size: 0.9em; margin: 0.4em 0;">
+	Live sync:
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="connected">connected</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="connecting">connecting</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="follower">follower tab</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="paused">paused</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="disconnected">disconnected</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="disabled">disabled</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWARealtimeState" text="">{{$:/status/TiddlyPWARealtime}}</$reveal>
+</p>
+
 <details>
 <summary>Advanced options…</summary>
 <p>If there are somehow changes that aren't being saved on the server, you can try to <$button message="tiddlypwa-sync-all">sync with all contents</$button>.</p>

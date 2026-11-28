@@ -6,38 +6,40 @@ TiddlyPWA uses an incremental, delta-based synchronization protocol over HTTP wi
 
 ## 1. Network Endpoint Overview
 
-All API interactions flow through `/tid.dly` (or `/:halftoken/tid.dly`) using JSON-RPC semantics:
+JSON-RPC API interactions flow through `/tid.dly` (or `/:halftoken/tid.dly`), while real-time Server-Sent Events (SSE) notifications stream over `/api/events` (prefixed by `BASE_PATH` when configured):
 
-| Route                   | Method                   | Purpose                                                                                                                                                                                | Authentication                                            |
-| :---------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync`, `verify_auth`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode`, or Admin Argon2 `atoken`         |
-| `/tid.dly?op=monitor`   | `GET`                    | Real-time Server-Sent Events (SSE) notification stream                                                                                                                                 | Single-use `ticket`, `halftoken` + `authcode`, or `token` |
-| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves compiled wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                        | Public / Token-prefix scoped                              |
-| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                          | Unauthenticated                                           |
-| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                    | Admin password (submitted via `POST /tid.dly`)            |
+| Route                   | Method                   | Purpose                                                                                                                                                                                | Authentication                                                                                            |
+| :---------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync`, `verify_auth`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode`, or Admin Argon2 `atoken` (optional `X-Client-Id` header for echo tagging)        |
+| `/api/events`           | `GET`, `OPTIONS`         | Real-time Server-Sent Events (SSE) zero-knowledge push stream                                                                                                                          | HTTP headers only: `X-TiddlyPWA-Token` or `X-TiddlyPWA-Halftoken` + `X-TiddlyPWA-Authcode`, `X-Client-Id` |
+| `/tid.dly?op=monitor`   | `GET`                    | Legacy compatibility SSE notification stream                                                                                                                                           | Single-use `ticket`, `halftoken` + `authcode`, or `token`                                                 |
+| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves compiled wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                        | Public / Token-prefix scoped                                                                              |
+| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                          | Unauthenticated                                                                                           |
+| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                    | Admin password (submitted via `POST /tid.dly`)                                                            |
 
 ---
 
 ## 2. Complete Sync Transaction Sequence
 
-The following sequence illustrates a client updating tiddlers, transmitting deltas, receiving keyset-streamed remote updates, and triggering real-time notification across peer devices:
+The following sequence illustrates a client updating tiddlers, transmitting deltas, receiving keyset-streamed remote updates, pushing a zero-knowledge SSE wake-up to peer devices, and propagating updates to sibling tabs via `BroadcastChannel`:
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Alice as Alice (Client A)
-    participant AdaptorA as PWAStorage (Tab A)
+    actor Alice as Alice (Device A)
+    participant AdaptorA as PWAStorage (Device A)
     participant Server as Sync Server (app.ts)
     participant DB as SQLiteDatastore (node:sqlite)
-    participant SSE as Server-Sent Events Stream
-    participant AdaptorB as PWAStorage (Client B / Tab B)
-    actor Bob as Bob (Client B)
+    participant SSE as SseBroker (/api/events)
+    participant LeaderB as PWAStorage (Device B Leader)
+    participant FollowerB as PWAStorage (Device B Tab 2)
+    actor Bob as Bob (Device B)
 
     Alice->>AdaptorA: Edits Tiddler "ProjectNotes"
     AdaptorA->>AdaptorA: AES-GCM Encrypt & Write to IndexedDB
     Note over AdaptorA: Debounce backgroundSync (1000ms)
 
-    AdaptorA->>Server: POST /tid.dly { op: "sync", token, browserToken: "tokA", lastSync, clientChanges }
+    AdaptorA->>Server: POST /tid.dly (X-Client-Id: "clientA") { op: "sync", lastSync, clientChanges }
     Server->>Server: Validate Clock Skew (abs(now - server_now) <= 60s)
     Server->>Server: Constant-Time Verify authcode == wiki.authcode
 
@@ -55,16 +57,19 @@ sequenceDiagram
     end
 
     Server-->>AdaptorA: Close Stream + x-server-time header (conflicts, successes, pendingPatches)
-    Server->>SSE: BroadcastChannel(token).postMessage({ exclude: "tokA" })
-    SSE-->>AdaptorB: event: sync\ndata: 1\n\n
+    Server->>SSE: sseBroker.notify(wikiToken, "clientA")
+    SSE-->>LeaderB: event: sync / data: {"rev":N,"origin":"clientA"}
 
     AdaptorA->>AdaptorA: Evaluate Conflicts & Update IDB
     AdaptorA->>Alice: Display Save Success
 
-    AdaptorB->>Server: POST /tid.dly { op: "sync", token, browserToken: "tokB", lastSync, clientChanges: [] }
-    Server-->>AdaptorB: HTTP 200 Stream {"serverChanges": [ "ProjectNotes" ]}
-    AdaptorB->>AdaptorB: Decrypt & Update IDB + Wiki Runtime
-    AdaptorB->>Bob: Refresh Tiddler in View
+    Note over LeaderB: Ignore if origin === clientId; coalesce rapid ticks (250ms)
+    LeaderB->>Server: POST /tid.dly (X-Client-Id: "clientB") { op: "sync", lastSync, clientChanges: [] }
+    Server-->>LeaderB: HTTP 200 Stream {"serverChanges": [ encrypted "ProjectNotes" ]}
+    LeaderB->>LeaderB: Decrypt & Update IDB + Wiki Runtime
+    LeaderB->>FollowerB: BroadcastChannel("tiddlypwa:<wikiId>") { type: "tiddlers-updated", titles: ["ProjectNotes"] }
+    FollowerB->>FollowerB: Reload from local IndexedDB (no network fetch)
+    LeaderB->>Bob: Refresh Tiddler in View
 ```
 
 ---
@@ -247,25 +252,41 @@ See [Web Push Notifications](push-notifications.md) for payload contracts and se
 
 ## 4. Real-Time Push Mechanism (Server-Sent Events)
 
-### Connection Handshake
+### 4.1 Header-Authenticated Streaming Endpoint (`GET /api/events`)
 
-Clients initiate a persistent SSE stream via `GET /tid.dly?op=monitor`:
+Clients initiate a persistent SSE stream via `GET <basePath>/api/events` (with `OPTIONS /api/events` supported for CORS preflight) using `fetch()` streaming and `AbortController` rather than the browser `EventSource` API. Using `fetch()` allows credentials to travel strictly in HTTP headers instead of URL query strings that could leak into reverse-proxy logs or browser history.
 
-- **Preferred (after initial sync)**: `halftoken=<21-char-prefix>&authcode=<authcode>&browserToken=<browserToken>` (avoids placing the full secret sync token in URL query logs).
-- **Single-Use Ticket**: Clients can also exchange `{ op: "monitor_ticket", token, authcode, browserToken }` over `POST /tid.dly` for a 30-second single-use `ticket` (up to `1,000` active tickets) and connect with `ticket=<ticket>&browserToken=<browserToken>`.
-- **Initial Sync Fallback**: `token=<token>&browserToken=<browserToken>` (plus `authcode` once bound).
+- **Accepted Authentication Headers**:
+  - `X-TiddlyPWA-Token` + optional `X-TiddlyPWA-Authcode` (required once `wiki.authcode` is bound; verified with constant-time comparison).
+  - Or `X-TiddlyPWA-Halftoken` (21+ Base64URL prefix) + `X-TiddlyPWA-Authcode` (preferred after initial sync so the full sync token is not sent on SSE reconnects).
+  - Optional `X-Client-Id` header (up to 128 characters) identifying the client instance for echo suppression.
+- **Query-String Credential Rejection**: If the URL query string contains `token`, `authcode`, `halftoken`, or `ticket`, the server immediately rejects the request with HTTP `400 { "error": "EPROTO" }`. Missing or invalid headers return HTTP `401 { "error": "EAUTH" }`.
+- **Reverse-Proxy Headers**: Successful responses include:
+  - `Content-Type: text/event-stream; charset=utf-8`
+  - `Cache-Control: no-cache, no-transform`
+  - `X-Accel-Buffering: no`
 
-1. Server validates credentials (`401 EAUTH` on failure) and responds with `Content-Type: text/event-stream`, `Cache-Control: no-store`, and `X-Accel-Buffering: no`.
-2. Server immediately emits `event: hi\ndata: 1\n\n` and subscribes to Deno's native `BroadcastChannel(wikiToken)`.
-3. A 25-second keepalive timer emits `: keepalive\n\n` comments to prevent idle reverse-proxy timeouts.
-4. When any client pushes changes for that wiki:
-   ```typescript
-   const chan = new BroadcastChannel(token);
-   chan.postMessage({ exclude: browserToken });
-   chan.close();
+### 4.2 Zero-Knowledge Wire Frames & Broker Lifecycle (`server/sse.ts`)
+
+`SseBroker` maintains per-wiki subscriber sets and per-wiki monotonic revision counters, emitting strictly zero-knowledge frames that never contain tiddler titles, tags, plaintext, or tokens:
+
+1. **On Connect**:
+   ```text
+   event: connected
+   data: {"rev":42}
    ```
-5. If `exclude !== incomingBrowserToken`, the server emits `event: sync\ndata: 1\n\n`, prompting the peer client to trigger `backgroundSync()`.
-6. On client disconnect (`req.signal`) or server graceful shutdown (`app.shutdown()`), the stream closes immediately and cleans up its `BroadcastChannel` and keepalive interval.
+2. **On Committed Write** (`handleSync` when writes occur, `handleUploadApp`, or `handleUpdateKeyEnvelope`):
+   The server extracts `X-Client-Id` (falling back to `browserToken`) and calls `sseBroker.notify(wikiToken, origin)`, pushing:
+   ```text
+   event: sync
+   data: {"rev":43,"origin":"<clientId>"}
+   ```
+3. **Keepalive Heartbeats**: Every 25 seconds, the broker writes `: keepalive\n\n` SSE comments to keep idle connections alive through reverse proxies and NAT gateways.
+4. **Connection Caps**: Enforced per wiki (`MAX_SSE_PER_WIKI`, default `16`) and globally (`MAX_SSE_TOTAL`, default `512`). Exceeding either cap returns HTTP `429 { "error": "ERATELIMIT" }` with `Retry-After: 5`.
+5. **Cleanup & Graceful Shutdown**: Client disconnects (`req.signal` abort or stream `cancel()`) immediately remove the subscriber and clear its heartbeat timer. On `SIGTERM`/`SIGINT`, `app.shutdown()` invokes `sseBroker.closeAll()` to immediately close all active streams and clear all timers so the server drains cleanly.
+
+> [!NOTE]
+> The legacy `GET /tid.dly?op=monitor` endpoint remains available for backwards compatibility with older clients, but modern clients connect exclusively to `GET /api/events`.
 
 ---
 
@@ -276,27 +297,33 @@ Running multiple tabs of the same wiki concurrently presents two primary hazards
 1. **Network Thundering Herd**: Multiple tabs simultaneously hitting `/tid.dly` to sync identical changes.
 2. **Duplicate Real-Time Streams**: Multiple tabs maintaining redundant SSE connections.
 
-TiddlyPWA solves this using modern browser platform APIs:
+TiddlyPWA coordinates tabs using `TabCoordinator` and `SseClient` in [`plugins/tiddlypwa/tab_coord.js`](../../plugins/tiddlypwa/tab_coord.js), wired into [`plugins/tiddlypwa/main.js`](../../plugins/tiddlypwa/main.js).
 
 ### 5.1 Web Locks API (`navigator.locks`)
 
-- **Sync Serialization**:
-  ```javascript
-  navigator.locks.request(`tiddlypwa:${location.pathname}`, (_lck) => this._syncManyUnlocked(all));
-  ```
-  Guarantees that only one tab can execute network sync at any given instant. Other tabs wait their turn cleanly.
-- **SSE Stream Leader Election**:
-  ```javascript
-  navigator.locks.request(`tiddlypwa-realtime:${location.pathname}`, (_lck) => this._startRealtimeMonitor());
-  ```
-  Elects a single leader tab to maintain the long-lived SSE connection. If the leader tab closes, the browser automatically grants the lock to another open tab.
+- **SSE Stream Leader Election (`tiddlypwa-leader:<wikiId>`)**:
+  `TabCoordinator.startLeaderLoop(onBecomeLeader, onLoseLeader)` requests an exclusive Web Lock named `tiddlypwa-leader:<wikiId>`. Only the elected leader tab opens the `SseClient` stream; sibling tabs operate as followers (`$:/status/TiddlyPWARealtimeState = "follower"`). If the leader tab closes or crashes, the browser automatically releases its lock and promotes a waiting tab to leader. When `navigator.locks` is unavailable, the tab falls back to immediate local leadership.
+- **Sync Serialization (`tiddlypwa-sync:<wikiId>`)**:
+  `TabCoordinator.withSyncLock(fn)` wraps `sync(all)` in an exclusive Web Lock named `tiddlypwa-sync:<wikiId>` so only one tab executes network sync at a time. When `navigator.locks` is unavailable, an in-process Promise mutex serializes overlapping calls.
 
-### 5.2 Browser-Internal `BroadcastChannel`
+### 5.2 `SseClient` Streaming, Reconnection & Status
 
-Tabs communicate local changes instantaneously without waiting for network roundtrips:
+- **Streaming & Echo Filtering**: `SseClient` streams `GET /api/events` via `fetch()` + `AbortController`, parsing chunked SSE frames with `parseSseEvents()`. Incoming `sync` frames whose `origin` matches the tab's `clientId` (`browserToken`) are silently dropped so a device never re-pulls its own writes. Remote `sync` frames trigger a debounced incremental pull (250 ms coalescing window).
+- **Resilience**: Failed or dropped connections retry with exponential backoff and jitter (1 s base, 30 s max). The client pauses automatically on browser `offline` events, reconnects immediately on `online`, and short-circuits backoff delays on `visibilitychange` when returning to the foreground.
+- **Configuration & Status Tiddlers**:
+  - `$:/config/TiddlyPWA/RealtimeSync`: Controls live SSE sync (enabled by default; set to `no` to disable).
+  - `$:/status/TiddlyPWARealtimeState`: Machine-readable state (`connecting`, `connected`, `disconnected`, `paused`, `disabled`, or `follower`).
+  - `$:/status/TiddlyPWARealtime`: Human-readable status text displayed in the Sync Status panel.
 
-| Channel Name               | Message Payload                               | Action Taken by Peer Tabs                                                                    |
-| :------------------------- | :-------------------------------------------- | :------------------------------------------------------------------------------------------- |
-| `tiddlypwa-changes:<path>` | `{ title: string, del?: boolean }`            | Queues modified or deleted title and triggers `syncer.syncFromServer()` from local IndexedDB |
-| `tiddlypwa-servers:<path>` | `true`                                        | Re-reads sync server list from IndexedDB into `$:/temp/TiddlyPWAServers/*`                   |
-| `tiddlypwa-session:<path>` | `{ remembered: boolean, biometric: boolean }` | Updates `$:/status/TiddlyPWARemembered` and `$:/status/TiddlyPWABiometricConfigured`         |
+### 5.3 Browser-Internal `BroadcastChannel`
+
+Tabs within the same browser origin exchange instant local notifications over `BroadcastChannel('tiddlypwa:<wikiId>')` (with self-echo filtering on `origin` and a security guard that strips/refuses sensitive key fields such as `passphrase`, `password`, `basebits`, `enckeys`, `mackey`, `recoveryKey`, and `key`):
+
+| Event `type`        | Payload Fields                                  | Action Taken by Sibling Tabs                                                                                               |
+| :------------------ | :---------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
+| `tiddlers-updated`  | `titles?: string[]`, `deletedTitles?: string[]` | Queues changed/deleted titles and calls `$tw.syncer.syncFromServer()` to reload straight from IndexedDB (no network fetch) |
+| `sync-status`       | `state?: string`, `status?: string`             | Updates follower tab live-sync status indicators without opening a duplicate SSE stream                                    |
+| `conflicts-updated` | `origin: string`                                | Refreshes conflict state and banners across open tabs                                                                      |
+| `vault-locked`      | `origin: string`                                | Propagates vault lock / session forget state to sibling tabs                                                               |
+
+Auxiliary channels `tiddlypwa-servers:<path>` and `tiddlypwa-session:<path>` continue to mirror sync-server list edits and remembered/biometric session flags across tabs.

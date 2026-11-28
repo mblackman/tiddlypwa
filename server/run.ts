@@ -62,6 +62,16 @@ export async function listen(args: ListenArgs) {
 	const maxBodyBytes = maxBodyEnv !== undefined && Number.isFinite(Number(maxBodyEnv)) && Number(maxBodyEnv) > 0
 		? Number(maxBodyEnv)
 		: undefined;
+	const maxSsePerWikiEnv = envvar('MAX_SSE_PER_WIKI');
+	const maxSsePerWiki =
+		maxSsePerWikiEnv !== undefined && Number.isFinite(Number(maxSsePerWikiEnv)) && Number(maxSsePerWikiEnv) > 0
+			? Math.floor(Number(maxSsePerWikiEnv))
+			: undefined;
+	const maxSseTotalEnv = envvar('MAX_SSE_TOTAL');
+	const maxSseTotal =
+		maxSseTotalEnv !== undefined && Number.isFinite(Number(maxSseTotalEnv)) && Number(maxSseTotalEnv) > 0
+			? Math.floor(Number(maxSseTotalEnv))
+			: undefined;
 	const corsOrigin = args.corsorigin ?? envvar('CORS_ORIGIN');
 	const db = new SQLiteDatastore(dbPath);
 	const app = new TiddlyPWASyncApp(db, adminpwsalt, adminpwhash, basepath, vapidSubject, {
@@ -69,6 +79,8 @@ export async function listen(args: ListenArgs) {
 		trustProxy,
 		maxBodyBytes,
 		corsOrigin,
+		maxSsePerWiki,
+		maxSseTotal,
 	});
 	await app.ensureVapidKeys();
 	await app.loadDefaultApp();

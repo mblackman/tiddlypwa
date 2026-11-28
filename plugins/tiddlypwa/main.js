@@ -118,6 +118,15 @@ Formatted with `deno fmt`.
 	} catch (_e) {
 		defaultMergeEngine = null;
 	}
+	let tabCoordMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/tab_coord.js');
+		if (mod && typeof mod.TabCoordinator === 'function' && typeof mod.SseClient === 'function') {
+			tabCoordMod = mod;
+		}
+	} catch (_e) {
+		tabCoordMod = null;
+	}
 
 	/**
 	 * @typedef {Object} EncryptedTiddlerRecord
@@ -299,6 +308,13 @@ Formatted with `deno fmt`.
 			this.ruleSchedulesLoaded = false;
 			this.syncedWatchers = new Map();
 			this.watchersLoaded = false;
+			this.tabCoord = null;
+			this.tabCoordUnsub = null;
+			this.tabCoordClientId = '';
+			this.sseClient = null;
+			this.isRealtimeLeader = false;
+			this.realtimeState = '';
+			this.realtimePullTimer = null;
 			this.changesChannel = new BroadcastChannel(`tiddlypwa-changes:${location.pathname}`);
 			this.changesChannel.onmessage = async (evt) => {
 				this.logger.log('Change from another tab');
@@ -320,7 +336,6 @@ Formatted with `deno fmt`.
 					this.modifiedQueue.add(changedTitle);
 				}
 				$tw.syncer.syncFromServer(); // "server" being our local DB
-				this.backgroundSync();
 				clearTimeout(this.tabChangesReflTimer);
 				this.tabChangesReflTimer = setTimeout(() => {
 					this.reflectSyncServers();
@@ -355,6 +370,13 @@ Formatted with `deno fmt`.
 				}
 				if (changes['$:/SiteTitle'] || changes['$:/SiteSubtitle'] || changes['$:/palette']) {
 					this.reflectSplashCache();
+				}
+				if (changes['$:/config/TiddlyPWA/RealtimeSync']) {
+					if (!this.isRealtimeSyncEnabled()) {
+						this.stopRealtimeMonitor('disabled');
+					} else if (this.db) {
+						this.startRealtimeMonitor();
+					}
 				}
 				if (this.isReady()) {
 					const hasRelevantChange = Object.keys(changes).some((title) =>
@@ -415,7 +437,7 @@ Formatted with `deno fmt`.
 					clearTimeout(this.visibilityTimer);
 					this.visibilityTimer = setTimeout(() => {
 						this.backgroundSync();
-						if (this.db && this.startedMonitor && this.monitorStream?.readyState === EventSource.CLOSED) {
+						if (this.db && this.isRealtimeSyncEnabled() && !this.startedMonitor) {
 							this.startRealtimeMonitor();
 						}
 					}, 1000);
@@ -423,7 +445,27 @@ Formatted with `deno fmt`.
 					flushPendingSync();
 				}
 			});
-			globalThis.addEventListener('pagehide', flushPendingSync);
+			const cleanupOnUnload = () => {
+				flushPendingSync();
+				clearTimeout(this.realtimePullTimer);
+				this.realtimePullTimer = null;
+				this.startedMonitor = false;
+				this.isRealtimeLeader = false;
+				if (this.sseClient) {
+					this.sseClient.disconnect();
+					this.sseClient = null;
+				}
+				if (this.tabCoordUnsub) {
+					this.tabCoordUnsub();
+					this.tabCoordUnsub = null;
+				}
+				if (this.tabCoord) {
+					this.tabCoord.close();
+					this.tabCoord = null;
+				}
+			};
+			globalThis.addEventListener('pagehide', cleanupOnUnload);
+			globalThis.addEventListener('unload', cleanupOnUnload);
 
 			$tw.rootWidget.addEventListener('tiddlypwa-remember', (_evt) => {
 				if (!confirm('Are you sure you want to remember the password?')) {
@@ -459,6 +501,7 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 				this.biometricSession = null;
 				this.sessionChannel.postMessage({ remembered: false, biometric: false });
+				this.broadcastTabEvent({ type: 'vault-locked' });
 			});
 
 			$tw.rootWidget.addEventListener('tiddlypwa-enable-biometrics', async (_evt) => {
@@ -567,6 +610,7 @@ Formatted with `deno fmt`.
 				this.biometricSession = null;
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 				this.sessionChannel.postMessage({ remembered: false, biometric: false });
+				this.broadcastTabEvent({ type: 'vault-locked' });
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWABiometricNotice',
 					text: 'Biometric Unlock has been disabled.',
@@ -1951,72 +1995,263 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		ensureTabCoordinator() {
+			if (!tabCoordMod || typeof tabCoordMod.TabCoordinator !== 'function') {
+				return null;
+			}
+			const clientId = this.browserToken || '';
+			if (this.tabCoord && (!clientId || this.tabCoordClientId === clientId)) {
+				return this.tabCoord;
+			}
+			if (this.tabCoord && !this.startedMonitor) {
+				try {
+					this.tabCoordUnsub?.();
+				} catch (_e) { /* ignore */ }
+				try {
+					this.tabCoord.close();
+				} catch (_e) { /* ignore */ }
+				this.tabCoord = null;
+				this.tabCoordUnsub = null;
+			}
+			if (!this.tabCoord) {
+				this.tabCoordClientId = clientId;
+				this.tabCoord = new tabCoordMod.TabCoordinator({
+					wikiId: location.pathname,
+					clientId,
+				});
+				this.tabCoordUnsub = this.tabCoord.subscribe((evt) => {
+					this._handleTabCoordEvent(evt);
+				});
+			}
+			return this.tabCoord;
+		}
+
+		broadcastTabEvent(event) {
+			const coord = this.ensureTabCoordinator();
+			if (coord && typeof coord.broadcast === 'function') {
+				coord.broadcast(event);
+				return true;
+			}
+			return false;
+		}
+
+		async _handleTabCoordEvent(evt) {
+			if (!evt || typeof evt !== 'object') return;
+			if (evt.origin && this.browserToken && evt.origin === this.browserToken) {
+				return;
+			}
+			if (evt.type === 'tiddlers-updated') {
+				const titles = Array.isArray(evt.titles) ? evt.titles : [];
+				const deletedTitles = Array.isArray(evt.deletedTitles) ? evt.deletedTitles : [];
+				for (const title of deletedTitles) {
+					if (typeof title === 'string' && title) {
+						this.deletedQueue.add(title);
+					}
+				}
+				for (const title of titles) {
+					if (typeof title !== 'string' || !title) continue;
+					const draftTitle = this.wiki.findDraft?.(title) || `Draft of '${title}'`;
+					if (this.wiki.tiddlerExists(draftTitle) && this.db && this.mackey && this.enckeys) {
+						try {
+							const remoteTid = await this._loadTiddler(title);
+							if (remoteTid) {
+								this.checkDraftCollision(title, remoteTid, new Date());
+							}
+						} catch (e) {
+							console.warn('Could not check cross-tab draft collision:', e);
+						}
+					}
+					this.modifiedQueue.add(title);
+				}
+				if (titles.length > 0 || deletedTitles.length > 0) {
+					$tw.syncer.syncFromServer();
+					clearTimeout(this.tabChangesReflTimer);
+					this.tabChangesReflTimer = setTimeout(() => {
+						this.reflectSyncServers();
+						this.reflectStorageInfo();
+					}, 2000);
+				}
+			} else if (evt.type === 'sync-status') {
+				if (!this.isRealtimeLeader && this.isRealtimeSyncEnabled()) {
+					if (evt.state === 'disabled') {
+						this.setRealtimeStatus('disabled', evt.status || 'disabled');
+					} else {
+						const summary = evt.state === 'connected'
+							? 'connected (via leader tab)'
+							: `${evt.state || 'connected'} (via leader tab)`;
+						this.setRealtimeStatus('follower', summary);
+					}
+				}
+			} else if (evt.type === 'conflicts-updated') {
+				this.updateConflictCount(false);
+			} else if (evt.type === 'vault-locked') {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
+				this.biometricSession = null;
+			}
+		}
+
+		isRealtimeSyncEnabled() {
+			const val = this.wiki.getTiddlerText('$:/config/TiddlyPWA/RealtimeSync', 'yes');
+			return String(val).trim().toLowerCase() !== 'no';
+		}
+
+		setRealtimeStatus(state, statusText, { broadcast = false } = {}) {
+			this.realtimeState = state;
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWARealtimeState', text: state });
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWARealtime', text: statusText });
+			if (broadcast) {
+				this.broadcastTabEvent({ type: 'sync-status', state, status: statusText });
+			}
+		}
+
+		buildSseUrl(server) {
+			const baseHref = typeof document !== 'undefined' && document.location ? document.location.href : location.href;
+			const parsed = new URL(server.url, baseHref);
+			parsed.search = '';
+			parsed.hash = '';
+			const token = typeof server.token === 'string' ? server.token : '';
+			const halftoken = token.length >= 2 ? token.slice(0, Math.floor(token.length / 2)) : '';
+			const dupSuffix = halftoken ? `/${halftoken}/tid.dly` : '';
+			if (dupSuffix && parsed.pathname.endsWith(dupSuffix)) {
+				parsed.pathname = parsed.pathname.slice(0, -dupSuffix.length) + '/api/events';
+			} else if (parsed.pathname.endsWith('/tid.dly')) {
+				parsed.pathname = parsed.pathname.slice(0, -'/tid.dly'.length) + '/api/events';
+			} else {
+				const base = parsed.pathname.endsWith('/') ? parsed.pathname.slice(0, -1) : parsed.pathname;
+				parsed.pathname = `${base}/api/events`;
+			}
+			return parsed.href;
+		}
+
+		scheduleRealtimePull(delayMs = 250) {
+			if (!navigator.onLine || !this.isReady()) return;
+			clearTimeout(this.realtimePullTimer);
+			this.realtimePullTimer = setTimeout(() => {
+				this.realtimePullTimer = null;
+				this.backgroundSync();
+			}, delayMs);
+		}
+
 		async _startRealtimeMonitor() {
+			if (!this.isRealtimeSyncEnabled()) {
+				this.setRealtimeStatus('disabled', 'disabled', { broadcast: true });
+				return;
+			}
+			if (!this.db) return;
 			const servers = await adb(
 				this.db.transaction('syncservers').objectStore('syncservers').getAll(),
 			);
 			if (servers.length === 0) {
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARealtime',
-					text: `no sync servers`,
-				});
+				this.setRealtimeStatus('disabled', 'no sync servers', { broadcast: true });
 				return;
 			}
-			const server = servers[~~(Math.random() * servers.length)];
-			const url = new URL(server.url, document.location);
-			const bareUrl = new URL(server.url, document.location).href;
-			this.wiki.addTiddler({
-				title: '$:/status/TiddlyPWARealtime',
-				text: `connecting to ${bareUrl}`,
-			});
-			url.searchParams.set('op', 'monitor');
-			const authcode = this.mackey ? await b64enc(await this.titlehash(server.token)).catch(() => null) : null;
-			const hasSyncedBefore = server.lastSync && new Date(server.lastSync).getTime() > 0;
-			if (hasSyncedBefore && authcode) {
-				url.searchParams.set('halftoken', server.token.slice(0, Math.floor(server.token.length / 2)));
-				url.searchParams.set('authcode', authcode);
-				this.monitorUsingHalftoken = true;
-			} else {
-				url.searchParams.set('token', server.token);
-				this.monitorUsingHalftoken = false;
+			if (!tabCoordMod || typeof tabCoordMod.SseClient !== 'function') {
+				this.setRealtimeStatus('disabled', 'realtime client unavailable');
+				return;
 			}
-			url.searchParams.set('browserToken', this.browserToken);
-			this.monitorStream = new EventSource(url.href);
-			this.monitorStream.onopen = (_e) => {
-				this.monitorTimeout = 2000;
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARealtime',
-					text: `connected to ${bareUrl}`,
-				});
+			if (this.sseClient) {
+				this.sseClient.disconnect();
+				this.sseClient = null;
+			}
+			const server = servers[~~(Math.random() * servers.length)];
+			const sseUrl = this.buildSseUrl(server);
+			const authcode = this.mackey ? await b64enc(await this.titlehash(server.token)).catch(() => null) : null;
+			const getHeaders = () => {
+				const headers = {
+					'X-Client-Id': this.browserToken || '',
+				};
+				const hasSyncedBefore = server.lastSync && new Date(server.lastSync).getTime() > 0;
+				if (hasSyncedBefore && authcode) {
+					headers['X-TiddlyPWA-Halftoken'] = server.token.slice(0, Math.floor(server.token.length / 2));
+					headers['X-TiddlyPWA-Authcode'] = authcode;
+					this.monitorUsingHalftoken = true;
+				} else {
+					headers['X-TiddlyPWA-Token'] = server.token;
+					if (authcode) {
+						headers['X-TiddlyPWA-Authcode'] = authcode;
+					}
+					this.monitorUsingHalftoken = false;
+				}
+				return headers;
 			};
-			this.monitorStream.addEventListener('sync', (_evt) => this.backgroundSync());
-			await new Promise((resolve) => {
-				this.monitorStream.onerror = resolve;
+
+			this.setRealtimeStatus('connecting', `connecting to ${sseUrl}`, { broadcast: true });
+			this.sseClient = new tabCoordMod.SseClient({
+				url: sseUrl,
+				getHeaders,
+				clientId: this.browserToken || '',
+				onEvent: (evt) => {
+					if (!evt) return;
+					if (evt.event === 'sync') {
+						if (evt.origin && this.browserToken && evt.origin === this.browserToken) {
+							return;
+						}
+						this.scheduleRealtimePull();
+					}
+				},
+				onStateChange: (state) => {
+					if (!this.isRealtimeLeader) return;
+					const statusMap = {
+						connecting: `connecting to ${sseUrl}`,
+						connected: `connected to ${sseUrl}`,
+						disconnected: `disconnected from ${sseUrl}`,
+						paused: 'paused (offline)',
+					};
+					const statusText = statusMap[state] || String(state);
+					this.setRealtimeStatus(state, statusText, { broadcast: true });
+				},
 			});
-			this.wiki.addTiddler({
-				title: '$:/status/TiddlyPWARealtime',
-				text: `disconnected from ${bareUrl}`,
-			});
-			this.monitorStream.close();
-			this.startedMonitor = false;
-			if (navigator.onLine) this.startRealtimeMonitor();
+			this.sseClient.connect();
 		}
 
 		startRealtimeMonitor() {
+			if (!this.isRealtimeSyncEnabled()) {
+				this.stopRealtimeMonitor('disabled');
+				return;
+			}
 			if (this.startedMonitor) return;
+			const coord = this.ensureTabCoordinator();
+			if (!coord) {
+				this.setRealtimeStatus('disabled', 'realtime coordination unavailable');
+				return;
+			}
 			this.startedMonitor = true;
-			if (this.monitorTimeout < 60000) this.monitorTimeout *= 2;
-			clearTimeout(this.monitorTimer);
-			this.monitorTimer = setTimeout(() => {
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARealtime',
-					text: `possibly another tab is currently responsible for the connection`,
-				});
-				navigator.locks.request(
-					`tiddlypwa-realtime:${location.pathname}`,
-					(_lck) => this._startRealtimeMonitor(),
-				);
-			}, this.monitorTimeout);
+			this.isRealtimeLeader = false;
+			this.setRealtimeStatus('follower', 'connected (via leader tab)');
+			coord.startLeaderLoop(
+				() => {
+					this.isRealtimeLeader = true;
+					this._startRealtimeMonitor();
+				},
+				() => {
+					this.isRealtimeLeader = false;
+					if (this.sseClient) {
+						this.sseClient.disconnect();
+						this.sseClient = null;
+					}
+					if (this.startedMonitor && this.isRealtimeSyncEnabled()) {
+						this.setRealtimeStatus('follower', 'connected (via leader tab)');
+					}
+				},
+			);
+		}
+
+		stopRealtimeMonitor(reasonState = 'disabled') {
+			clearTimeout(this.realtimePullTimer);
+			this.realtimePullTimer = null;
+			this.startedMonitor = false;
+			this.isRealtimeLeader = false;
+			if (this.sseClient) {
+				this.sseClient.disconnect();
+				this.sseClient = null;
+			}
+			if (this.tabCoord) {
+				this.tabCoord.stopLeaderLoop();
+			}
+			if (reasonState === 'disabled') {
+				this.setRealtimeStatus('disabled', 'disabled', { broadcast: false });
+			}
 		}
 
 		getServerSyncKey(server) {
@@ -2294,11 +2529,14 @@ Formatted with `deno fmt`.
 			return blobUrl;
 		}
 
-		updateConflictCount() {
+		updateConflictCount(broadcast = true) {
 			this.wiki.addTiddler({
 				title: '$:/status/TiddlyPWAConflictsCount',
 				text: String(this.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length),
 			});
+			if (broadcast) {
+				this.broadcastTabEvent({ type: 'conflicts-updated' });
+			}
 		}
 
 		openConflictsView() {
@@ -2961,6 +3199,8 @@ Formatted with `deno fmt`.
 				this.db.close();
 				this.db = undefined;
 			}
+			this.broadcastTabEvent({ type: 'vault-locked' });
+			this.stopRealtimeMonitor('disabled');
 			$tw.syncer.isDirty = () => false; // skip the onbeforeunload
 			Promise.all([
 				adb(indexedDB.deleteDatabase(`tiddlypwa:${location.pathname}`)),
@@ -3451,6 +3691,7 @@ Formatted with `deno fmt`.
 			if (!this.browserToken) {
 				this.browserToken = await b64enc(crypto.getRandomValues(new Uint8Array(12)));
 			}
+			this.ensureTabCoordinator();
 			let pairToken = null;
 			let pairSalt = null;
 			let pairKey = null;
@@ -4229,7 +4470,11 @@ Formatted with `deno fmt`.
 			this._saveTiddler(tiddler).then((_) => {
 				cb(null, '', 1);
 				if (tiddler.fields.title !== '$:/StoryList') {
-					this.changesChannel.postMessage({ title: tiddler.fields.title });
+					if (
+						!this.broadcastTabEvent({ type: 'tiddlers-updated', titles: [tiddler.fields.title], deletedTitles: [] })
+					) {
+						this.changesChannel.postMessage({ title: tiddler.fields.title });
+					}
 					this.backgroundSync();
 				}
 			}).catch((e) => {
@@ -4345,7 +4590,9 @@ Formatted with `deno fmt`.
 					);
 				}
 				cb(null);
-				this.changesChannel.postMessage({ title, del: true });
+				if (!this.broadcastTabEvent({ type: 'tiddlers-updated', titles: [], deletedTitles: [title] })) {
+					this.changesChannel.postMessage({ title, del: true });
+				}
 				this.backgroundSync();
 			}).catch((e) => {
 				console.error(e);
@@ -4393,6 +4640,7 @@ Formatted with `deno fmt`.
 						method: 'POST',
 						headers: {
 							'Content-Type': 'application/json',
+							...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
 						},
 						body: JSON.stringify({
 							tiddlypwa: 1,
@@ -4555,6 +4803,7 @@ Formatted with `deno fmt`.
 					method: 'POST',
 					headers: {
 						'Content-Type': 'application/json',
+						...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
 					},
 					body: JSON.stringify({
 						tiddlypwa: 1,
@@ -5029,20 +5278,19 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler(conflictTid);
 			}
 			if (conflictTiddlersToAdd.length > 0) {
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWAConflictsCount',
-					text: String(this.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length),
-				});
+				this.updateConflictCount(true);
 				this.wiki.deleteTiddler('$:/temp/HideConflictBanner');
 				this.logger.log(`Sync conflict detected: ${conflictTiddlersToAdd.length} conflict copies preserved.`);
 			}
+			const syncedModifiedTitles = [];
+			const syncedDeletedTitles = [];
 			if (titleHashesToDelete.size > 0) {
 				const unresolved = new Set();
 				for (const h of titleHashesToDelete) {
 					const cachedTitle = this.hashB64ToTitle.get(h);
 					if (cachedTitle) {
 						this.deletedQueue.add(cachedTitle);
-						this.changesChannel.postMessage({ title: cachedTitle, del: true });
+						syncedDeletedTitles.push(cachedTitle);
 					} else {
 						unresolved.add(h);
 					}
@@ -5054,7 +5302,7 @@ Formatted with `deno fmt`.
 						if (unresolved.has(h)) {
 							this.registerTitleHash(title, thashBuf, h);
 							this.deletedQueue.add(title);
-							this.changesChannel.postMessage({ title, del: true });
+							syncedDeletedTitles.push(title);
 						}
 					}
 				}
@@ -5087,7 +5335,23 @@ Formatted with `deno fmt`.
 						this.releaseBlobForTitle(title);
 					}
 					$tw.syncer.storeTiddler(resolvedTid);
-					this.changesChannel.postMessage({ title });
+					syncedModifiedTitles.push(title);
+				}
+			}
+			if (syncedModifiedTitles.length > 0 || syncedDeletedTitles.length > 0) {
+				if (
+					!this.broadcastTabEvent({
+						type: 'tiddlers-updated',
+						titles: syncedModifiedTitles,
+						deletedTitles: syncedDeletedTitles,
+					})
+				) {
+					for (const title of syncedDeletedTitles) {
+						this.changesChannel.postMessage({ title, del: true });
+					}
+					for (const title of syncedModifiedTitles) {
+						this.changesChannel.postMessage({ title });
+					}
 				}
 			}
 			if (appEtag && navigator.serviceWorker.controller) {
@@ -5142,10 +5406,10 @@ Formatted with `deno fmt`.
 						const wasFirstSync = !server.lastSync || new Date(server.lastSync).getTime() === 0;
 						server.lastSync = await this._syncOneUnlocked(server, all);
 						await adb(this.db.transaction('syncservers', 'readwrite').objectStore('syncservers').put(server, key));
-						if (wasFirstSync && this.monitorStream && !this.monitorUsingHalftoken) {
-							this.monitorStream.close();
-							this.monitorStream = null;
-							this.startedMonitor = false;
+						if (wasFirstSync && this.sseClient && !this.monitorUsingHalftoken && this.isRealtimeLeader) {
+							this.sseClient.disconnect();
+							this.sseClient = null;
+							this._startRealtimeMonitor();
 						}
 						hadSuccess = true;
 					} catch (e) {
@@ -5209,6 +5473,10 @@ Formatted with `deno fmt`.
 			$tw.utils.addClass(document.body, 'tiddlypwa-syncing');
 			this.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncing', text: 'yes' });
 			this.updateSyncUiStatus({ syncing: true });
+			const coord = this.ensureTabCoordinator();
+			if (coord && typeof coord.withSyncLock === 'function') {
+				return coord.withSyncLock(() => this._syncManyUnlocked(all));
+			}
 			return navigator.locks.request(`tiddlypwa:${location.pathname}`, (_lck) => this._syncManyUnlocked(all));
 		}
 

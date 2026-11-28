@@ -11,6 +11,12 @@ caption: Synchronization
 
 {{$:/plugins/mblackman/tiddlypwa/sync-status}}
 
+<p>
+	<$checkbox tiddler="$:/config/TiddlyPWA/RealtimeSync" field="text" checked="yes" unchecked="no" default="yes">
+		Enable real-time sync notifications (SSE)
+	</$checkbox>
+</p>
+
 This device/browser syncs wiki contents with the following servers:
 
 <table class="tc-table-no-border tc-max-width">

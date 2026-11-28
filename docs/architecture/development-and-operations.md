@@ -191,6 +191,8 @@ The container entrypoint multiplexes commands:
 | `ALLOW_CUSTOM_APP_UPLOAD` | _(Env only)_          | `false`                                      | Set to `true` to enable `op: "uploadapp"`; disabled by default (`403 EFORBIDDEN`)                |
 | `TRUST_PROXY`             | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
 | `MAX_BODY_BYTES`          | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
+| `MAX_SSE_PER_WIKI`        | _(Env only)_          | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)      |
+| `MAX_SSE_TOTAL`           | _(Env only)_          | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)      |
 | `CORS_ORIGIN`             | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
 | _(CLI only)_              | `--dotenv`            | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                            |
 
@@ -199,7 +201,7 @@ The container entrypoint multiplexes commands:
 On `SIGTERM` or `SIGINT`, `server/run.ts` executes an orderly shutdown:
 
 1. Stops the background scheduler loop (`scheduler.stop()`).
-2. Aborts all active SSE monitor streams (`app.shutdown()`).
+2. Closes all active SSE streams and clears heartbeat timers (`app.shutdown()` -> `sseBroker.closeAll()`).
 3. Signals `Deno.serve` to stop accepting new connections and drains in-flight requests (up to 5 seconds).
 4. Runs `PRAGMA wal_checkpoint(TRUNCATE);` and closes SQLite cleanly (`app.db.checkpointAndClose()`).
 5. Removes the Unix socket file if `SOCKET` was configured.
@@ -250,18 +252,21 @@ docker compose up -d
 
 ---
 
-## 5. Reverse Proxy Configuration (Nginx & Caddy)
+## 5. Reverse Proxy Configuration (Nginx, Caddy & Traefik)
 
 > [!IMPORTANT]
 > TiddlyPWA **requires HTTPS** in production. Modern Web APIs including [WebCrypto](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API), [Service Workers](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API), [WebAuthn](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API), and the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) require a Secure Context (`https://` or loopback `localhost` / `127.0.0.1` / `[::1]`).
 >
 > Only set `TRUST_PROXY=true` when TiddlyPWA is unreachable directly from the internet and sits behind a reverse proxy that overwrites or appends the real client IP in `X-Forwarded-For` (TiddlyPWA reads the rightmost entry of `X-Forwarded-For`, then falls back to `X-Real-IP` and `CF-Connecting-IP`).
 
+TiddlyPWA's real-time SSE endpoint (`GET /api/events`) emits `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and 25-second `: keepalive` heartbeats. Reverse proxies must avoid buffering or compressing SSE responses and must allow long-lived connections.
+
 ### 5.1 Nginx Reverse Proxy
 
 Key requirements for Nginx:
 
-- **SSE Buffering Disabled**: Disable proxy buffering on `/tid.dly` so real-time Server-Sent Events stream immediately.
+- **SSE Buffering Disabled**: Set `proxy_buffering off;` and `proxy_cache off;` on `/api/events` (and `/tid.dly` for streamed sync responses). Nginx also honors TiddlyPWA's `X-Accel-Buffering: no` response header automatically.
+- **HTTP/1.1 & Long Read Timeout**: Use `proxy_http_version 1.1;`, clear `Connection ""`, and raise `proxy_read_timeout` (e.g. `86400s`) so idle SSE streams stay open between keepalives.
 - **Pass Through Headers**: Forward `Host`, `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto`.
 
 ```nginx
@@ -272,6 +277,25 @@ server {
     ssl_certificate /etc/letsencrypt/live/notes.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/notes.example.com/privkey.pem;
 
+    # Dedicated SSE location (prefix with your BASE_PATH if configured)
+    location = /api/events {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Disable buffering and gzip so SSE frames flush immediately
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
@@ -281,7 +305,6 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Disable buffering for Server-Sent Events (SSE)
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 86400s;
@@ -292,15 +315,30 @@ server {
 
 ### 5.2 Caddy Reverse Proxy
 
-Caddy handles automatic HTTPS provisioning and stream flushing natively:
+Caddy handles automatic HTTPS provisioning and flushes SSE chunks immediately when `flush_interval -1` is set (it also respects `Cache-Control: no-cache, no-transform`):
 
 ```caddy
 notes.example.com {
     reverse_proxy 127.0.0.1:8000 {
-        # Flush SSE buffers immediately
+        # Flush SSE frames immediately without buffering
         flush_interval -1
     }
 }
+```
+
+### 5.3 Traefik Reverse Proxy
+
+In Traefik, configure `responseForwarding.flushInterval` to `-1` (immediate flush) on the TiddlyPWA service and avoid attaching a `compress` middleware to `/api/events` (TiddlyPWA sends `Cache-Control: no-cache, no-transform`, and `text/event-stream` should not be buffered by compression):
+
+```yaml
+http:
+  services:
+    tiddlypwa:
+      loadBalancer:
+        responseForwarding:
+          flushInterval: '-1'
+        servers:
+          - url: 'http://127.0.0.1:8000'
 ```
 
 ---

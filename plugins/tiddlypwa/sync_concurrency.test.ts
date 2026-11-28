@@ -2,10 +2,65 @@ import { assert, assertEquals } from '@std/assert';
 
 const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
+let tabCoordSource: string | null = null;
+try {
+	tabCoordSource = Deno.readTextFileSync('./plugins/tiddlypwa/tab_coord.js');
+} catch (_e) {
+	tabCoordSource = null;
+}
 
 interface EncodingExports {
 	b64enc(buf: ArrayBuffer | ArrayBufferView): Promise<string>;
 	[key: string]: unknown;
+}
+
+interface TabCoordEvent {
+	type: 'tiddlers-updated' | 'sync-status' | 'vault-locked' | 'conflicts-updated';
+	titles?: string[];
+	deletedTitles?: string[];
+	status?: string;
+	state?: string;
+	origin?: string;
+}
+
+interface SseEventPayload {
+	event: string;
+	data?: unknown;
+	rev?: number;
+	origin?: string;
+}
+
+interface SseClientOptions {
+	url: string;
+	getHeaders: () => Record<string, string> | Promise<Record<string, string>>;
+	clientId: string;
+	onEvent: (evt: SseEventPayload) => void;
+	onStateChange: (state: 'connecting' | 'connected' | 'disconnected' | 'paused') => void;
+}
+
+interface SseClientInstance {
+	connect: () => void;
+	disconnect: () => void;
+}
+
+interface TabCoordinatorOptions {
+	wikiId: string;
+	clientId: string;
+}
+
+interface TabCoordinatorInstance {
+	startLeaderLoop: (onBecomeLeader: () => void, onLoseLeader: () => void) => void;
+	stopLeaderLoop: () => void;
+	withSyncLock: <T>(fn: () => Promise<T>) => Promise<T>;
+	broadcast: (event: TabCoordEvent) => void;
+	subscribe: (handler: (event: TabCoordEvent) => void) => () => void;
+	close: () => void;
+}
+
+interface TabCoordModule {
+	TabCoordinator: new (opts: TabCoordinatorOptions) => TabCoordinatorInstance;
+	SseClient: new (opts: SseClientOptions) => SseClientInstance;
+	parseSseEvents?: (chunk: string) => SseEventPayload[];
 }
 
 interface IdbRequest<T = unknown> {
@@ -75,14 +130,28 @@ interface MockAdaptor {
 	db: MockIdbDatabase;
 	browserToken: string;
 	salt: Uint8Array;
+	ready?: boolean;
 	storyListHash?: ArrayBuffer | Uint8Array;
 	tiddlersInFile?: Set<string>;
 	ackedPatchIds: Set<string>;
+	modifiedQueue: Set<string>;
+	deletedQueue: Set<string>;
+	tabCoord?: TabCoordinatorInstance | null;
+	sseClient?: SseClientInstance | null;
+	isRealtimeLeader?: boolean;
+	isReady: () => boolean;
 	deriveKeysFromBasebits: (buf: ArrayBuffer) => Promise<void>;
 	titlehash: (title: string) => Promise<ArrayBuffer | Uint8Array>;
 	_saveTiddler: (tiddler: unknown) => Promise<unknown>;
 	_deleteTiddler: (title: string) => Promise<unknown>;
 	_syncOneUnlocked: (server: SyncServerConfig, full: boolean) => Promise<void>;
+	sync: (all?: boolean) => Promise<void> | undefined;
+	backgroundSync: () => void;
+	startRealtimeMonitor: () => void;
+	stopRealtimeMonitor: (reasonState?: string) => void;
+	ensureTabCoordinator: () => TabCoordinatorInstance | null;
+	broadcastTabEvent: (evt: TabCoordEvent) => boolean;
+	buildSseUrl: (server: SyncServerConfig) => string;
 	initialRead: () => Promise<boolean>;
 	applyPendingWatcherPatches: (patches: WatcherPatchEntry[]) => Promise<void>;
 	updateSyncUiStatus: (opts: SyncStatusOptions) => void;
@@ -101,9 +170,140 @@ interface SyncRequestBody {
 	clientChanges: SyncChangePayload[];
 }
 
-function createHarness() {
+interface HarnessOptions {
+	browserToken?: string;
+	tabCoordMod?: TabCoordModule;
+	sharedLocks?: Map<string, Promise<void>>;
+	sharedChannels?: Map<string, Set<(msg: unknown) => void>>;
+}
+
+function createSharedLockRequester(locksMap: Map<string, Promise<void>>) {
+	return async <T>(name: string, fn: (lock: Record<string, never>) => Promise<T>): Promise<T> => {
+		const prev = locksMap.get(name) ?? Promise.resolve();
+		let release!: () => void;
+		const next = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const chained = prev.then(() => next);
+		locksMap.set(name, chained);
+		await prev;
+		try {
+			return await fn({});
+		} finally {
+			release();
+			if (locksMap.get(name) === chained) {
+				locksMap.delete(name);
+			}
+		}
+	};
+}
+
+function createMockTabCoordMod(
+	locksMap: Map<string, Promise<void>>,
+	channelsMap: Map<string, Set<(msg: unknown) => void>>,
+	capturedSseClients?: Array<{ opts: SseClientOptions; connected: boolean }>,
+): TabCoordModule {
+	const requestLock = createSharedLockRequester(locksMap);
+
+	class MockTabCoordinator implements TabCoordinatorInstance {
+		wikiId: string;
+		clientId: string;
+		private handlers = new Set<(event: TabCoordEvent) => void>();
+		private channelName: string;
+		private channelListener: (msg: unknown) => void;
+		private leaderActive = false;
+
+		constructor(opts: TabCoordinatorOptions) {
+			this.wikiId = opts.wikiId;
+			this.clientId = opts.clientId;
+			this.channelName = `tiddlypwa:${opts.wikiId}`;
+			let listeners = channelsMap.get(this.channelName);
+			if (!listeners) {
+				listeners = new Set();
+				channelsMap.set(this.channelName, listeners);
+			}
+			this.channelListener = (msg: unknown) => {
+				const evt = msg as TabCoordEvent;
+				if (evt.origin && this.clientId && evt.origin === this.clientId) return;
+				for (const h of this.handlers) {
+					h(evt);
+				}
+			};
+			listeners.add(this.channelListener);
+		}
+
+		startLeaderLoop(onBecomeLeader: () => void, _onLoseLeader: () => void): void {
+			if (this.leaderActive) return;
+			this.leaderActive = true;
+			queueMicrotask(() => {
+				if (this.leaderActive) onBecomeLeader();
+			});
+		}
+
+		stopLeaderLoop(): void {
+			this.leaderActive = false;
+		}
+
+		withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+			return requestLock(`tiddlypwa-sync:${this.wikiId}`, () => fn());
+		}
+
+		broadcast(event: TabCoordEvent): void {
+			const listeners = channelsMap.get(this.channelName);
+			if (!listeners) return;
+			const payload: TabCoordEvent = { ...event, origin: event.origin ?? this.clientId };
+			for (const listener of listeners) {
+				if (listener !== this.channelListener) {
+					listener(payload);
+				}
+			}
+		}
+
+		subscribe(handler: (event: TabCoordEvent) => void): () => void {
+			this.handlers.add(handler);
+			return () => {
+				this.handlers.delete(handler);
+			};
+		}
+
+		close(): void {
+			this.leaderActive = false;
+			this.handlers.clear();
+			channelsMap.get(this.channelName)?.delete(this.channelListener);
+		}
+	}
+
+	class MockSseClient implements SseClientInstance {
+		private record: { opts: SseClientOptions; connected: boolean };
+
+		constructor(opts: SseClientOptions) {
+			this.record = { opts, connected: false };
+			capturedSseClients?.push(this.record);
+		}
+
+		connect(): void {
+			this.record.connected = true;
+			this.record.opts.onStateChange('connected');
+		}
+
+		disconnect(): void {
+			this.record.connected = false;
+		}
+	}
+
+	return {
+		TabCoordinator: MockTabCoordinator,
+		SseClient: MockSseClient,
+	};
+}
+
+function createHarness(options: HarnessOptions = {}) {
 	const encMod: { exports: Partial<EncodingExports> } = { exports: {} };
 	new Function('$tw', 'module', encodingSource)({ browser: true }, encMod);
+	const locksMap = options.sharedLocks ?? new Map<string, Promise<void>>();
+	const channelsMap = options.sharedChannels ?? new Map<string, Set<(msg: unknown) => void>>();
+	const syncFromServerCalls: number[] = [];
+	const wikiChangeListeners: Array<(changes: Record<string, { modified?: boolean; deleted?: boolean }>) => void> = [];
 
 	const tiddlersStore = new Map<string, TiddlerRecord>();
 	const syncServersStore = new Map<number, Record<string, unknown>>();
@@ -193,6 +393,7 @@ function createHarness() {
 
 	const $tw = {
 		browser: true,
+		__update_tiddlypwa_manifest__: () => {},
 		Tiddler: MockTiddler,
 		config: { contentTypeInfo: { 'text/vnd.tiddlywiki': { encoding: 'utf8' } } },
 		utils: {
@@ -221,12 +422,16 @@ function createHarness() {
 		syncer: {
 			tiddlerInfo: {} as Record<string, Record<string, unknown>>,
 			storeTiddler: (f: Record<string, unknown>) => wikiMap.set(String(f.title), new MockTiddler(f)),
-			syncFromServer: () => {},
+			syncFromServer: () => {
+				syncFromServerCalls.push(Date.now());
+			},
 			updateDirtyStatus: () => {},
 			processTaskQueue: () => {},
 		},
 		wiki: {
-			addEventListener() {},
+			addEventListener(type: string, fn: (changes: Record<string, { modified?: boolean; deleted?: boolean }>) => void) {
+				if (type === 'change') wikiChangeListeners.push(fn);
+			},
 			getTiddler: (t: string) => wikiMap.get(t),
 			isBinaryTiddler: () => false,
 			tiddlerExists: (t: string) => wikiMap.has(t),
@@ -237,6 +442,9 @@ function createHarness() {
 				wikiMap.set(title, new MockTiddler(fields));
 				if (title.startsWith('$:/status/TiddlyPWA')) {
 					statusHistory.push({ title, text: String(fields.text ?? '') });
+				}
+				for (const listener of wikiChangeListeners) {
+					listener({ [title]: { modified: true } });
 				}
 			},
 			deleteTiddler: (t: string) => {
@@ -250,7 +458,10 @@ function createHarness() {
 				),
 			filterTiddlers: () => [],
 			allTitles: () => [...wikiMap.keys()],
-			getTiddlerText: (_t: string, d = '') => d,
+			getTiddlerText: (t: string, d = '') => {
+				const found = wikiMap.get(t);
+				return found && found.fields.text !== undefined ? String(found.fields.text) : d;
+			},
 			getTiddlerData: () => ({}),
 		},
 		rootWidget: { addEventListener() {} },
@@ -272,9 +483,60 @@ function createHarness() {
 	const _navigator = {
 		onLine: true,
 		locks: {
-			request: async (_n: string, fn: (lock: Record<string, never>) => Promise<unknown>) => await fn({}),
+			request: createSharedLockRequester(locksMap),
 		},
 	};
+	const _location = new URL('https://example.com/half/app.html');
+	class MockBroadcastChannel {
+		name: string;
+		onmessage: ((evt: { data: unknown }) => void) | null = null;
+		private listener: (msg: unknown) => void;
+
+		constructor(name: string) {
+			this.name = name;
+			let set = channelsMap.get(name);
+			if (!set) {
+				set = new Set();
+				channelsMap.set(name, set);
+			}
+			this.listener = (msg: unknown) => {
+				this.onmessage?.({ data: msg });
+			};
+			set.add(this.listener);
+		}
+
+		postMessage(msg: unknown) {
+			const set = channelsMap.get(this.name);
+			if (!set) return;
+			for (const listener of set) {
+				if (listener !== this.listener) {
+					listener(msg);
+				}
+			}
+		}
+
+		close() {
+			channelsMap.get(this.name)?.delete(this.listener);
+		}
+	}
+
+	let resolvedTabCoordMod: TabCoordModule;
+	if (options.tabCoordMod) {
+		resolvedTabCoordMod = options.tabCoordMod;
+	} else if (tabCoordSource) {
+		const mod: { exports: Partial<TabCoordModule> } = { exports: {} };
+		new Function(
+			'$tw',
+			'navigator',
+			'BroadcastChannel',
+			'exports',
+			'module',
+			tabCoordSource,
+		)($tw, _navigator, MockBroadcastChannel, mod.exports, mod);
+		resolvedTabCoordMod = mod.exports as TabCoordModule;
+	} else {
+		resolvedTabCoordMod = createMockTabCoordMod(locksMap, channelsMap);
+	}
 
 	const mainMod: { exports: Partial<MainExports> } = { exports: {} };
 	new Function(
@@ -294,22 +556,21 @@ function createHarness() {
 			if (id.endsWith('/encoding.js')) return encMod.exports;
 			if (id.endsWith('/argon2ian.js')) return { ArgonWorker: class {} };
 			if (id.endsWith('/bootstrap.js')) return { BootstrapModal: class {} };
+			if (id.endsWith('/tab_coord.js')) return resolvedTabCoordMod;
 			return {};
 		},
-		_document,
+		{ ..._document, location: _location },
 		_window,
 		_navigator,
-		new URL('https://example.com/half/app.html'),
-		class {
-			postMessage() {}
-		},
+		_location,
+		MockBroadcastChannel,
 		{ open: () => ({}) },
 		mainMod.exports,
 	);
 
 	const adaptor = new mainMod.exports.adaptorClass!({ wiki: $tw.wiki });
 	adaptor.db = mockDb;
-	adaptor.browserToken = 'browser-1';
+	adaptor.browserToken = options.browserToken ?? 'browser-1';
 	adaptor.salt = new Uint8Array(16).fill(7);
 	return {
 		adaptor,
@@ -321,6 +582,7 @@ function createHarness() {
 		bodyClasses,
 		statusHistory,
 		deletedTiddlers,
+		syncFromServerCalls,
 		_navigator,
 	};
 }
@@ -488,4 +750,220 @@ Deno.test('P1-9: updateSyncUiStatus surfaces local-only, offline, dirty, error, 
 	adaptor.updateSyncUiStatus({ syncing: false, serverCount: 1, unsyncedCount: 0, error: '' });
 	assertEquals(wikiMap.get('$:/status/TiddlyPWASyncState')?.fields.text, 'synced');
 	assertEquals(wikiMap.get('$:/status/TiddlyPWALastSyncError')?.fields.text, '');
+});
+
+Deno.test('Multi-tab sync: withSyncLock serializes overlapping sync() calls across tabs', async () => {
+	const sharedLocks = new Map<string, Promise<void>>();
+	const sharedChannels = new Map<string, Set<(msg: unknown) => void>>();
+	const tab1 = createHarness({ browserToken: 'tab-1', sharedLocks, sharedChannels });
+	const tab2 = createHarness({ browserToken: 'tab-2', sharedLocks, sharedChannels });
+	await initCrypto(tab1.adaptor);
+	await initCrypto(tab2.adaptor);
+	tab1.adaptor.storyListHash = await tab1.adaptor.titlehash('$:/StoryList');
+	tab2.adaptor.storyListHash = await tab2.adaptor.titlehash('$:/StoryList');
+	tab1.syncServersStore.set(1, { url: 'https://s1.example.com/tid.dly', token: 'tok-1234', lastSync: new Date(0) });
+	tab2.syncServersStore.set(1, { url: 'https://s1.example.com/tid.dly', token: 'tok-1234', lastSync: new Date(0) });
+	tab1.$tw.wiki.addTiddler({ title: '$:/config/TiddlyPWA/RealtimeSync', text: 'no' });
+	tab2.$tw.wiki.addTiddler({ title: '$:/config/TiddlyPWA/RealtimeSync', text: 'no' });
+
+	const timeline: string[] = [];
+	let releaseTab1Fetch!: () => void;
+	const tab1FetchGate = new Promise<void>((resolve) => {
+		releaseTab1Fetch = resolve;
+	});
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		const method = (init?.method ?? 'GET').toUpperCase();
+		if (method !== 'POST' || !url.endsWith('/tid.dly')) {
+			return new Response(null, { status: 204 });
+		}
+		const headers = (init?.headers ?? {}) as Record<string, string>;
+		const clientId = headers['X-Client-Id'];
+		timeline.push(`${clientId}-start`);
+		if (clientId === 'tab-1') {
+			await tab1FetchGate;
+		}
+		timeline.push(`${clientId}-end`);
+		return new Response(
+			JSON.stringify({ serverChanges: [], successes: [] }),
+			{ status: 200, headers: { 'content-type': 'application/json' } },
+		);
+	}) as typeof fetch;
+
+	try {
+		const p1 = tab1.adaptor.sync(false);
+		const p2 = tab2.adaptor.sync(false);
+		await new Promise((r) => setTimeout(r, 20));
+		assertEquals(timeline, ['tab-1-start']);
+		releaseTab1Fetch();
+		await Promise.all([p1, p2]);
+		assertEquals(timeline, ['tab-1-start', 'tab-1-end', 'tab-2-start', 'tab-2-end']);
+	} finally {
+		globalThis.fetch = origFetch;
+		tab1.adaptor.stopRealtimeMonitor();
+		tab2.adaptor.stopRealtimeMonitor();
+		tab1.adaptor.tabCoord?.close();
+		tab2.adaptor.tabCoord?.close();
+	}
+});
+
+Deno.test('Realtime SSE: rapid remote sync events coalesce into a single pull and self-origin events are ignored', async () => {
+	const locksMap = new Map<string, Promise<void>>();
+	const channelsMap = new Map<string, Set<(msg: unknown) => void>>();
+	const capturedSse: Array<{ opts: SseClientOptions; connected: boolean }> = [];
+	const mockMod = createMockTabCoordMod(locksMap, channelsMap, capturedSse);
+	const { adaptor, syncServersStore, wikiMap, $tw } = createHarness({
+		browserToken: 'client-self',
+		tabCoordMod: mockMod,
+	});
+	await initCrypto(adaptor);
+	adaptor.ready = true;
+	syncServersStore.set(1, {
+		url: 'https://sync.example.com/wiki/tid.dly',
+		token: 'abcd1234efgh5678',
+		lastSync: new Date(0),
+	});
+
+	let pullCount = 0;
+	adaptor.backgroundSync = () => {
+		pullCount++;
+	};
+
+	adaptor.startRealtimeMonitor();
+	await new Promise((r) => setTimeout(r, 20));
+	assertEquals(capturedSse.length, 1);
+	const sseOpts = capturedSse[0].opts;
+
+	// Self-origin sync events must not trigger a pull
+	sseOpts.onEvent({ event: 'sync', rev: 1, origin: 'client-self' });
+	sseOpts.onEvent({ event: 'sync', rev: 2, origin: 'client-self' });
+	await new Promise((r) => setTimeout(r, 300));
+	assertEquals(pullCount, 0);
+
+	// Multiple rapid remote sync events coalesce into a single pull
+	sseOpts.onEvent({ event: 'sync', rev: 3, origin: 'client-remote' });
+	sseOpts.onEvent({ event: 'sync', rev: 4, origin: 'client-remote' });
+	sseOpts.onEvent({ event: 'sync', rev: 5, origin: 'client-remote' });
+	await new Promise((r) => setTimeout(r, 320));
+	assertEquals(pullCount, 1);
+
+	// Disabling $:/config/TiddlyPWA/RealtimeSync disconnects SSE and updates state
+	$tw.wiki.addTiddler({ title: '$:/config/TiddlyPWA/RealtimeSync', text: 'no' });
+	assertEquals(capturedSse[0].connected, false);
+	assertEquals(wikiMap.get('$:/status/TiddlyPWARealtimeState')?.fields.text, 'disabled');
+	adaptor.tabCoord?.close();
+});
+
+Deno.test('Follower tab: tiddlers-updated broadcast reloads from IndexedDB without firing network fetch', async () => {
+	const sharedLocks = new Map<string, Promise<void>>();
+	const sharedChannels = new Map<string, Set<(msg: unknown) => void>>();
+	const tab1 = createHarness({ browserToken: 'leader-tab', sharedLocks, sharedChannels });
+	const tab2 = createHarness({ browserToken: 'follower-tab', sharedLocks, sharedChannels });
+	await initCrypto(tab1.adaptor);
+	await initCrypto(tab2.adaptor);
+
+	tab1.adaptor.ensureTabCoordinator();
+	tab2.adaptor.ensureTabCoordinator();
+
+	let fetchCalls = 0;
+	let followerBgSyncCalls = 0;
+	tab2.adaptor.backgroundSync = () => {
+		followerBgSyncCalls++;
+	};
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = (() => {
+		fetchCalls++;
+		return Promise.reject(new Error('Follower tab must not trigger network fetch'));
+	}) as typeof fetch;
+
+	try {
+		tab1.adaptor.broadcastTabEvent({
+			type: 'tiddlers-updated',
+			titles: ['SharedNote'],
+			deletedTitles: ['RemovedNote'],
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		assertEquals(tab2.adaptor.modifiedQueue.has('SharedNote'), true);
+		assertEquals(tab2.adaptor.deletedQueue.has('RemovedNote'), true);
+		assertEquals(tab2.syncFromServerCalls.length, 1);
+		assertEquals(followerBgSyncCalls, 0);
+		assertEquals(fetchCalls, 0);
+	} finally {
+		globalThis.fetch = origFetch;
+		tab1.adaptor.tabCoord?.close();
+		tab2.adaptor.tabCoord?.close();
+	}
+});
+
+Deno.test('Security headers: X-Client-Id sent on POST /tid.dly and zero credentials in SSE URLs', async () => {
+	const locksMap = new Map<string, Promise<void>>();
+	const channelsMap = new Map<string, Set<(msg: unknown) => void>>();
+	const capturedSse: Array<{ opts: SseClientOptions; connected: boolean }> = [];
+	const mockMod = createMockTabCoordMod(locksMap, channelsMap, capturedSse);
+	const { adaptor, syncServersStore } = createHarness({
+		browserToken: 'client-sec-99',
+		tabCoordMod: mockMod,
+	});
+	await initCrypto(adaptor);
+	adaptor.storyListHash = await adaptor.titlehash('$:/StoryList');
+
+	const secretToken = 'supersecretToken123456';
+	const halftoken = secretToken.slice(0, Math.floor(secretToken.length / 2));
+	const server = {
+		url: `https://sync.example.com/subpath/${halftoken}/tid.dly`,
+		token: secretToken,
+		lastSync: new Date(0),
+	};
+	syncServersStore.set(1, server);
+
+	// 1. Check POST /tid.dly includes X-Client-Id header
+	const sentHeaders: Array<Record<string, string>> = [];
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+		sentHeaders.push((init?.headers ?? {}) as Record<string, string>);
+		return Promise.resolve(
+			new Response(JSON.stringify({ serverChanges: [], successes: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			}),
+		);
+	}) as typeof fetch;
+
+	try {
+		await adaptor._syncOneUnlocked(server, false);
+		assertEquals(sentHeaders.length, 1);
+		assertEquals(sentHeaders[0]['X-Client-Id'], 'client-sec-99');
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	// 2. Check SSE URL has /api/events with zero credentials and headers carry auth + X-Client-Id
+	adaptor.startRealtimeMonitor();
+	await new Promise((r) => setTimeout(r, 20));
+	assertEquals(capturedSse.length, 1);
+	const sseOpts = capturedSse[0].opts;
+	const parsedSseUrl = new URL(sseOpts.url);
+	assertEquals(parsedSseUrl.pathname, '/subpath/api/events');
+	assertEquals(parsedSseUrl.search, '');
+	assertEquals(sseOpts.url.includes(secretToken), false);
+	assertEquals(sseOpts.url.includes(halftoken), false);
+	assertEquals(sseOpts.url.includes('authcode'), false);
+	assertEquals(sseOpts.url.includes('token'), false);
+
+	const initialHeaders = await sseOpts.getHeaders();
+	assertEquals(initialHeaders['X-Client-Id'], 'client-sec-99');
+	assertEquals(initialHeaders['X-TiddlyPWA-Token'], secretToken);
+	assert(Boolean(initialHeaders['X-TiddlyPWA-Authcode']));
+
+	// After initial sync completes (lastSync > 0), getHeaders upgrades to halftoken + authcode
+	server.lastSync = new Date(1700000000000);
+	const upgradedHeaders = await sseOpts.getHeaders();
+	assertEquals(upgradedHeaders['X-Client-Id'], 'client-sec-99');
+	assertEquals(upgradedHeaders['X-TiddlyPWA-Halftoken'], halftoken);
+	assert(Boolean(upgradedHeaders['X-TiddlyPWA-Authcode']));
+	assertEquals('X-TiddlyPWA-Token' in upgradedHeaders, false);
+
+	adaptor.stopRealtimeMonitor();
+	adaptor.tabCoord?.close();
 });

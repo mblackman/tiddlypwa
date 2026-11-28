@@ -231,11 +231,14 @@ self.addEventListener('message', (evt) =>
 
 self.addEventListener('fetch', (evt) => {
 	const url = new URL(evt.request.url);
+	const accept = evt.request.headers?.get?.('accept') || '';
 	if (
 		evt.request.method === 'GET' &&
 		url.origin === location.origin &&
 		!url.pathname.endsWith('/tid.dly') &&
-		!url.pathname.endsWith('/bootstrap.json')
+		!url.pathname.endsWith('/bootstrap.json') &&
+		!url.pathname.endsWith('/api/events') &&
+		!accept.includes('text/event-stream')
 	) {
 		evt.respondWith(fromCache(evt));
 	}

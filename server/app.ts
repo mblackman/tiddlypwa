@@ -4,6 +4,7 @@ import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { renderHomePage } from './pages.ts';
 import { Datastore, Tiddler, Wiki } from './data.d.ts';
+import { SseBroker } from './sse.ts';
 import { broadcastWikiPush, decodeBase64Flexible, getOrCreateVapidKeys, VapidKeys } from './webpush.ts';
 import {
 	canonicalizeWatchedItems,
@@ -257,6 +258,17 @@ function notifyMonitors(token: string, browserToken: string) {
 	chan.close();
 }
 
+const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 'ticket']);
+
+function extractOrigin(headers: Headers | undefined, browserToken: unknown): string {
+	const headerClientId = headers?.get('x-client-id')?.trim();
+	if (headerClientId) return headerClientId.slice(0, 128);
+	if (typeof browserToken === 'string' && browserToken.trim()) {
+		return browserToken.trim().slice(0, 128);
+	}
+	return '';
+}
+
 // ReadableStreamDefaultControllerCallback is deprecated
 type CtrlCb<R> = (controller: ReadableStreamDefaultController<R>) => void | PromiseLike<void>;
 
@@ -290,6 +302,7 @@ export class TiddlyPWASyncApp {
 	trustProxy: boolean;
 	maxBodyBytes: number;
 	corsOrigin: string;
+	sseBroker: SseBroker;
 	defaultAppVersion = '5.4.1';
 	vapidKeys?: VapidKeys;
 	pushFetchFn?: typeof fetch;
@@ -306,6 +319,7 @@ export class TiddlyPWASyncApp {
 		if (!this.#shutdownCtrl.signal.aborted) {
 			this.#shutdownCtrl.abort();
 		}
+		this.sseBroker.closeAll();
 	}
 
 	constructor(
@@ -314,7 +328,15 @@ export class TiddlyPWASyncApp {
 		adminpwhash: string,
 		basepath: string = '',
 		vapidSubject: string = 'mailto:noreply@example.com',
-		options?: { allowCustomAppUpload?: boolean; trustProxy?: boolean; maxBodyBytes?: number; corsOrigin?: string },
+		options?: {
+			allowCustomAppUpload?: boolean;
+			trustProxy?: boolean;
+			maxBodyBytes?: number;
+			corsOrigin?: string;
+			maxSsePerWiki?: number;
+			maxSseTotal?: number;
+			sseHeartbeatMs?: number;
+		},
 	) {
 		this.db = db;
 		this.adminpwsalt = decodeBase64Url(adminpwsalt);
@@ -325,6 +347,11 @@ export class TiddlyPWASyncApp {
 		this.trustProxy = options?.trustProxy ?? false;
 		this.maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 		this.corsOrigin = options?.corsOrigin?.trim() || '*';
+		this.sseBroker = new SseBroker({
+			maxPerWiki: options?.maxSsePerWiki,
+			maxTotal: options?.maxSseTotal,
+			heartbeatMs: options?.sseHeartbeatMs,
+		});
 	}
 
 	corsHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -708,8 +735,11 @@ export class TiddlyPWASyncApp {
 		if (authFailed) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
-		if (hasWritten && typeof browserToken === 'string') {
-			notifyMonitors(token, browserToken);
+		if (hasWritten) {
+			if (typeof browserToken === 'string') {
+				notifyMonitors(token, browserToken);
+			}
+			this.sseBroker.notify(token, extractOrigin(headers, browserToken));
 		}
 		const serverTimeDate = effectiveServerTimeMs > 0 ? new Date(effectiveServerTimeMs) : new Date(0);
 
@@ -837,7 +867,8 @@ export class TiddlyPWASyncApp {
 
 	@getWiki('EAUTH')
 	handleUpdateKeyEnvelope(
-		{ wiki, token, authcode, keyEnvelope, expectedVersion }: Record<string, unknown>,
+		{ wiki, token, authcode, browserToken, keyEnvelope, expectedVersion }: Record<string, unknown>,
+		headers?: Headers,
 	) {
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
@@ -885,6 +916,7 @@ export class TiddlyPWASyncApp {
 				{ headers: this.corsHeaders(), status: 409 },
 			);
 		}
+		this.sseBroker.notify(token, extractOrigin(headers, browserToken));
 		return Response.json(
 			{ ok: true, keyEnvelopeVersion: res.version },
 			{ headers: this.corsHeaders(), status: 200 },
@@ -1586,7 +1618,10 @@ export class TiddlyPWASyncApp {
 		return Response.json({}, { headers: this.corsHeaders(), status: 200 });
 	}
 	@getWiki('EAUTH')
-	async handleUploadApp({ wiki, token, authcode, browserToken, files }: Record<string, unknown>) {
+	async handleUploadApp(
+		{ wiki, token, authcode, browserToken, files }: Record<string, unknown>,
+		headers?: Headers,
+	) {
 		if (!this.allowCustomAppUpload) {
 			return Response.json({ error: 'EFORBIDDEN' }, { headers: this.corsHeaders(), status: 403 });
 		}
@@ -1671,6 +1706,7 @@ export class TiddlyPWASyncApp {
 			);
 		}
 		if (typeof browserToken === 'string') notifyMonitors(token, browserToken);
+		this.sseBroker.notify(token, extractOrigin(headers, browserToken));
 		return Response.json({ urlprefix: token.slice(0, token.length / 2) + '/' }, {
 			headers: this.corsHeaders(),
 			status: 200,
@@ -1942,9 +1978,9 @@ export class TiddlyPWASyncApp {
 			if (data.op === 'sync') return this.handleSync(data, req.headers);
 			if (data.op === 'verify_auth') return this.handleVerifyAuth(data);
 			if (data.op === 'get_key_envelope') return this.handleGetKeyEnvelope(data);
-			if (data.op === 'update_key_envelope') return this.handleUpdateKeyEnvelope(data);
+			if (data.op === 'update_key_envelope') return this.handleUpdateKeyEnvelope(data, req.headers);
 			if (data.op === 'monitor_ticket') return this.handleMonitorTicket(data);
-			if (data.op === 'uploadapp') return await this.handleUploadApp(data);
+			if (data.op === 'uploadapp') return await this.handleUploadApp(data, req.headers);
 			if (data.op === 'push_info') return await this.handlePushInfo(data);
 			if (data.op === 'push_subscribe') return await this.handlePushSubscribe(data);
 			if (data.op === 'push_unsubscribe') return this.handlePushUnsubscribe(data);
@@ -1959,6 +1995,67 @@ export class TiddlyPWASyncApp {
 			if (query.get('op') === 'monitor') return this.handleMonitor(query, 25000, req.signal);
 		}
 		return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+	}
+
+	@route(['GET', 'OPTIONS'], '/api/events')
+	handleEvents(req: Request) {
+		if (req.method === 'OPTIONS') {
+			return this.preflightResp('GET, OPTIONS');
+		}
+		const url = new URL(req.url);
+		for (const key of url.searchParams.keys()) {
+			if (FORBIDDEN_SSE_QUERY_PARAMS.has(key.toLowerCase())) {
+				return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+			}
+		}
+		const token = req.headers.get('x-tiddlypwa-token')?.trim() || '';
+		const halftoken = req.headers.get('x-tiddlypwa-halftoken')?.trim() || '';
+		const authcode = req.headers.get('x-tiddlypwa-authcode') ?? '';
+		let wikiToken: string;
+		if (token) {
+			const wiki = this.db.getWiki(token);
+			if (!wiki) {
+				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+			}
+			if (wiki.authcode && (!authcode || !constantTimeEqual(authcode, wiki.authcode))) {
+				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+			}
+			wikiToken = wiki.token;
+		} else if (halftoken) {
+			if (halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken) || !authcode) {
+				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+			}
+			const wiki = this.db.getWikiByPrefix(halftoken);
+			if (!wiki || !wiki.authcode || !constantTimeEqual(authcode, wiki.authcode)) {
+				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+			}
+			wikiToken = wiki.token;
+		} else {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+
+		const abortSignal = AbortSignal.any([this.#shutdownCtrl.signal, req.signal]);
+		if (abortSignal.aborted) {
+			return new Response(null, { headers: this.corsHeaders(), status: 503 });
+		}
+
+		const clientId = req.headers.get('x-client-id')?.trim().slice(0, 128) || undefined;
+		const sub = this.sseBroker.subscribe(wikiToken, { signal: abortSignal, clientId });
+		if (!sub.ok) {
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: this.corsHeaders({ 'retry-after': '5' }), status: 429 },
+			);
+		}
+		return new Response(sub.stream, {
+			status: 200,
+			headers: {
+				...this.corsHeaders(),
+				'content-type': 'text/event-stream; charset=utf-8',
+				'cache-control': 'no-cache, no-transform',
+				'x-accel-buffering': 'no',
+			},
+		});
 	}
 
 	@route(['GET', 'HEAD'], '/healthz')
@@ -2006,6 +2103,7 @@ export class TiddlyPWASyncApp {
 				}
 			}
 			return this.handleHealthz(effectiveReq) ||
+				this.handleEvents(effectiveReq) ||
 				(await this.handleAppFile(effectiveReq, {/* XXX: decorators 2 don't affect types.. */})) ||
 				await this.handleApiEndpoint(effectiveReq, undefined, info) ||
 				this.handleHomePage(effectiveReq) ||
