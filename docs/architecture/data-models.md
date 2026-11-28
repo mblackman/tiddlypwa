@@ -269,6 +269,17 @@ Browser persistence uses two scope-isolated IndexedDB databases:
 | **`syncservers`** | _Out-of-line_ | Yes            | `{ url: string, token: string, lastSync: Date }`                                                                  | Configuration and high-water timestamps for remote sync servers            |
 | **`tiddlers`**    | `thash`       | No             | `{ thash: ArrayBuffer, iv, ct, sbiv, sbct, mtime: Date, deleted: boolean, baseMtime?, serverSyncState? }`         | Canonical local encrypted tiddler repository and per-server OCC sync state |
 
+### 3.2 Lazy Binary Hydration, Bounded LRU Blob Cache & Chunked Pipelines (`plugins/tiddlypwa/blob_cache.js`)
+
+To keep cold-boot times fast and JS heap usage bounded on media-heavy wikis without breaking TiddlyWiki search or filters, TiddlyPWA separates eager text loading from lazy binary hydration:
+
+- **Eager Text Search Guarantee**: All text, code, JSON, SVG, system (`$:*`) tiddlers, drafts, and tiddlers tagged with `$:*` (such as `$:/tags/ManifestIcon` or `$:/tags/Stylesheet`) are **always eagerly loaded** into `$tw.wiki`. Full-text search, tag lookups, and filter cascades operate identically to standard TiddlyWiki.
+- **Lazy Binary Hydration (`_is_skinny`)**: Binary/media tiddlers (`image/*` except `image/svg+xml`, `audio/*`, `video/*`, `application/pdf`, `application/octet-stream`, `font/*`, etc.) whose size meets or exceeds the configured threshold (default `64 KiB`, `DEFAULT_LAZY_BLOB_THRESHOLD = 64 * 1024`) are loaded as skinny stubs (`_is_skinny: ''`) during boot and sync. Metadata and size hints remain available in `$tw.wiki` so storage telemetry knows each blob's byte size without decrypting or holding the full binary body in memory. On-demand hydration occurs transparently via `loadTiddler` / `_loadTiddler`, decrypting `sbct` from IndexedDB (and falling back to the sync server if the body is absent locally).
+- **Single-File Export & Conflict Hydration Guarantee**: Before serializing a single-file HTML export (`exportSingleFile` / `tiddlypwa-export-single-file`) or resolving conflicts (`resolveConflict` / conflict merge flows), `PWAStorage.hydrateAllSkinnyBlobs(titles?)` hydrates all required skinny binary blobs from IndexedDB (with server fallback) so exported wikis and merged revisions never contain empty binary shells.
+- **Bounded In-Memory LRU Blob Cache (`BlobLruCache`)**: Hydrated binary payloads are cached in an in-memory byte-budgeted LRU cache (`DEFAULT_BLOB_CACHE_MAX_BYTES = 32 * 1024 * 1024`, exposing `get`, `set`, `delete`, `clear`, and `getStats()` -> `{ entries, totalBytes, maxBytes, hits, misses }`). Users can clear the cache on demand via `tiddlypwa-purge-blob-cache` (`PWAStorage.purgeBlobCache()`), which evicts cached entries, revokes safe blob URLs, and reverts hydrated lazy-eligible binary tiddlers (excluding active drafts) back to `_is_skinny: ''` without deleting any IndexedDB or server records.
+- **Chunked IndexedDB Writes & Bounded-Concurrency WebCrypto (`processInChunks`)**: Bulk boot decryption and initial/incremental sync writes are batched through `processInChunks(items, workerFn, { chunkSize, concurrency, yieldToEventLoop })` and coalesced into chunked IndexedDB `readwrite` transactions, yielding between chunks so the browser UI thread remains responsive on large wikis.
+- **Zero Wire-Format Changes**: Lazy hydration operates strictly on the existing encrypted `tiddlers` row layout (`iv`/`ct` metadata + separate `sbiv`/`sbct` body) and remains 100% compatible with existing `pwa.db` records and v1/v2 key envelopes.
+
 ---
 
 ## 4. TiddlyWiki Runtime Status & Configuration Register
@@ -296,7 +307,14 @@ TiddlyPWA exposes its internal state to the TiddlyWiki reactive macro/widget eng
 | `$:/status/TiddlyPWAUpdateAvailable`     | `yes`                  | Set by Service Worker when background revalidation discovers a newer app build  |
 | `$:/status/TiddlyPWADocsMode`            | `yes`                  | Flags that the instance is running in read-only documentation/installer mode    |
 
-### 4.2 Temporary & Control Tiddlers (`$:/temp/TiddlyPWA*`)
+### 4.2 Configuration Tiddlers (`$:/config/TiddlyPWA/*`)
+
+| Tiddler Title                             | Default | Description                                                                                    |
+| :---------------------------------------- | :------ | :--------------------------------------------------------------------------------------------- |
+| `$:/config/TiddlyPWA/LazyBlobEnabled`     | `yes`   | Enables (`yes`) or disables (`no`) lazy `_is_skinny` hydration for large binary/media tiddlers |
+| `$:/config/TiddlyPWA/LazyBlobThresholdKB` | `64`    | Minimum binary tiddler size in KiB required before lazy hydration applies (default `64` KiB)   |
+
+### 4.3 Temporary & Control Tiddlers (`$:/temp/TiddlyPWA*`)
 
 | Tiddler Title                    | Purpose                                                              |
 | :------------------------------- | :------------------------------------------------------------------- |
@@ -304,11 +322,11 @@ TiddlyPWA exposes its internal state to the TiddlyWiki reactive macro/widget eng
 | `$:/temp/TiddlyPWAPairUrl`       | Generated pairing URL (with `#token=...&salt=...`, optional `&key=`) |
 | `$:/temp/HideConflictBanner`     | Set to `yes` when the user dismisses the top conflict warning banner |
 
-### 4.3 Control Panel Tabs (`$:/tags/ControlPanel/TiddlyPWA`)
+### 4.4 Control Panel Tabs (`$:/tags/ControlPanel/TiddlyPWA`)
 
 The TiddlyPWA settings panel (`$:/plugins/mblackman/tiddlypwa/config`) renders child tabs:
 
-- **`config-storage.tid`**: Storage persistence, quota inspection, and database deletion.
+- **`config-storage.tid`**: Storage persistence, live storage telemetry widget (`<$tiddlypwa-storage-stats/>` in `plugins/tiddlypwa/storage_stats_widget.js`) showing quota usage and >80% warnings, text/binary/LRU cache breakdowns, clickable Top 10 Largest Tiddlers, lazy hydration threshold controls, non-destructive in-memory blob cache purge (`tiddlypwa-purge-blob-cache`), and local database deletion.
 - **`config-sync.tid`**: Remote server URL and token management with connection testing.
 - **`config-crypto.tid`**: Password remembering, WebAuthn biometric unlock, and salt export.
 - **`config-pair.tid`**: QR-code and pairing URL generator for adding new devices.

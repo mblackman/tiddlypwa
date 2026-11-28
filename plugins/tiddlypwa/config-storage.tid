@@ -4,24 +4,36 @@ caption: Browser Storage
 
 \define tv-wikilinks() no
 
+<$tiddlypwa-storage-stats/>
+
+<hr class="tiddlypwa-divider">
+
+<h3>Persistent Storage</h3>
+
 <$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="unavail">
-Persistent storage support is unavailable in this browser.
+<p class="tiddlypwa-text-muted">Persistent storage support is unavailable in this browser.</p>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="yes">
-Persistent storage support has been ''enabled''.
+<p class="tiddlypwa-callout-success">Persistent storage support has been <strong>enabled</strong>.</p>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="no">
-Persistent storage support has not yet been enabled.
-It's a good idea to <$button message="tiddlypwa-enable-persistence">enable it</$button> 
-to make sure the local wiki data would never get automatically purged.
-Warning: in some browsers (such as Chromium-based ones) there is no permission prompt and
-this is managed automatically, so the button by itself won't do anything.
-Bookmarking the page or installing it as an app should help.
+<p>
+	Persistent storage support has not yet been enabled.
+	It's a good idea to <$button message="tiddlypwa-enable-persistence">enable it</$button>
+	to make sure the local wiki data would never get automatically purged.
+</p>
+<p class="tiddlypwa-text-muted">
+	Warning: in some browsers (such as Chromium-based ones) there is no permission prompt and
+	this is managed automatically, so the button by itself won't do anything.
+	Bookmarking the page or installing it as an app should help.
+</p>
 </$reveal>
 
-<$reveal type="nomatch" state="$:/status/TiddlyPWAStorageQuota" text="unavail">
-Browser storage usage estimate (weird nonsense usually): {{$:/status/TiddlyPWAStorageQuota}}
-</$reveal>
+<hr class="tiddlypwa-divider">
 
-You can <$button message="tiddlypwa-drop-db">clear storage</$button> if you want to destroy
-the local copy of this wiki's data, resetting this wiki instance. This won't touch sync servers.
+<h3>Danger Zone</h3>
+
+<p class="tiddlypwa-callout-danger">
+	You can <$button message="tiddlypwa-drop-db" class="tiddlypwa-btn-danger tiddlypwa-storage-danger-btn">clear storage</$button> if you want to destroy
+	the local copy of this wiki's data, resetting this wiki instance. This won't touch sync servers.
+</p>

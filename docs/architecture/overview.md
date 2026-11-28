@@ -80,9 +80,29 @@ The central coordinator implementing TiddlyWiki's `syncadaptor` interface. It:
 - Intercepts tiddler CRUD operations (`saveTiddler`, `loadTiddler`, `deleteTiddler`).
 - Orchestrates cryptographic derivation via WebCrypto, the Argon2id WebAssembly worker, and optional WebAuthn PRF biometric unlock.
 - Scrubs pairing URL hash parameters (`#token=...&salt=...&key=...`) immediately upon boot using `history.replaceState(...)`, resetting `$tw.locationHash = '#'`, and clearing `$:/info/url/hash` so pairing secrets never persist in `window.location.hash` or open bogus missing tiddlers when `boot-gate.js` releases.
-- Manages local persistence across IndexedDB object stores (`tiddlers`, `metadata`, `session`, `syncservers`) plus the Service Worker push state DB (`tiddlypwa-push:<scopePathname>`).
+- Manages local persistence across IndexedDB object stores (`tiddlers`, `metadata`, `session`, `syncservers`) plus the Service Worker push state DB (`tiddlypwa-push:<scopePathname>`), coalescing bulk sync writes into chunked `readwrite` transactions.
+- Keeps large binary/media tiddlers above the configured threshold (default 64 KiB, via `$:/config/TiddlyPWA/LazyBlobEnabled` and `$:/config/TiddlyPWA/LazyBlobThresholdKB`) skinny (`_is_skinny: ''`) at boot/sync while eagerly loading all text, code, JSON, SVG, system, and draft tiddlers so full-text search and filters work identically.
+- Hydrates skinny binary blobs on demand from IndexedDB (falling back to the sync server if evicted locally) via `BlobLruCache`, and guarantees full hydration via `hydrateAllSkinnyBlobs()` before single-file HTML export (`exportSingleFile` / `tiddlypwa-export-single-file`) or conflict resolution.
+- Exposes live telemetry and cache management methods (`getStorageStats()`, `purgeBlobCache()`, `hydrateAllSkinnyBlobs()`) and rootWidget message handlers (`tiddlypwa-purge-blob-cache`, `tiddlypwa-refresh-storage-stats`).
 - Skips bundled runtime tiddlers (`$:/core`, `plugin-type`, `module-type`, and `$:/...` `application/javascript` modules) during initial tombstone replay so stale tombstones cannot delete bundled plugins or core modules.
 - Implements background synchronization loops, multi-tab coordination, push/watcher registration, and non-destructive conflict resolution.
+
+#### `BlobLruCache` & Chunked Pipeline (`plugins/tiddlypwa/blob_cache.js`)
+
+Provides memory-bounded media caching and responsive bulk processing for large wikis:
+
+- **`BlobLruCache`**: Byte-budgeted in-memory LRU cache (`DEFAULT_BLOB_CACHE_MAX_BYTES = 32 MiB`) for hydrated binary tiddler payloads with hit/miss/byte telemetry (`getStats()`).
+- **`isLazyBlobCandidate(tiddlerFields, thresholdBytes)`**: Pure predicate (`DEFAULT_LAZY_BLOB_THRESHOLD = 64 KiB`) that selects only binary/media tiddlers above threshold while guaranteeing text, system (`$:*`), draft, SVG, and `$:*`-tagged tiddlers stay eager.
+- **`processInChunks(items, workerFn, options)`**: Bounded-concurrency async batch runner used for bulk WebCrypto encrypt/decrypt operations during boot and sync, yielding to the event loop between chunks to keep the UI responsive.
+
+#### Live Storage Telemetry (`plugins/tiddlypwa/storage_stats_widget.js`, `plugins/tiddlypwa/config-storage.tid`)
+
+Renders the `<$tiddlypwa-storage-stats/>` Control Panel widget under **Storage and Sync -> Browser Storage**:
+
+- Displays browser storage quota progress, persistence status, and a warning banner when storage exceeds 80% of quota.
+- Breaks down usage across text tiddlers, binary blobs (total, lazy, and hydrated counts), and in-memory `BlobLruCache` utilization (entries, bytes/maxBytes, hit/miss ratio).
+- Lists the clickable **Top 10 Largest Tiddlers** with type, size, and hydration state (Lazy/Hydrated/Eager).
+- Provides controls for toggling lazy binary hydration (`$:/config/TiddlyPWA/LazyBlobEnabled`), adjusting the threshold in KiB (`$:/config/TiddlyPWA/LazyBlobThresholdKB`), refreshing live telemetry, and purging the in-memory blob cache without deleting synced data.
 
 #### `boot-gate.js` & `BootstrapModal` (`plugins/tiddlypwa/boot-gate.js`, `plugins/tiddlypwa/bootstrap.js`)
 
@@ -181,8 +201,8 @@ stateDiagram-v2
 
     state DecryptAll {
         [*] --> FetchEncryptedRows: Load all rows from IDB
-        FetchEncryptedRows --> DecryptMetadata: AES-GCM (Skinny Tiddlers)
-        DecryptMetadata --> DecryptBody: Eager load system & tags
+        FetchEncryptedRows --> DecryptMetadata: Chunked AES-GCM (processInChunks)
+        DecryptMetadata --> DecryptBody: Eager text/system; keep large binaries _is_skinny
         DecryptBody --> ReplayTombstones: Replay deletes (skip bundled core/plugins)
         ReplayTombstones --> BatchCommitWiki: Synchronous storeTiddler()
     }
@@ -215,3 +235,18 @@ stateDiagram-v2
 3. **Multi-Tab Safety**:
    - `BroadcastChannel("tiddlypwa-changes:<path>")` keeps multiple open browser tabs synchronized locally in real time.
    - `navigator.locks.request("tiddlypwa:<path>")` serializes remote sync network executions so concurrent tabs never cause race conditions against the server.
+
+---
+
+## 6. Scale Benchmarking & Performance Verification (`scripts/bench_scale.ts`)
+
+TiddlyPWA includes a deterministic synthetic scale seeder and benchmark harness runnable via `deno task bench:scale`:
+
+- **Reproducible Profiles**: Uses a deterministic seeded PRNG to generate encrypted SQLite fixtures compatible with `pwa.db` (v1/v2 key envelopes, AES-GCM metadata + `sbiv`/`sbct` bodies, HMAC-SHA-256 `thash`):
+  - `--profile ci-fast`: ~500 text tiddlers + 20 binary blobs (fast CI sanity check).
+  - `--profile text-heavy`: 10,000 text tiddlers.
+  - `--profile media-heavy`: 2,000 text tiddlers + 150 binary blobs (~50-100 MiB total).
+- **Measured Metrics**: Reports structured JSON (`--json`, `--out <path>`) and a readable Markdown summary covering:
+  - Server streaming sync throughput (initial full pull, incremental pull, batch push) and peak server RSS (`Deno.memoryUsage().rss`).
+  - Client batch AES-GCM encrypt/decrypt p50 and p95 latency.
+  - Optional `--browser` mode using Playwright/Chromium to measure real cold-boot-to-interactive time and JS heap usage against a live local server.

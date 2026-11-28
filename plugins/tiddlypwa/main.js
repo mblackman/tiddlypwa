@@ -127,6 +127,150 @@ Formatted with `deno fmt`.
 	} catch (_e) {
 		tabCoordMod = null;
 	}
+	let blobCacheMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/blob_cache.js');
+		if (
+			mod &&
+			typeof mod.BlobLruCache === 'function' &&
+			typeof mod.processInChunks === 'function' &&
+			typeof mod.isLazyBlobCandidate === 'function'
+		) {
+			blobCacheMod = mod;
+		}
+	} catch (_e) {
+		blobCacheMod = null;
+	}
+	if (!blobCacheMod) {
+		const FALLBACK_LAZY_THRESHOLD = 64 * 1024;
+		const FALLBACK_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+		const fallbackIsBinaryMimeType = (type) => {
+			if (typeof type !== 'string') return false;
+			const mime = type.toLowerCase().split(';')[0].trim();
+			if (!mime || mime.startsWith('text/') || mime === 'image/svg+xml') return false;
+			return (
+				mime.startsWith('image/') ||
+				mime.startsWith('audio/') ||
+				mime.startsWith('video/') ||
+				mime.startsWith('font/') ||
+				mime === 'application/pdf' ||
+				mime === 'application/octet-stream'
+			);
+		};
+		const fallbackEstimateByteSize = (fields) => {
+			if (!fields || typeof fields !== 'object') return 0;
+			if (typeof fields._blob_size === 'number' && Number.isFinite(fields._blob_size)) return fields._blob_size;
+			if (typeof fields._blob_size === 'string' && fields._blob_size.trim() !== '') {
+				const n = Number(fields._blob_size);
+				if (Number.isFinite(n) && n >= 0) return n;
+			}
+			if (typeof fields.byteSize === 'number' && Number.isFinite(fields.byteSize)) return fields.byteSize;
+			if (typeof fields.text === 'string') return fields.text.length;
+			return 0;
+		};
+		class FallbackBlobLruCache {
+			constructor({ maxBytes = FALLBACK_CACHE_MAX_BYTES } = {}) {
+				this.maxBytes = maxBytes;
+				this.entries = new Map();
+				this.totalBytes = 0;
+				this.hits = 0;
+				this.misses = 0;
+			}
+			get(key) {
+				const entry = this.entries.get(key);
+				if (!entry) {
+					this.misses += 1;
+					return undefined;
+				}
+				this.hits += 1;
+				this.entries.delete(key);
+				this.entries.set(key, entry);
+				return entry.value;
+			}
+			set(key, value, byteSize) {
+				const size = typeof byteSize === 'number' && Number.isFinite(byteSize) && byteSize >= 0
+					? Math.floor(byteSize)
+					: 0;
+				if (this.entries.has(key)) {
+					this.totalBytes -= this.entries.get(key).byteSize;
+					this.entries.delete(key);
+				}
+				if (size > this.maxBytes) return false;
+				while (this.totalBytes + size > this.maxBytes && this.entries.size > 0) {
+					const oldestKey = this.entries.keys().next().value;
+					const oldest = this.entries.get(oldestKey);
+					this.entries.delete(oldestKey);
+					if (oldest) this.totalBytes -= oldest.byteSize;
+				}
+				this.entries.set(key, { value, byteSize: size });
+				this.totalBytes += size;
+				return true;
+			}
+			delete(key) {
+				const existing = this.entries.get(key);
+				if (!existing) return false;
+				this.entries.delete(key);
+				this.totalBytes -= existing.byteSize;
+				return true;
+			}
+			clear() {
+				const clearedEntries = this.entries.size;
+				const freedBytes = this.totalBytes;
+				this.entries.clear();
+				this.totalBytes = 0;
+				return { clearedEntries, freedBytes };
+			}
+			getStats() {
+				return {
+					entries: this.entries.size,
+					totalBytes: this.totalBytes,
+					maxBytes: this.maxBytes,
+					hits: this.hits,
+					misses: this.misses,
+				};
+			}
+		}
+		blobCacheMod = {
+			DEFAULT_LAZY_BLOB_THRESHOLD: FALLBACK_LAZY_THRESHOLD,
+			DEFAULT_BLOB_CACHE_MAX_BYTES: FALLBACK_CACHE_MAX_BYTES,
+			BlobLruCache: FallbackBlobLruCache,
+			isBinaryMimeType: fallbackIsBinaryMimeType,
+			estimateTiddlerByteSize: fallbackEstimateByteSize,
+			isLazyBlobCandidate: (fields, threshold = FALLBACK_LAZY_THRESHOLD) => {
+				if (!fields || typeof fields !== 'object') return false;
+				if (
+					typeof fields.title === 'string' && (fields.title.startsWith('$:') || fields.title.startsWith("Draft of '"))
+				) {
+					return false;
+				}
+				if (fields['draft.of']) return false;
+				if (!fallbackIsBinaryMimeType(fields.type)) return false;
+				return fallbackEstimateByteSize(fields) >= threshold;
+			},
+			processInChunks: async (items, workerFn, options = {}) => {
+				const results = new Array(items.length);
+				const chunkSize = Math.max(1, options.chunkSize || 32);
+				for (let i = 0; i < items.length; i += chunkSize) {
+					const slice = items.slice(i, i + chunkSize);
+					const vals = await Promise.all(slice.map((item, idx) => workerFn(item, i + idx)));
+					for (let j = 0; j < vals.length; j++) results[i + j] = vals[j];
+					if (typeof options.onChunkProgress === 'function') {
+						options.onChunkProgress(Math.min(items.length, i + chunkSize), items.length);
+					}
+				}
+				return results;
+			},
+		};
+	}
+	const {
+		DEFAULT_LAZY_BLOB_THRESHOLD,
+		DEFAULT_BLOB_CACHE_MAX_BYTES,
+		BlobLruCache,
+		processInChunks,
+		isLazyBlobCandidate,
+		isBinaryMimeType,
+		estimateTiddlerByteSize,
+	} = blobCacheMod;
 
 	/**
 	 * @typedef {Object} EncryptedTiddlerRecord
@@ -232,25 +376,6 @@ Formatted with `deno fmt`.
 		}
 	}
 
-	const knownFields = new Set(['created', 'creator', 'modified', 'modifier', 'tags', 'text', 'title', 'type', 'uri']);
-
-	// Certain tiddlers must NEVER use _is_skinny lazy-loading
-	function mustEagerLoad(tid) {
-		// XXX: for now it really is just kinda more trouble than it's worth :(
-		if (location.hash !== '##lazy') return true;
-		// e.g. $:/DefaultTiddlers
-		if (tid.title.startsWith('$:')) return true;
-		// e.g. $:/tags/Macro, $:/tags/ManifestIcon
-		for (const t of $tw.Tiddler.fieldModules.tags.parse(tid.tags) || []) {
-			if (typeof t === 'string' && t.startsWith('$:')) return true;
-		}
-		// e.g. se-type from the Section Editor plugin https://codeberg.org/valpackett/tiddlypwa/issues/23
-		// (Actually that case is about core not firing lazyLoad when a custom viewtemplate is used,
-		//  but we can imagine other kinds of custom-field-having tiddlers needing content always loaded)
-		for (const k of Object.keys(tid)) if (!knownFields.has(k)) return true;
-		return false;
-	}
-
 	function isDraftTiddler(tid) {
 		if (!tid) return false;
 		if (typeof tid.isDraft === 'function' && tid.isDraft()) return true;
@@ -258,6 +383,13 @@ Formatted with `deno fmt`.
 		if (fields['draft.of']) return true;
 		if (typeof fields.title === 'string' && fields.title.startsWith("Draft of '")) return true;
 		return false;
+	}
+
+	function isSkinnyFields(fields) {
+		if (!fields || typeof fields !== 'object') return false;
+		return Object.prototype.hasOwnProperty.call(fields, '_is_skinny') &&
+			fields._is_skinny !== false &&
+			fields._is_skinny !== undefined;
 	}
 
 	class FetchError extends Error {
@@ -297,6 +429,8 @@ Formatted with `deno fmt`.
 			this.blobRegistry = new Map();
 			this.titleBlobUrls = new Map();
 			this.savedBlobSha = new Map();
+			this.blobCache = new BlobLruCache({ maxBytes: DEFAULT_BLOB_CACHE_MAX_BYTES });
+			this.binaryByteSizes = new Map();
 			this.titleToHashB64 = new Map();
 			this.hashB64ToTitle = new Map();
 			this.titleToHashBuf = new Map();
@@ -377,6 +511,9 @@ Formatted with `deno fmt`.
 					} else if (this.db) {
 						this.startRealtimeMonitor();
 					}
+				}
+				if (changes['$:/config/TiddlyPWA/LazyBlobEnabled'] || changes['$:/config/TiddlyPWA/LazyBlobThresholdKB']) {
+					this.reflectStorageInfo();
 				}
 				if (this.isReady()) {
 					const hasRelevantChange = Object.keys(changes).some((title) =>
@@ -639,6 +776,15 @@ Formatted with `deno fmt`.
 
 			$tw.rootWidget.addEventListener('tiddlypwa-enable-persistence', (_evt) => {
 				navigator.storage.persist().then(() => this.reflectStorageInfo());
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-purge-blob-cache', (_evt) => {
+				this.purgeBlobCache();
+				this.reflectStorageInfo(true);
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-refresh-storage-stats', (_evt) => {
+				this.reflectStorageInfo(true);
 			});
 
 			$tw.rootWidget.addEventListener('tiddlypwa-drop-db', (_evt) => {
@@ -2472,6 +2618,260 @@ Formatted with `deno fmt`.
 			return Boolean(type && $tw.config?.contentTypeInfo?.[type]?.encoding === 'base64');
 		}
 
+		isLazyBlobEnabled() {
+			const raw = this.wiki.getTiddlerText('$:/config/TiddlyPWA/LazyBlobEnabled', 'yes');
+			const val = typeof raw === 'string' ? raw.trim().toLowerCase() : 'yes';
+			return val !== 'no' && val !== 'false' && val !== '0';
+		}
+
+		getLazyBlobThresholdBytes() {
+			const raw = this.wiki.getTiddlerText('$:/config/TiddlyPWA/LazyBlobThresholdKB', '64');
+			const kb = typeof raw === 'string' ? Number(raw.trim()) : NaN;
+			if (Number.isFinite(kb) && kb >= 0) {
+				return Math.round(kb * 1024);
+			}
+			return DEFAULT_LAZY_BLOB_THRESHOLD;
+		}
+
+		estimateRecordBodyBytes(tid, record) {
+			if (tid && typeof tid._blob_size === 'number' && Number.isFinite(tid._blob_size) && tid._blob_size >= 0) {
+				return tid._blob_size;
+			}
+			if (tid && typeof tid._blob_size === 'string' && tid._blob_size.trim() !== '') {
+				const parsed = Number(tid._blob_size);
+				if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+			}
+			if (record && record.sbct && typeof record.sbct.byteLength === 'number') {
+				// Account for 5-byte framing header + 16-byte AES-GCM tag (padding is small)
+				return Math.max(0, record.sbct.byteLength - 21);
+			}
+			return estimateTiddlerByteSize(tid);
+		}
+
+		shouldLazyLoadRecord(tid, record) {
+			if (!tid || !record || !record.sbiv || !record.sbct) return false;
+			if (!this.isLazyBlobEnabled()) return false;
+			const estBytes = this.estimateRecordBodyBytes(tid, record);
+			return isLazyBlobCandidate(
+				{ ...tid, _blob_size: estBytes },
+				this.getLazyBlobThresholdBytes(),
+			);
+		}
+
+		/**
+		 * Commit IndexedDB writes in chunked readwrite transactions to keep the UI responsive
+		 * during large initial syncs and bulk pulls.
+		 * @template T
+		 * @param {readonly T[]} items
+		 * @param {(store: IDBObjectStore, item: T) => void} writeItemFn
+		 * @param {number} [chunkSize=50]
+		 * @returns {Promise<number>} Number of transactions committed.
+		 */
+		async writeIdbInChunks(items, writeItemFn, chunkSize = 50) {
+			if (!Array.isArray(items) || items.length === 0) return 0;
+			const size = Math.max(1, Math.floor(chunkSize));
+			let txCount = 0;
+			for (let i = 0; i < items.length; i += size) {
+				const slice = items.slice(i, i + size);
+				const txn = this.db.transaction('tiddlers', 'readwrite');
+				const store = txn.objectStore('tiddlers');
+				for (const item of slice) {
+					writeItemFn(store, item);
+				}
+				await new Promise((resolve, reject) => {
+					txn.oncomplete = resolve;
+					txn.onerror = () => reject(txn.error);
+				});
+				txCount += 1;
+				if (i + size < items.length) {
+					await new Promise((resolve) => setTimeout(resolve, 0));
+				}
+			}
+			return txCount;
+		}
+
+		async getStorageStats() {
+			let usage = null;
+			let quota = null;
+			let percent = null;
+			/** @type {'yes' | 'no' | 'unavail'} */
+			let persisted = 'unavail';
+			try {
+				if (navigator.storage?.persisted) {
+					persisted = (await navigator.storage.persisted()) ? 'yes' : 'no';
+				}
+			} catch (_e) {
+				persisted = 'unavail';
+			}
+			try {
+				if (navigator.storage?.estimate) {
+					const est = await navigator.storage.estimate();
+					if (typeof est?.usage === 'number' && Number.isFinite(est.usage)) usage = est.usage;
+					if (typeof est?.quota === 'number' && Number.isFinite(est.quota)) quota = est.quota;
+					if (usage !== null && quota !== null && quota > 0) {
+						percent = Math.round((usage / quota) * 10000) / 100;
+					}
+				}
+			} catch (_e) {
+				usage = null;
+				quota = null;
+				percent = null;
+			}
+			const overWarningThreshold = percent !== null && percent > 80;
+
+			const categories = {
+				text: { count: 0, bytes: 0 },
+				binary: { count: 0, bytes: 0, lazyCount: 0, hydratedCount: 0 },
+			};
+			const allEntries = [];
+			for (const title of this.wiki.allTitles()) {
+				if (
+					title.startsWith('$:/temp/') ||
+					title.startsWith('$:/state/') ||
+					title.startsWith('$:/status/')
+				) {
+					continue;
+				}
+				const tid = this.wiki.getTiddler(title);
+				if (!tid || !tid.fields || tid.fields['plugin-type']) continue;
+				const type = tid.fields.type || 'text/vnd.tiddlywiki';
+				const isBinary = this.isBinaryContentType(type) || isBinaryMimeType(type);
+				const isSkinny = isSkinnyFields(tid.fields);
+				let bytes = 0;
+				if (isBinary) {
+					const uri = tid.fields._canonical_uri;
+					if (typeof uri === 'string' && this.blobRegistry.has(uri)) {
+						bytes = this.blobRegistry.get(uri).rawBytes.byteLength;
+					} else if (this.binaryByteSizes.has(title)) {
+						bytes = this.binaryByteSizes.get(title);
+					} else {
+						bytes = estimateTiddlerByteSize(tid.fields);
+					}
+					categories.binary.count += 1;
+					categories.binary.bytes += bytes;
+					if (isSkinny) {
+						categories.binary.lazyCount += 1;
+					} else {
+						categories.binary.hydratedCount += 1;
+					}
+				} else {
+					bytes = typeof tid.fields.text === 'string' ? utfenc.encode(tid.fields.text).byteLength : 0;
+					categories.text.count += 1;
+					categories.text.bytes += bytes;
+				}
+				allEntries.push({ title, type, bytes, isBinary, isSkinny });
+			}
+			allEntries.sort((a, b) => b.bytes - a.bytes);
+			const largestTiddlers = allEntries.slice(0, 10);
+
+			return {
+				quota: { usage, quota, percent, persisted, overWarningThreshold },
+				categories,
+				blobCache: this.blobCache.getStats(),
+				largestTiddlers,
+				lazyConfig: {
+					enabled: this.isLazyBlobEnabled(),
+					thresholdBytes: this.getLazyBlobThresholdBytes(),
+				},
+			};
+		}
+
+		purgeBlobCache() {
+			const protectedTitles = new Set();
+			for (const title of this.wiki.allTitles()) {
+				const tid = this.wiki.getTiddler(title);
+				if (isDraftTiddler(tid)) {
+					protectedTitles.add(title);
+					if (tid?.fields?.['draft.of']) {
+						protectedTitles.add(tid.fields['draft.of']);
+					}
+				}
+			}
+
+			const cacheCleared = this.blobCache.clear();
+			const thresholdBytes = this.getLazyBlobThresholdBytes();
+			let revertedEntries = 0;
+			let revertedBytes = 0;
+
+			for (const title of this.wiki.allTitles()) {
+				if (protectedTitles.has(title)) continue;
+				const tid = this.wiki.getTiddler(title);
+				if (!tid || !tid.fields || isSkinnyFields(tid.fields)) continue;
+				const uri = tid.fields._canonical_uri;
+				const hasBlobUrl = typeof uri === 'string' && uri.startsWith('blob:');
+				const isBackedByStorage = hasBlobUrl || this.titleToHashBuf.has(title) || this.titleToHashB64.has(title);
+				if (!isBackedByStorage) continue;
+
+				const regEntry = hasBlobUrl ? this.blobRegistry.get(uri) : null;
+				const byteSize = regEntry
+					? regEntry.rawBytes.byteLength
+					: (this.binaryByteSizes.get(title) ?? estimateTiddlerByteSize(tid.fields));
+				if (!isLazyBlobCandidate({ ...tid.fields, _blob_size: byteSize }, thresholdBytes)) {
+					continue;
+				}
+
+				const skinnyFields = { ...tid.fields };
+				delete skinnyFields.text;
+				delete skinnyFields._canonical_uri;
+				skinnyFields._is_skinny = '';
+				skinnyFields._blob_size = String(byteSize);
+				this.binaryByteSizes.set(title, byteSize);
+				this.releaseBlobForTitle(title);
+				if ($tw.syncer?.titlesHaveBeenLazyLoaded) {
+					delete $tw.syncer.titlesHaveBeenLazyLoaded[title];
+				}
+				if ($tw.syncer?.storeTiddler) {
+					$tw.syncer.storeTiddler(skinnyFields);
+				} else {
+					this.wiki.addTiddler(new $tw.Tiddler(skinnyFields));
+				}
+				revertedEntries += 1;
+				revertedBytes += byteSize;
+			}
+
+			for (const blobUrl of [...this.blobRegistry.keys()]) {
+				this.revokeBlobUrlIfUnreferenced(blobUrl);
+			}
+
+			return {
+				clearedEntries: Math.max(cacheCleared.clearedEntries, revertedEntries),
+				freedBytes: Math.max(cacheCleared.freedBytes, revertedBytes),
+			};
+		}
+
+		async hydrateAllSkinnyBlobs(titles) {
+			const candidateTitles = Array.isArray(titles) ? titles : this.wiki.allTitles();
+			const skinnyTitles = [];
+			for (const title of candidateTitles) {
+				const tid = this.wiki.getTiddler(title);
+				if (tid && isSkinnyFields(tid.fields)) {
+					skinnyTitles.push(title);
+				}
+			}
+			if (skinnyTitles.length === 0) {
+				return { hydratedTitles: [], count: 0 };
+			}
+			const hydratedTitles = [];
+			await processInChunks(
+				skinnyTitles,
+				async (title) => {
+					const hydrated = await this._loadTiddler(title);
+					if (hydrated) {
+						delete hydrated._is_skinny;
+						delete hydrated._blob_size;
+						if ($tw.syncer?.storeTiddler) {
+							$tw.syncer.storeTiddler(hydrated);
+						} else {
+							this.wiki.addTiddler(new $tw.Tiddler(hydrated));
+						}
+						hydratedTitles.push(title);
+					}
+				},
+				{ chunkSize: 16, concurrency: 4, yieldToEventLoop: true },
+			);
+			return { hydratedTitles, count: hydratedTitles.length };
+		}
+
 		revokeBlobUrlIfUnreferenced(blobUrl) {
 			if (!blobUrl || !blobUrl.startsWith('blob:')) return;
 			for (const activeUrl of this.titleBlobUrls.values()) {
@@ -2510,14 +2910,23 @@ Formatted with `deno fmt`.
 			}
 		}
 
-		async registerBinaryBlob(title, decryptedBuf, mimeType) {
+		async registerBinaryBlob(title, decryptedBuf, mimeType, cacheKey = null) {
 			const rawBytes = await decodeDataToBytes(decryptedBuf);
 			const sha256B64 = await b64enc(await crypto.subtle.digest('SHA-256', rawBytes));
 			const effectiveMime = mimeType || 'application/octet-stream';
 			if (title) {
+				this.binaryByteSizes.set(title, rawBytes.byteLength);
 				const prevUrl = this.titleBlobUrls.get(title);
 				const prevEntry = prevUrl ? this.blobRegistry.get(prevUrl) : null;
 				if (prevEntry && prevEntry.sha256B64 === sha256B64 && prevEntry.mimeType === effectiveMime) {
+					const keyForCache = cacheKey || this.titleToHashB64.get(title);
+					if (keyForCache) {
+						this.blobCache.set(
+							keyForCache,
+							{ blobUrl: prevUrl, rawBytes: prevEntry.rawBytes, mimeType: effectiveMime, sha256B64, title },
+							prevEntry.rawBytes.byteLength,
+						);
+					}
 					return prevUrl;
 				}
 			}
@@ -2525,6 +2934,14 @@ Formatted with `deno fmt`.
 			this.blobRegistry.set(blobUrl, { rawBytes, mimeType: effectiveMime, sha256B64 });
 			if (title) {
 				this.bindBlobTitle(title, blobUrl);
+			}
+			const keyForCache = cacheKey || (title ? this.titleToHashB64.get(title) : null);
+			if (keyForCache) {
+				this.blobCache.set(
+					keyForCache,
+					{ blobUrl, rawBytes, mimeType: effectiveMime, sha256B64, title: title || '' },
+					rawBytes.byteLength,
+				);
 			}
 			return blobUrl;
 		}
@@ -2644,6 +3061,7 @@ Formatted with `deno fmt`.
 			const json = JSON.stringify(
 				Object.keys(tiddler.fields).reduce((o, k) => {
 					if (tiddler.fields[k] === undefined || tiddler.fields[k] === null) return o;
+					if (k === '_is_skinny' || k === '_blob_size') return o;
 					if (k === 'text' && isSepBody) return o;
 					if (k === '_canonical_uri' && isBlobUrl) return o;
 					o[k] = tiddler.getFieldString(k);
@@ -2689,11 +3107,37 @@ Formatted with `deno fmt`.
 
 		resolveConflict({ conflictTitle, action, mergedFields } = {}) {
 			if (!conflictTitle) return Promise.resolve();
-			const conflictTid = this.wiki.getTiddler(conflictTitle);
-			if (!conflictTid) {
+			const initialConflictTid = this.wiki.getTiddler(conflictTitle);
+			if (!initialConflictTid) {
 				this.updateConflictCount();
 				return Promise.resolve();
 			}
+			const initialOrigTitle = initialConflictTid.fields['tiddlypwa-conflict-of'];
+			const skinnyToHydrate = [];
+			if (isSkinnyFields(initialConflictTid.fields)) {
+				skinnyToHydrate.push(conflictTitle);
+			}
+			if (initialOrigTitle) {
+				const origTid = this.wiki.getTiddler(initialOrigTitle);
+				if (origTid && isSkinnyFields(origTid.fields)) {
+					skinnyToHydrate.push(initialOrigTitle);
+				}
+			}
+			const runResolution = () => {
+				const conflictTid = this.wiki.getTiddler(conflictTitle);
+				if (!conflictTid) {
+					this.updateConflictCount();
+					return Promise.resolve();
+				}
+				return this._resolveConflictSync({ conflictTid, conflictTitle, action, mergedFields });
+			};
+			if (skinnyToHydrate.length > 0) {
+				return this.hydrateAllSkinnyBlobs(skinnyToHydrate).then(() => runResolution());
+			}
+			return runResolution();
+		}
+
+		_resolveConflictSync({ conflictTid, conflictTitle, action, mergedFields }) {
 			const origTitle = conflictTid.fields['tiddlypwa-conflict-of'];
 			let payload = null;
 			const rawPayload = conflictTid.fields['tiddlypwa-conflict-payload'];
@@ -2728,6 +3172,10 @@ Formatted with `deno fmt`.
 
 			const applyResolvedFields = (targetTitle, nextFields) => {
 				if (!targetTitle) return;
+				const cachedHash = this.titleToHashB64.get(targetTitle);
+				if (cachedHash) {
+					this.blobCache.delete(cachedHash);
+				}
 				if (typeof nextFields._canonical_uri === 'string' && nextFields._canonical_uri.startsWith('blob:')) {
 					if (this.blobRegistry.has(nextFields._canonical_uri)) {
 						this.bindBlobTitle(targetTitle, nextFields._canonical_uri);
@@ -2832,7 +3280,7 @@ Formatted with `deno fmt`.
 			const draftTitle = this.wiki.findDraft?.(title) || `Draft of '${title}'`;
 			if (!this.wiki.tiddlerExists(draftTitle)) return false;
 			const baseTid = this.wiki.getTiddler(title);
-			const baseIsFull = baseTid && !baseTid.fields._is_skinny;
+			const baseIsFull = baseTid && !isSkinnyFields(baseTid.fields);
 			const changedVsBase = !baseIsFull || !this.tiddlersAreEqual(baseTid.fields, fullTid);
 			const draftTid = this.wiki.getTiddler(draftTitle);
 			const draftFields = draftTid?.fields || {};
@@ -2880,6 +3328,8 @@ Formatted with `deno fmt`.
 					const entry = this.blobRegistry.get(uri);
 					const nextFields = { ...tid.fields, text: b64encSync(entry.rawBytes) };
 					delete nextFields._canonical_uri;
+					delete nextFields._is_skinny;
+					delete nextFields._blob_size;
 					hydrated.set(title, new $tw.Tiddler(nextFields));
 				}
 			}
@@ -2893,8 +3343,9 @@ Formatted with `deno fmt`.
 			}
 		}
 
-		exportSingleFile(variables = {}) {
+		async exportSingleFile(variables = {}) {
 			if (!$tw.saverHandler?.saveWiki) return;
+			await this.hydrateAllSkinnyBlobs();
 			this.hydrateWikiBlobsTemporarily(() => {
 				$tw.saverHandler.saveWiki({
 					wiki: this.wiki,
@@ -2911,6 +3362,15 @@ Formatted with `deno fmt`.
 			const origSaveWiki = $tw.saverHandler.saveWiki.bind($tw.saverHandler);
 			$tw.saverHandler.saveWiki = (options = {}) => {
 				if (options.method === 'download') {
+					const hasSkinny = this.wiki.allTitles().some((title) => {
+						const tid = this.wiki.getTiddler(title);
+						return Boolean(tid && isSkinnyFields(tid.fields));
+					});
+					if (hasSkinny) {
+						return this.hydrateAllSkinnyBlobs().then(() =>
+							this.hydrateWikiBlobsTemporarily(() => origSaveWiki(options))
+						);
+					}
 					return this.hydrateWikiBlobsTemporarily(() => origSaveWiki(options));
 				}
 				return origSaveWiki(options);
@@ -3059,32 +3519,41 @@ Formatted with `deno fmt`.
 			const toDecrypt = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
 			this.logger.log('Titles to read: ', toDecrypt.length);
 			console.time('initial decrypt');
-			const decryptOne = async ({ thash, iv, ct, sbiv, sbct }) => {
+			const decryptOne = async (record) => {
+				const { thash, iv, ct, sbiv, sbct } = record;
 				// not isReady yet, can safely addTiddler
 				const tid = await this.parseEncryptedTiddler({ thash, ct, iv });
 				if (isDraftTiddler(tid)) {
 					this.db.transaction('tiddlers', 'readwrite').objectStore('tiddlers').delete(thash);
 					return null;
 				}
+				const b64thash = await b64enc(thash);
+				if (tid?.title) {
+					this.registerTitleHash(tid.title, thash, b64thash);
+				}
 				if (sbiv && sbct) {
-					if (mustEagerLoad(tid)) {
+					if (this.shouldLazyLoadRecord(tid, record)) {
+						const estBytes = this.estimateRecordBodyBytes(tid, record);
+						tid._is_skinny = '';
+						tid._blob_size = String(estBytes);
+						if (tid.title) {
+							this.binaryByteSizes.set(tid.title, estBytes);
+						}
+					} else {
 						const decryptedBuf = await crypto.subtle.decrypt(
 							{ name: 'AES-GCM', iv: sbiv },
 							this.enckey(thash),
 							sbct,
 						);
 						if (this.isBinaryContentType(tid.type)) {
-							const blobUrl = await this.registerBinaryBlob(tid.title, decryptedBuf, tid.type);
+							const blobUrl = await this.registerBinaryBlob(tid.title, decryptedBuf, tid.type, b64thash);
 							tid._canonical_uri = blobUrl;
 							const entry = this.blobRegistry.get(blobUrl);
-							if (entry) this.savedBlobSha.set(await b64enc(thash), entry.sha256B64);
+							if (entry) this.savedBlobSha.set(b64thash, entry.sha256B64);
 						} else {
 							tid.text = await decodeData(decryptedBuf);
 						}
-					} else tid._is_skinny = true; // Lazy-load separate body
-				}
-				if (tid?.title) {
-					this.registerTitleHash(tid.title, thash, await b64enc(thash));
+					}
 				}
 				return tid;
 			};
@@ -3098,22 +3567,42 @@ Formatted with `deno fmt`.
 				this.modal?.setProgress?.(100, 'Preparing workspace…');
 			}
 			const toAdd = [];
-			// Decrypt the first record alone so a wrong key fails fast, then decrypt the rest concurrently
-			// in batches: WebCrypto and DecompressionStream work happens off the main thread, so keeping
-			// several operations in flight avoids paying a full round trip per tiddler.
-			const BATCH = 32;
-			for (let i = 0; i < records.length;) {
-				const batch = records.slice(i, i === 0 ? 1 : i + BATCH);
+			// Decrypt the first record alone so a wrong key fails fast, then decrypt the rest in
+			// bounded-concurrency chunks with event-loop yielding so the UI remains responsive.
+			if (records.length > 0) {
 				try {
-					for (const tid of await Promise.all(batch.map(decryptOne))) if (tid) toAdd.push(tid);
+					const firstTid = await decryptOne(records[0]);
+					if (firstTid) toAdd.push(firstTid);
+					this.modal?.setProgress?.(Math.round(100 / records.length), 'Decrypting tiddlers…');
 				} catch (e) {
-					this.logger.log('Title decryption failed in batch starting with:', await b64enc(batch[0].thash));
+					this.logger.log('Title decryption failed for first record:', await b64enc(records[0].thash));
 					console.error(e);
 					return false;
 				}
-				i += batch.length;
-				const pct = Math.round(100 * i / records.length);
-				this.modal?.setProgress?.(pct, 'Decrypting tiddlers…');
+			}
+			if (records.length > 1) {
+				try {
+					const restTids = await processInChunks(
+						records.slice(1),
+						decryptOne,
+						{
+							chunkSize: 32,
+							concurrency: 8,
+							yieldToEventLoop: true,
+							onChunkProgress: (completed) => {
+								const pct = Math.round(100 * (completed + 1) / records.length);
+								this.modal?.setProgress?.(pct, 'Decrypting tiddlers…');
+							},
+						},
+					);
+					for (const tid of restTids) {
+						if (tid) toAdd.push(tid);
+					}
+				} catch (e) {
+					this.logger.log('Title decryption failed during chunked initialRead');
+					console.error(e);
+					return false;
+				}
 			}
 			console.timeEnd('initial decrypt');
 			console.time('initial add');
@@ -4362,6 +4851,7 @@ Formatted with `deno fmt`.
 			const blobEntry = isBlobUrl ? this.blobRegistry.get(tiddler.fields._canonical_uri) : null;
 			const json = JSON.stringify(
 				Object.keys(tiddler.fields).reduce((o, k) => {
+					if (k === '_is_skinny' || k === '_blob_size') return o;
 					if (k === 'text' && isSepBody) return o;
 					if (k === '_canonical_uri' && isBlobUrl) return o;
 					o[k] = tiddler.getFieldString(k);
@@ -4376,6 +4866,7 @@ Formatted with `deno fmt`.
 				await encodeData(json, false, 256),
 			);
 			let sbiv, sbct, newBlobSha;
+			this.blobCache.delete(b64thash);
 			if (isSepBody) {
 				sbiv = crypto.getRandomValues(new Uint8Array(12));
 				sbct = await crypto.subtle.encrypt(
@@ -4384,6 +4875,9 @@ Formatted with `deno fmt`.
 					await encodeData(tiddler.fields.text, isBin, 256),
 				);
 				this.savedBlobSha.delete(b64thash);
+				if (isBin) {
+					this.binaryByteSizes.set(tiddler.fields.title, estimateTiddlerByteSize(tiddler.fields));
+				}
 				if (!isBlobUrl) {
 					this.releaseBlobForTitle(tiddler.fields.title);
 				}
@@ -4395,6 +4889,7 @@ Formatted with `deno fmt`.
 					await encodeBinaryBytes(blobEntry.rawBytes, 256),
 				);
 				newBlobSha = blobEntry.sha256B64;
+				this.binaryByteSizes.set(tiddler.fields.title, blobEntry.rawBytes.byteLength);
 			}
 			await new Promise((resolve, reject) => {
 				const txn = this.db.transaction('tiddlers', 'readwrite');
@@ -4450,7 +4945,7 @@ Formatted with `deno fmt`.
 			if (isDraftTiddler(tiddler)) {
 				return cb(null, '', 1);
 			}
-			if (tiddler.fields._is_skinny) {
+			if (isSkinnyFields(tiddler.fields)) {
 				// This probably has prevented data loss in the Section Editor case #23
 				return cb(null, '', 1);
 			}
@@ -4484,31 +4979,147 @@ Formatted with `deno fmt`.
 		}
 
 		/**
-		 * Load and decrypt a tiddler by title from IndexedDB.
+		 * Fallback to fetch a missing encrypted binary body (sbiv/sbct) from configured sync servers
+		 * when a record's body was evicted locally from IndexedDB.
+		 * @param {ArrayBuffer} thash
+		 * @param {string} b64thash
+		 * @returns {Promise<{ sbiv: ArrayBuffer, sbct: ArrayBuffer }|null>}
+		 */
+		async _fetchMissingBodyFromServer(thash, b64thash) {
+			if (!navigator.onLine || !this.db || !this.salt || typeof fetch !== 'function') return null;
+			const servers = [];
+			try {
+				await new Promise((resolve) => {
+					const req = this.db.transaction('syncservers').objectStore('syncservers').openCursor();
+					req.onsuccess = (evt) => {
+						const cursor = evt.target.result;
+						if (!cursor) return resolve();
+						servers.push(cursor.value);
+						cursor.continue();
+					};
+					req.onerror = () => resolve();
+				});
+			} catch (_e) {
+				return null;
+			}
+			for (const server of servers) {
+				if (!server?.url || !server?.token) continue;
+				try {
+					const resp = await fetch(server.url, {
+						method: 'POST',
+						headers: {
+							'Content-Type': 'application/json',
+							...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+						},
+						body: JSON.stringify({
+							tiddlypwa: 1,
+							op: 'sync',
+							token: server.token,
+							browserToken: this.browserToken,
+							authcode: await b64enc(await this.titlehash(server.token)),
+							salt: await b64enc(this.salt),
+							now: new Date(),
+							lastSync: new Date(0),
+							clientChanges: [],
+						}),
+					});
+					if (!resp.ok) continue;
+					const respJson = await resp.json();
+					const match = (respJson?.serverChanges || []).find(
+						(chg) => chg && chg.thash === b64thash && chg.sbiv && chg.sbct && !chg.deleted,
+					);
+					if (match) {
+						const sbiv = b64dec(match.sbiv).buffer;
+						const sbct = b64dec(match.sbct).buffer;
+						await new Promise((resolve, reject) => {
+							const txn = this.db.transaction('tiddlers', 'readwrite');
+							const store = txn.objectStore('tiddlers');
+							const getReq = store.get(thash);
+							getReq.onsuccess = () => {
+								const existing = getReq.result;
+								if (existing) {
+									existing.sbiv = sbiv;
+									existing.sbct = sbct;
+									store.put(existing);
+								}
+							};
+							txn.oncomplete = () => resolve();
+							txn.onerror = () => reject(txn.error);
+						});
+						return { sbiv, sbct };
+					}
+				} catch (_e) {
+					// Try next configured sync server
+				}
+			}
+			return null;
+		}
+
+		/**
+		 * Load and decrypt a tiddler by title from IndexedDB, using BlobLruCache for binary payloads
+		 * and falling back to the sync server if a binary body was evicted locally.
 		 * @param {string} title
 		 * @returns {Promise<Record<string, any>|null>}
 		 */
 		async _loadTiddler(title) {
 			const thash = await this.titlehash(title);
+			const b64thash = await b64enc(thash);
 			const obj = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').get(thash));
-			if (!obj) return null;
+			if (!obj || obj.deleted) return null;
 			const tid = await this.parseEncryptedTiddler(obj);
-			this.registerTitleHash(title, thash, await b64enc(thash));
-			if (obj.sbiv && obj.sbct) {
+			this.registerTitleHash(title, thash, b64thash);
+			let sbiv = obj.sbiv;
+			let sbct = obj.sbct;
+			const isBinary = this.isBinaryContentType(tid.type);
+
+			if (isBinary) {
+				const cached = this.blobCache.get(b64thash);
+				if (cached && cached.rawBytes) {
+					let blobUrl = cached.blobUrl;
+					if (!blobUrl || !this.blobRegistry.has(blobUrl)) {
+						blobUrl = URL.createObjectURL(new Blob([cached.rawBytes], { type: cached.mimeType }));
+						this.blobRegistry.set(blobUrl, {
+							rawBytes: cached.rawBytes,
+							mimeType: cached.mimeType,
+							sha256B64: cached.sha256B64,
+						});
+						cached.blobUrl = blobUrl;
+					}
+					this.bindBlobTitle(tid.title, blobUrl);
+					this.binaryByteSizes.set(tid.title, cached.rawBytes.byteLength);
+					this.savedBlobSha.set(b64thash, cached.sha256B64);
+					tid._canonical_uri = blobUrl;
+					delete tid._is_skinny;
+					delete tid._blob_size;
+					return tid;
+				}
+			}
+
+			if ((!sbiv || !sbct) && isBinary && !tid.text && !tid._canonical_uri) {
+				const fetched = await this._fetchMissingBodyFromServer(thash, b64thash);
+				if (fetched) {
+					sbiv = fetched.sbiv;
+					sbct = fetched.sbct;
+				}
+			}
+
+			if (sbiv && sbct) {
 				const decryptedBuf = await crypto.subtle.decrypt(
-					{ name: 'AES-GCM', iv: obj.sbiv },
+					{ name: 'AES-GCM', iv: sbiv },
 					this.enckey(thash),
-					obj.sbct,
+					sbct,
 				);
-				if (this.isBinaryContentType(tid.type)) {
-					const blobUrl = await this.registerBinaryBlob(tid.title, decryptedBuf, tid.type);
+				if (isBinary) {
+					const blobUrl = await this.registerBinaryBlob(tid.title, decryptedBuf, tid.type, b64thash);
 					tid._canonical_uri = blobUrl;
 					const entry = this.blobRegistry.get(blobUrl);
-					if (entry) this.savedBlobSha.set(await b64enc(thash), entry.sha256B64);
+					if (entry) this.savedBlobSha.set(b64thash, entry.sha256B64);
 				} else {
 					tid.text = await decodeData(decryptedBuf);
 				}
 			}
+			delete tid._is_skinny;
+			delete tid._blob_size;
 			return tid;
 		}
 
@@ -4535,6 +5146,8 @@ Formatted with `deno fmt`.
 			const b64thash = await b64enc(thash);
 			this.registerTitleHash(title, thash, b64thash);
 			this.savedBlobSha.delete(b64thash);
+			this.blobCache.delete(b64thash);
+			this.binaryByteSizes.delete(title);
 			this.releaseBlobForTitle(title);
 			await new Promise((resolve, reject) => {
 				const txn = this.db.transaction('tiddlers', 'readwrite');
@@ -5107,13 +5720,11 @@ Formatted with `deno fmt`.
 				}
 			}
 
-			// Batch commit canonical updates to IndexedDB in one synchronous transaction.
+			// Batch commit canonical updates to IndexedDB in chunked readwrite transactions.
 			// Use read-modify-write to avoid overwriting local edits made during the fetch.
 			const skippedByNewerLocalEdit = new Set();
 			if (idbWrites.length > 0) {
-				const txn = this.db.transaction('tiddlers', 'readwrite');
-				const store = txn.objectStore('tiddlers');
-				for (const tid of idbWrites) {
+				await this.writeIdbInChunks(idbWrites, (store, tid) => {
 					const isAutoMerged = Boolean(tid._isAutoMerged);
 					const serverCanonicalMtime = isAutoMerged ? tid.baseMtime : tid.mtime;
 					const getReq = store.get(tid.thash);
@@ -5169,10 +5780,6 @@ Formatted with `deno fmt`.
 						recordToStore.serverSyncState = nextState;
 						store.put(recordToStore);
 					};
-				}
-				await new Promise((resolve, reject) => {
-					txn.oncomplete = resolve;
-					txn.onerror = () => reject(txn.error);
 				});
 			}
 
@@ -5188,9 +5795,7 @@ Formatted with `deno fmt`.
 					resetTombstones.push({ localTid, b64hash });
 				}
 				if (resetTombstones.length > 0) {
-					const txn = this.db.transaction('tiddlers', 'readwrite');
-					const store = txn.objectStore('tiddlers');
-					for (const { localTid, b64hash } of resetTombstones) {
+					await this.writeIdbInChunks(resetTombstones, (store, { localTid, b64hash }) => {
 						const nowDate = new Date(
 							Math.max(Date.now(), (localTid.mtime instanceof Date ? localTid.mtime.getTime() : 0) + 1),
 						);
@@ -5208,10 +5813,6 @@ Formatted with `deno fmt`.
 							serverSyncState: nextState,
 						});
 						titleHashesToDelete.add(b64hash);
-					}
-					await new Promise((resolve, reject) => {
-						txn.oncomplete = resolve;
-						txn.onerror = () => reject(txn.error);
 					});
 				}
 			}
@@ -5227,9 +5828,7 @@ Formatted with `deno fmt`.
 				}
 			}
 			if (nonConflictedLocalHashes.length > 0) {
-				const txn = this.db.transaction('tiddlers', 'readwrite');
-				const store = txn.objectStore('tiddlers');
-				for (const { thash, newBaseMtime, oldMtime, syncedTid } of nonConflictedLocalHashes) {
+				await this.writeIdbInChunks(nonConflictedLocalHashes, (store, { thash, newBaseMtime, oldMtime, syncedTid }) => {
 					const getReq = store.get(thash);
 					getReq.onsuccess = () => {
 						const current = getReq.result;
@@ -5258,10 +5857,6 @@ Formatted with `deno fmt`.
 							store.put(current);
 						}
 					};
-				}
-				await new Promise((resolve, reject) => {
-					txn.oncomplete = resolve;
-					txn.onerror = () => reject(txn.error);
 				});
 			}
 
@@ -5307,36 +5902,53 @@ Formatted with `deno fmt`.
 					}
 				}
 			}
-			for (const x of toDecrypt) {
-				if (skippedByNewerLocalEdit.has(x)) continue;
-				const tid = await this.parseEncryptedTiddler(x);
-				const title = tid?.title;
-				if (!title || isDraftTiddler(tid)) continue;
-				this.registerTitleHash(title, x.thash, await b64enc(x.thash));
-				if (title !== '$:/StoryList') {
+			const eligibleToDecrypt = toDecrypt.filter((x) => !skippedByNewerLocalEdit.has(x));
+			const decryptedResults = await processInChunks(
+				eligibleToDecrypt,
+				async (x) => {
+					const tid = await this.parseEncryptedTiddler(x);
+					const title = tid?.title;
+					if (!title || isDraftTiddler(tid)) return null;
+					const b64thash = await b64enc(x.thash);
+					this.registerTitleHash(title, x.thash, b64thash);
+					if (title === '$:/StoryList') return null;
 					let resolvedTid = tid;
 					if (x.sbiv && x.sbct) {
-						if (mustEagerLoad(tid)) {
-							resolvedTid = (await this.decryptRawTiddler(x, { registerForTitle: true })) || tid;
+						this.blobCache.delete(b64thash);
+						if (this.shouldLazyLoadRecord(tid, x)) {
+							const estBytes = this.estimateRecordBodyBytes(tid, x);
+							this.binaryByteSizes.set(title, estBytes);
+							resolvedTid = { ...tid, _is_skinny: '', _blob_size: String(estBytes) };
 						} else {
-							resolvedTid = { ...tid, _is_skinny: true };
+							resolvedTid = (await this.decryptRawTiddler(x, { registerForTitle: true })) || tid;
 						}
 					}
-					const draftTitle = this.wiki.findDraft?.(title) || `Draft of '${title}'`;
-					if (this.wiki.tiddlerExists(draftTitle) && !conflictedTitlesInPass.has(title)) {
-						this.checkDraftCollision(title, resolvedTid, x.mtime);
-					}
-					if (
-						!resolvedTid._is_skinny && typeof resolvedTid._canonical_uri === 'string' &&
-						resolvedTid._canonical_uri.startsWith('blob:')
-					) {
-						this.bindBlobTitle(title, resolvedTid._canonical_uri);
-					} else if (!resolvedTid._is_skinny) {
-						this.releaseBlobForTitle(title);
-					}
-					$tw.syncer.storeTiddler(resolvedTid);
-					syncedModifiedTitles.push(title);
+					return { x, title, resolvedTid };
+				},
+				{ chunkSize: 32, concurrency: 8, yieldToEventLoop: true },
+			);
+			for (const entry of decryptedResults) {
+				if (!entry) continue;
+				const { x, title, resolvedTid } = entry;
+				const draftTitle = this.wiki.findDraft?.(title) || `Draft of '${title}'`;
+				if (this.wiki.tiddlerExists(draftTitle) && !conflictedTitlesInPass.has(title)) {
+					this.checkDraftCollision(title, resolvedTid, x.mtime);
 				}
+				if (
+					!isSkinnyFields(resolvedTid) && typeof resolvedTid._canonical_uri === 'string' &&
+					resolvedTid._canonical_uri.startsWith('blob:')
+				) {
+					this.bindBlobTitle(title, resolvedTid._canonical_uri);
+				} else if (!isSkinnyFields(resolvedTid)) {
+					this.releaseBlobForTitle(title);
+				} else {
+					this.releaseBlobForTitle(title);
+					if ($tw.syncer?.titlesHaveBeenLazyLoaded) {
+						delete $tw.syncer.titlesHaveBeenLazyLoaded[title];
+					}
+				}
+				$tw.syncer.storeTiddler(resolvedTid);
+				syncedModifiedTitles.push(title);
 			}
 			if (syncedModifiedTitles.length > 0 || syncedDeletedTitles.length > 0) {
 				if (
