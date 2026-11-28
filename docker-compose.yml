@@ -14,11 +14,18 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      # Optional: CORS_ORIGIN=* (set explicit origin if reverse-proxied cross-origin)
-      # Optional: TRUST_PROXY=true (only when behind a trusted reverse proxy)
-      # Optional: ALLOW_CUSTOM_APP_UPLOAD=false (keep disabled unless testing custom builds)
-      # Optional: BASE_PATH=/wiki
-      # Optional: MAX_BODY_BYTES=67108864
+      # Optional: PORT=8000 (HTTP listen port; default: 8000)
+      # Optional: HOST=0.0.0.0 (HTTP bind address; default: 0.0.0.0)
+      # Optional: SOCKET=/run/tiddlypwa/server.sock (UNIX socket path; overrides PORT/HOST)
+      # Optional: BASE_PATH=/wiki (subpath prefix when reverse-proxied under a path)
+      # Optional: VAPID_SUBJECT=mailto:admin@example.com (Web Push VAPID contact URI)
+      # Optional: CORS_ORIGIN=https://wiki.example.com (explicit CORS origin if cross-origin, or *)
+      # Optional: TRUST_PROXY=true (only enable when behind a trusted reverse proxy)
+      # Optional: ALLOW_CUSTOM_APP_UPLOAD=false (keep disabled unless uploading custom builds)
+      # Optional: MAX_BODY_BYTES=67108864 (max request body size in bytes; default: 64 MiB)
+      # Optional: MAX_SSE_PER_WIKI=16 (max concurrent SSE streams per wiki; default: 16)
+      # Optional: MAX_SSE_TOTAL=512 (max concurrent SSE streams server-wide; default: 512)
+      # Optional: SCHEDULER_INTERVAL_MS=30000 (push/watcher scheduler tick interval in ms; default: 30000)
       - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}
       - ADMIN_PASSWORD_SALT=${ADMIN_PASSWORD_SALT}
       - DB_PATH=/data/pwa.db

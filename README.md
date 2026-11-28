@@ -10,25 +10,27 @@ This repository is an actively maintained fork of [Val Packett's TiddlyPWA](http
 
 ## Features
 
-- **Offline-First PWA**: Installable on desktop and mobile browsers. Works completely offline via service worker and IndexedDB caching.
-- **Zero-Knowledge Encryption**: All wiki content is encrypted on the client side using AES-GCM before transmission. The sync server stores only encrypted payloads and never possesses your decryption keys or plaintext content.
-- **Lightweight Sync Backend**: Backed by embedded SQLite, requiring minimal CPU and memory footprints. Perfect for home servers, NAS, or low-cost VPS instances.
-- **Multi-Wiki / Multi-Tenant Support**: Manage multiple independent notebooks using unique sync tokens on a single backend instance without data overlap.
-- **Conflict Resolution**: Gracefully detects out-of-order writes and concurrent edits across multiple devices, offering visual banners and resolution workflows.
-- **Web Push Notifications & Plugin Hooks**: Built-in VAPID / RFC 8291 Web Push engine with a 3-tier developer API: sandboxed server-side cron watchers (`module-type: pwa-watcher`), zero-knowledge declarative due-date rules (`$:/tags/NotificationRule`), and ad-hoc timer messages (`tm-pwa-schedule-notification`).
+- **Offline-First PWA & Scale Performance**: Installable on desktop and mobile browsers via Service Worker and IndexedDB. Supports lazy binary blob hydration (`_is_skinny` with a bounded LRU cache), chunked IndexedDB/crypto batching, and an in-wiki storage telemetry and quota panel (`config-storage.tid`).
+- **Zero-Knowledge Encryption (v2 DEK/KEK Envelope)**: All wiki content is encrypted client-side with AES-GCM before transmission. Supports v2 DEK/KEK key wrapping, non-destructive passphrase rotation, a printable Crockford Base32 Recovery Key kit, and a standalone zero-network offline emergency decryptor (`deno task decrypt-backup`).
+- **Real-Time SSE Sync & Multi-Tab Coordination**: Embedded SQLite backend with zero-knowledge Server-Sent Events (`GET <basePath>/api/events`, header-authenticated streaming) and browser multi-tab coordination (`navigator.locks` single-leader SSE + `BroadcastChannel`).
+- **3-Way Auto-Merge & Visual Conflict Resolution**: Field-level 3-way tiddler auto-merge (`merge_engine.js`) with ancestor tracking, plus a visual inline diff and per-field picker conflict resolver UI for concurrent edits across devices.
+- **Actionable Web Push Notifications & Watchers**: Built-in VAPID / RFC 8291 Web Push engine with actionable Service Worker buttons (`Open`, `Snooze`, `Dismiss`), a visual `$:/tags/NotificationRule` builder with live dry-run preview (`config-push.tid`), sandboxed server-side cron watchers (`module-type: pwa-watcher`) with a local CLI test harness (`deno task test:watcher`), and ad-hoc timer messages (`tm-pwa-schedule-notification`).
+- **Multi-Wiki & Online SQLite Operations**: Manage multiple independent notebooks using unique sync tokens on one backend instance, with built-in online SQLite maintenance commands (`backup`, `verify`, `gc`, `restore`).
 
 ## Architecture & Design Documentation
 
-Comprehensive technical specifications and architecture documentation are available in the [`docs/`](docs/) directory:
+Comprehensive technical specifications, architecture documentation, and release notes are available in [`docs/`](docs/):
 
 - [**Documentation Hub & Index**](docs/README.md): Reader guide for humans and semantic mapping for AI/LLMs.
-- [**System Overview**](docs/architecture/overview.md): High-level topology, component model, runtime lifecycle, and offline PWA behavior.
-- [**Cryptography & Security**](docs/architecture/cryptography.md): Zero-knowledge model, Argon2id WASM, HKDF key expansion, 8-key AES-GCM wear-out mitigation, and padding obfuscation.
-- [**Synchronization Protocol**](docs/architecture/sync-protocol.md): JSON-RPC wire protocol (`POST /tid.dly`), SSE real-time sync, monotonic delta sync, and multi-tab Web Locks coordination.
-- [**Conflict Resolution**](docs/architecture/conflict-resolution.md): 4-way conflict matrix, content-aware deduplication, non-destructive resolution, and IndexedDB transaction decoupling.
-- [**Web Push Notifications & Developer Guide**](docs/architecture/push-notifications.md): Authoring push notifications in your own TiddlyWiki via server watchers (`module-type: pwa-watcher`), declarative rules (`$:/tags/NotificationRule`), and widget messages (`tm-pwa-schedule-notification`).
-- [**Data Models & Schemas**](docs/architecture/data-models.md): SQLite v1/v2/v3 schemas, client IndexedDB stores, and runtime `$:/status` registers.
-- [**Development & Operations**](docs/architecture/development-and-operations.md): Deno 2 tooling, standalone HTML compilation, Docker multi-arch containers, and production reverse proxying.
+- [**System Overview**](docs/architecture/overview.md): High-level topology, component model, runtime lifecycle, lazy blob hydration, and offline PWA behavior.
+- [**Cryptography & Security**](docs/architecture/cryptography.md): Zero-knowledge model, v2 DEK/KEK key wrapping, passphrase rotation, Recovery Key kit, Argon2id WASM, HKDF key expansion, and offline recovery.
+- [**Synchronization Protocol**](docs/architecture/sync-protocol.md): JSON-RPC wire protocol (`POST /tid.dly`), header-authenticated SSE real-time sync (`GET <basePath>/api/events`), monotonic delta sync, and multi-tab `navigator.locks` + `BroadcastChannel` coordination.
+- [**Conflict Resolution**](docs/architecture/conflict-resolution.md): 3-way field-level auto-merge engine (`merge_engine.js`), ancestor tracking, visual inline diff and field-picker resolver UI, and IndexedDB transaction decoupling.
+- [**Web Push Notifications & Developer Guide**](docs/architecture/push-notifications.md): Actionable push notifications (`Open`, `Snooze`, `Dismiss`), visual `$:/tags/NotificationRule` builder, server watchers (`module-type: pwa-watcher`), local watcher CLI (`deno task test:watcher`), and widget messages (`tm-pwa-schedule-notification`).
+- [**Data Models & Schemas**](docs/architecture/data-models.md): SQLite v1-v6 schemas, client IndexedDB stores, binary blob cache, and runtime `$:/status` registers.
+- [**Development & Operations**](docs/architecture/development-and-operations.md): Deno 2 tooling, SQLite ops CLI, Playwright E2E suite, scale benchmarks, Docker multi-arch containers, reverse proxying, and upgrade runbooks.
+- [**End-to-End Test Guide**](e2e/README.md): Playwright real-browser E2E setup, debugging traces, and test suites.
+- [**Changelog**](CHANGELOG.md): Release notes and upgrade highlights.
 
 ## Quick Start with Docker
 
@@ -42,7 +44,7 @@ The sync server uses Argon2 password hashing for admin operations (such as token
 docker run -it --rm ghcr.io/mblackman/tiddlypwa:latest hash
 ```
 
-This will prompt for a password and output:
+This prompts for a password and outputs:
 
 ```text
 ADMIN_PASSWORD_HASH=...
@@ -51,26 +53,7 @@ ADMIN_PASSWORD_SALT=...
 
 ### 2. Configure and Run via Docker Compose
 
-A preconfigured [docker-compose.yml](file:///Users/mblackman/workspace/gh/tiddlypwa/docker-compose.yml) is included:
-
-```yaml
-services:
-  tiddlypwa:
-    image: ghcr.io/mblackman/tiddlypwa:latest
-    container_name: tiddlypwa
-    restart: unless-stopped
-    ports:
-      - '8000:8000'
-    environment:
-      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}
-      - ADMIN_PASSWORD_SALT=${ADMIN_PASSWORD_SALT}
-      - DB_PATH=/data/pwa.db
-    volumes:
-      - tiddly_data:/data
-
-volumes:
-  tiddly_data:
-```
+A hardened [docker-compose.yml](docker-compose.yml) is included with commented references for every optional server environment variable (`PORT`, `HOST`, `SOCKET`, `BASE_PATH`, `VAPID_SUBJECT`, `CORS_ORIGIN`, `TRUST_PROXY`, `ALLOW_CUSTOM_APP_UPLOAD`, `MAX_BODY_BYTES`, `MAX_SSE_PER_WIKI`, `MAX_SSE_TOTAL`, `SCHEDULER_INTERVAL_MS`).
 
 Store your generated hash and salt in a `.env` file next to `docker-compose.yml`:
 
@@ -93,19 +76,66 @@ You can also run the container directly without Docker Compose:
 docker run -d \
   --name tiddlypwa \
   --restart unless-stopped \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -e ADMIN_PASSWORD_HASH="<your-hash>" \
   -e ADMIN_PASSWORD_SALT="<your-salt>" \
   -v tiddly_data:/data \
   ghcr.io/mblackman/tiddlypwa:latest
 ```
 
+## Operations & Recovery CLI
+
+### Online SQLite Maintenance
+
+The Docker image entrypoint (`docker-entrypoint.sh`) and `server/run.ts` expose built-in SQLite operations subcommands. When `--db` (or `--to`) is omitted, they default to `DB_PATH`. Pass `--json` to any subcommand for machine-readable output.
+
+```shell
+# Create a consistent online backup with SHA-256 checksum (safe while server is running)
+docker exec tiddlypwa backup --db /data/pwa.db --out /data/pwa-backup.db
+
+# Verify SQLite integrity, foreign keys, schema version, and per-wiki stats
+docker exec tiddlypwa verify --db /data/pwa.db
+
+# Preview or run garbage collection on orphaned rows/files (optional --vacuum)
+docker exec tiddlypwa gc --db /data/pwa.db --dry-run
+docker exec tiddlypwa gc --db /data/pwa.db --vacuum
+
+# Restore from a verified backup (stop the running server container first)
+docker compose stop tiddlypwa
+docker run --rm -v tiddly_data:/data ghcr.io/mblackman/tiddlypwa:latest \
+  restore --from /data/pwa-backup.db --to /data/pwa.db --force
+docker compose start tiddlypwa
+```
+
+For local (non-Docker) runs, invoke the same subcommands directly via Deno:
+
+```shell
+deno run --allow-env --allow-read --allow-write server/run.ts backup --db .data/tiddly.db --out .data/backup.db
+deno run --allow-env --allow-read --allow-write server/run.ts verify --db .data/tiddly.db
+deno run --allow-env --allow-read --allow-write server/run.ts gc --db .data/tiddly.db --dry-run
+deno run --allow-env --allow-read --allow-write server/run.ts restore --from .data/backup.db --to .data/tiddly.db --force
+```
+
+### Offline Emergency Decryptor
+
+Decrypt and export any v1 or v2 SQLite backup completely offline (zero network permissions) to `.tid` files or a single `.json` file:
+
+```shell
+# Interactive masked passphrase prompt
+deno task decrypt-backup -- --db ./pwa-backup.db --format tid --out ./recovered
+
+# Using a printable Crockford Base32 Recovery Key (v2 wikis)
+deno task decrypt-backup -- --db ./pwa-backup.db --format json --out ./recovered.json --recovery-key
+```
+
+Additional flags: `--wiki <token-or-prefix>` (required only if the database contains multiple wikis) and `--include-deleted` (include tombstone rows). Passphrases and recovery keys are never accepted as CLI flags; provide them via the interactive prompt, piped stdin, or `TIDDLYPWA_PASSPHRASE` / `TIDDLYPWA_RECOVERY_KEY`.
+
 ## Local Development
 
 ### Prerequisites
 
 - [Deno 2.x](https://deno.com)
-- [Node.js](https://nodejs.org) (optional, only needed for compiling TiddlyWiki HTML bundles)
+- [Node.js 22+](https://nodejs.org) and `npm` (required for the Playwright browser E2E suite)
 
 ### Running the Server Locally
 
@@ -114,39 +144,43 @@ docker run -d \
    deno run --allow-env server/hash-admin-password.ts
    ```
 
-2. Start the sync server:
+2. Start the sync server (pass `--dotenv` to load variables from a local `.env` file):
    ```shell
-   deno run --allow-net --allow-env --allow-read --allow-write server/run.ts --port 8000
-   ```
-   _(Or pass `--dotenv` to automatically load variables from a local `.env` file)_
-
-3. Run the test suite:
-   ```shell
-   deno test
+   deno run --unstable-worker-options --allow-net --allow-env --allow-read --allow-write server/run.ts --port 8000 --dotenv
    ```
 
-### Code Formatting
+### Development & Testing Tasks
 
-All code must be formatted using Deno:
+All project tasks are defined in [`deno.json`](deno.json):
+
+| Command                       | Description                                                                                                                                                                                    |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deno task build`             | Compile the TiddlyWiki client and service worker into `output/`.                                                                                                                               |
+| `deno task build:default-app` | Package `output/` into brotli-compressed `server/default_app/` assets.                                                                                                                         |
+| `deno task build:all`         | Run `build` followed by `build:default-app`.                                                                                                                                                   |
+| `deno task test`              | Run the full Deno unit and integration test suite across `server/`, `plugins/`, and `scripts/`.                                                                                                |
+| `deno task test:e2e`          | Run the full Playwright real-browser E2E suite (requires one-time setup below).                                                                                                                |
+| `deno task test:e2e:smoke`    | Run the fast `@smoke`-tagged Playwright browser E2E subset.                                                                                                                                    |
+| `deno task bench:scale`       | Run the synthetic scale benchmark harness (`--profile ci-fast\|text-heavy\|media-heavy`, `--browser`, `--json`, `--out <path>`, `--db <path>`).                                                |
+| `deno task test:watcher`      | Run a local sandboxed `pwa-watcher` module or `.tid` file against JSON fixtures (`--watcher <path>`, `--fixtures <path>`, `--now <ISO>`, `--allowed-hosts <csv>`, `--timeout <ms>`, `--json`). |
+| `deno task decrypt-backup`    | Run the offline zero-network backup decryptor (`scripts/decrypt_backup.ts`).                                                                                                                   |
+| `deno task lint`              | Run strict Deno linting (`no-explicit-any` enforced across `server/`, `scripts/`, and `plugins/`).                                                                                             |
+| `deno task check`             | Type-check server, scripts, and plugin test suites with `deno check`.                                                                                                                          |
+| `deno task fmt`               | Format `plugins/`, `server/`, `scripts/`, and `tiddlers/` (excluding CSS).                                                                                                                     |
+
+#### Playwright E2E One-Time Setup
+
+Before running `deno task test:e2e` or `deno task test:e2e:smoke` for the first time, install Playwright and Chromium inside `e2e/`:
 
 ```shell
-deno fmt
+npm --prefix e2e ci
+npm --prefix e2e exec -- playwright install chromium
 ```
 
-### Building the TiddlyWiki Client
-
-To compile the standalone HTML distribution files and service worker (assuming the Paul Rouse [Notebook theme](https://github.com/paul-rouse/Notebook) is checked out locally):
-
-```shell
-TIDDLYWIKI_THEME_PATH=$HOME/src/github.com/paul-rouse/Notebook/themes \
-TIDDLYWIKI_PLUGIN_PATH=$HOME/src/github.com/paul-rouse/Notebook/plugins \
-npx tiddlywiki@5.4.1 --build
-```
-
-Compiled assets are written to the `output/` directory.
+See [e2e/README.md](e2e/README.md) for trace inspection, headed debugging, and build-reuse flags.
 
 ## Credits & License
 
 - **Original Project**: Created by [Val Packett](https://codeberg.org/valpackett) as [TiddlyPWA on Codeberg](https://codeberg.org/valpackett/tiddlypwa).
-- **Fork & Maintainer**: Maintained by [Matt Blackman](https://github.com/mblackman) with focus on Deno 2 modernization, multi-tenancy, and production containerization.
+- **Fork & Maintainer**: Maintained by [Matt Blackman](https://github.com/mblackman) with focus on Deno 2 modernization, multi-tenancy, zero-knowledge cryptography, and production containerization.
 - **License**: Released under the [BSD Zero Clause License (0BSD)](LICENSE).

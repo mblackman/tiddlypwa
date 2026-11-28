@@ -154,7 +154,7 @@ Users can generate an optional Recovery Key from **Control Panel -> Storage and 
 - **Threat Model & Operational Guidance**:
   - **Equivalent capability to passphrase**: Anyone possessing both the Recovery Key and access to the wiki's `key_envelope` (or SQLite backup) can unwrap the DEK and decrypt all tiddlers.
   - **One-time display**: The plaintext Recovery Key is shown once in a dismissible printable recovery kit box (`$:/temp/TiddlyPWARecoveryKeyDisplay`) and is never persisted in IndexedDB or sent to the server.
-  - **Offline storage**: Store the printed Recovery Key in a physical safe or separate password manager vault, never alongside the unencrypted SQLite backup file.
+  - **Offline storage & emergency recovery**: Store the printed Recovery Key in a physical safe or separate password manager vault, never alongside the unencrypted SQLite backup file. For offline decryption of SQLite backups using either the master passphrase or the Recovery Key, see [`deno task decrypt-backup`](development-and-operations.md#62-offline-emergency-decryptor-deno-task-decrypt-backup).
   - **Revocation / Rotation**: Generating a new Recovery Key replaces `recoverySlot` atomically via `update_key_envelope`, immediately invalidating the previous Recovery Key against the live server (though any previously archived SQLite backup containing the old `recoverySlot` remains decryptable with the old Recovery Key).
 
 ### 2.5 Server-Side Argon2 Worker Isolation (`server/argon_worker.ts`)
@@ -280,8 +280,9 @@ TiddlyPWA supports this natively while maintaining full encryption:
 2. **Body Ciphertext (`sbiv`, `sbct`)**:
    - Generated only when the tiddler has text longer than 256 characters or is binary.
    - Encrypted separately with a fresh random 96-bit IV.
-3. **Eager Loading Exceptions (`mustEagerLoad`)**:
-   - System tiddlers (`$:/...`) and tiddlers tagged with system tags are always eagerly decrypted during startup to ensure UI widgets and macros function without delay.
+3. **Eager Loading Exceptions & Lazy Binary Hydration**:
+   - All text, code, JSON, SVG, draft, system (`$:/...`), and `$:*`-tagged tiddlers are always eagerly decrypted during startup so full-text search, UI widgets, and macros work without delay.
+   - Large binary/media tiddlers above the configured threshold (default 64 KiB) remain skinny (`_is_skinny: ''`) until opened and are hydrated on demand through `BlobLruCache` (see [Data Models & Schemas](data-models.md#32-lazy-binary-hydration-bounded-lru-blob-cache--chunked-pipelines-pluginstiddlypwablob_cachejs)).
 
 ---
 

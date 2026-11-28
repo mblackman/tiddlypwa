@@ -4,7 +4,19 @@ title: $:/plugins/mblackman/tiddlypwa/notifications
 
 !!! Developing Push Notifications in Your Wiki
 
-TiddlyPWA provides three tiers for authoring Web Push notifications in your wiki or plugins. Enable push on your device first under ''$:/ControlPanel'' → ''TiddlyPWA'' → ''Push Notifications''.
+TiddlyPWA provides three tiers for authoring Web Push notifications in your wiki or plugins, plus actionable notification buttons and a visual rule builder. Enable push on your device first under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications''.
+
+---
+
+!!!! Actionable Notifications (`open`, `snooze`, `dismiss`)
+
+Notifications across all three tiers can include action buttons handled by the Service Worker even when the wiki is closed:
+
+* `open` (default label: `Open Tiddler`): focuses an open wiki tab or launches the wiki and navigates to `navigateTo` / `tiddlerTitle`.
+* `snooze` (default label: `Snooze`): reschedules the reminder after `snoozeMinutes` (default `15` minutes if omitted; the visual rule builder preset uses `Snooze 1h`). When no wiki tab is open, the Service Worker queues the snooze in IndexedDB, displays a confirmation notification, and replays the reschedule the next time the wiki opens.
+* `dismiss` (default label: `Dismiss`): closes the notification without opening the wiki.
+
+In JavaScript payloads (`actions`) or rule/message JSON (`actions-json`), pass either shorthand strings (`["open", "snooze", "dismiss"]`) or explicit action objects (`[{ "action": "open", "title": "Open" }, { "action": "snooze", "title": "Snooze 1h" }]`).
 
 ---
 
@@ -44,7 +56,12 @@ export async function evaluate(items, host) {
 			title: 'Top HN Story',
 			body: top.title,
 			openUrl: top.link, // or navigateTo: 'HN: ' + top.title, or clickAction: 'none'
-			actions: [{ action: 'open-wiki', title: 'Open in Wiki' }]
+			snoozeMinutes: 30,
+			actions: [
+				{ action: 'open-wiki', title: 'Open in Wiki' },
+				{ action: 'snooze', title: 'Snooze 30m' },
+				{ action: 'dismiss', title: 'Dismiss' }
+			]
 		},
 		createTiddler: {
 			title: 'HN: ' + top.title,
@@ -58,7 +75,7 @@ export async function evaluate(items, host) {
 }
 ```
 
-Trigger a watcher manually with `<$action-sendmessage $message="tm-pwa-run-watcher" watcher-id="my.hn.rss"/>`.
+Manage registered watchers under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications'' using ''Sync & Refresh Watchers'' and ''Run Now'', or trigger a watcher manually with `<$action-sendmessage $message="tm-pwa-run-watcher" watcher-id="my.hn.rss"/>`.
 
 ---
 
@@ -66,21 +83,33 @@ Trigger a watcher manually with `<$action-sendmessage $message="tm-pwa-run-watch
 
 Schedule client-encrypted notifications automatically from tiddler date fields.
 
+''Visual Notification Rule Builder & Live Dry-Run Preview:''
+
+Open ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications'' to use the built-in ''Notification Rule Builder'':
+
+* Create, edit, enable/disable, or delete `$:/tags/NotificationRule` tiddlers (saved by default under `$:/config/TiddlyPWA/NotificationRules/`).
+* Watch the ''Live Dry-Run Preview (Next 5 Triggers)'' update as you type, showing the matched tiddler count, rendered notification titles/bodies, upcoming trigger timestamps, and any filter or date validation warnings.
+* Check ''Include actionable notification buttons (Open & Snooze 1h)'' to write `actions-json` automatically.
+* Use the ''Push Diagnostics'' panel below the rule list to inspect Push Support, Permission, Service Worker, Subscription, and VAPID Key status.
+
 ''Rule Tiddler Fields:''
 * `tags`: `$:/tags/NotificationRule`
+* `rule-id` (optional): unique identifier (defaults to tiddler title)
+* `enabled` (optional): `yes` (default) or `no`
 * `filter`: e.g. `[tag[Task]!tag[Done]has[due]]`
 * `date-field`: field holding due date/time (default: `due`; supports TW 14/17-digit timestamps, `YYYY-MM-DD`, `YYYYMMDD`, or ISO strings)
 * `default-time`: local `HH:mm` for date-only values (default: `09:00`)
 * `offset-minutes`: minutes offset (e.g. `-15` for 15 minutes before due)
-* `title-template`: e.g. `Task Due: {{!!title}}`
-* `body-template`: e.g. `Due: {{!!due}}`
+* `title-template` (or `notify-title`): e.g. `Task Due: {{!!title}}`
+* `body-template` (or `notify-body`): e.g. `Due: {{!!due}}`
+* `actions-json` (or `actions`, optional): JSON array of action buttons, e.g. `[{"action":"open","title":"Open"},{"action":"snooze","title":"Snooze 1h"}]`
 * `navigate-to` / `url-field` / `open-url` / `click-action`: configure click target (`navigate`, `url`, or `none`)
 
 ---
 
 !!!! Tier 3: Ad-Hoc Widget Messages (`tm-pwa-schedule-notification`)
 
-Schedule or cancel client-encrypted one-off notifications from buttons or scripts:
+Schedule or cancel client-encrypted one-off notifications from buttons or scripts. Pass `actions-json` (or `actions`) to attach actionable buttons:
 
 ```tid
 <$button>
@@ -91,6 +120,7 @@ Schedule or cancel client-encrypted one-off notifications from buttons or script
     title="Timer Complete"
     body="5 minutes elapsed!"
     navigate-to="My Timer"
+    actions-json='[{"action":"open","title":"Open"},{"action":"snooze","title":"Snooze"},{"action":"dismiss","title":"Dismiss"}]'
     scope="device"
   />
   Start 5m Timer

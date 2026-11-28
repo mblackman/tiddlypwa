@@ -2,7 +2,7 @@
 
 TiddlyPWA relies on a dual-layer data architecture:
 
-1. **Server Storage**: Embedded `node:sqlite` (`DatabaseSync`) database operating in `STRICT` + WAL mode with multi-tenant isolation (`user_version = 5`).
+1. **Server Storage**: Embedded `node:sqlite` (`DatabaseSync`) database operating in `STRICT` + WAL mode with multi-tenant isolation (`user_version = 6`).
 2. **Client Storage**: Browser IndexedDB databases scoped uniquely to the instance URL path and Service Worker registration scope.
 
 ---
@@ -32,6 +32,8 @@ erDiagram
         text watcher_pubkey "Base64URL Ed25519 public key"
         integer tombstone_horizon "Pruned tombstone cutoff (epoch ms)"
         integer last_mtime "Monotonic high-water mtime (epoch ms)"
+        text key_envelope "Opaque v2 DEK/KEK JSON envelope (or NULL for v1)"
+        integer key_envelope_version "Monotonic OCC version (0 for v1)"
     }
 
     FILES {
@@ -123,7 +125,7 @@ erDiagram
 - **Transactions**: Top-level `transaction()` calls execute `BEGIN IMMEDIATE` (acquiring the write lock upfront to avoid lock-upgrade deadlocks) and nested calls use `SAVEPOINT` / `RELEASE SAVEPOINT`.
 - **Checkpointing**: Daily maintenance runs `PRAGMA wal_checkpoint(PASSIVE);` and graceful server shutdown (`checkpointAndClose()`) runs `PRAGMA wal_checkpoint(TRUNCATE);` before closing the handle.
 
-### 2.2 Complete DDL Specification (`user_version = 5`)
+### 2.2 Complete DDL Specification (`user_version = 6`)
 
 ```sql
 -- 1. Tenants / Wikis Table
@@ -134,7 +136,9 @@ CREATE TABLE wikis (
     note TEXT,
     watcher_pubkey TEXT,
     tombstone_horizon INTEGER NOT NULL DEFAULT 0,
-    last_mtime INTEGER NOT NULL DEFAULT 0
+    last_mtime INTEGER NOT NULL DEFAULT 0,
+    key_envelope TEXT,
+    key_envelope_version INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- 2. Deduplicated File Asset Blob Store
@@ -244,12 +248,13 @@ CREATE INDEX idx_scheduled_notif_trigger ON scheduled_notifications (trigger_at)
 > **Default App Fallback & Reset**:
 > If a tenant slot in `wikis` has no custom entries in `wikifiles`, `GET /:halftoken/app.html` and `GET /:halftoken/sw.js` transparently fall back to pre-compressed default assets bundled in `server/default_app/`. Calling `op: 'resetapp'` (or `op: 'resetallapps'`) deletes `wikifiles` entries, firing `files_cleanup` and restoring fallback to server defaults.
 
-### 2.3 Schema Migration History (`v1 -> v5`)
+### 2.3 Schema Migration History (`v1 -> v6`)
 
 - **v1 -> v2**: Purged dangling tiddlers, transitioned `tiddlers` from single-column `thash PRIMARY KEY` to composite `PRIMARY KEY (token, thash)`, added `idx_tiddlers_token_mtime (token, mtime)`, and enforced cascading foreign keys.
 - **v2 -> v3**: Added `wikis.watcher_pubkey`, `server_config`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, `scheduled_notifications`, and `idx_scheduled_notif_trigger`.
 - **v3 -> v4**: Seeded `server_config('tombstone_horizon', '0')` for 90-day tombstone pruning coordination.
 - **v4 -> v5**: Added per-wiki `wikis.tombstone_horizon` and `wikis.last_mtime` (backfilled from `MAX(tiddlers.mtime)`) so per-tenant tombstone horizons and monotonic `maxMtime` remain accurate even after old tombstones are pruned.
+- **v5 -> v6**: Added `wikis.key_envelope` (`TEXT`, nullable) and `wikis.key_envelope_version` (`INTEGER NOT NULL DEFAULT 0`) to store opaque v2 DEK/KEK key-wrapping envelopes with OCC version tracking while keeping existing v1 wikis (`key_envelope = NULL`, `key_envelope_version = 0`) 100% compatible.
 
 ---
 
@@ -258,16 +263,16 @@ CREATE INDEX idx_scheduled_notif_trigger ON scheduled_notifications (trigger_at)
 Browser persistence uses two scope-isolated IndexedDB databases:
 
 1. **Primary Wiki Database**: `tiddlypwa:${location.pathname}` (scoped to the wiki path so multiple wikis on the same origin never collide).
-2. **Service Worker Push Database**: `tiddlypwa-push:${scopePathname}` (object store `state`, holding the non-extractable `pushKey` `CryptoKey` and a `pendingClicks` queue capped at 50 entries).
+2. **Service Worker Push Database**: `tiddlypwa-push:${scopePathname}` (object store `state`, holding the non-extractable `pushKey` `CryptoKey`, a `pendingClicks` queue capped at 50 entries, and a `pendingSnoozes` queue for offline snooze actions).
 
 ### 3.1 Primary Database Object Stores (`tiddlypwa:${location.pathname}`)
 
-| Object Store      | Key Path      | Auto Increment | Record Structure                                                                                                  | Purpose                                                                    |
-| :---------------- | :------------ | :------------- | :---------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------- |
-| **`metadata`**    | _Out-of-line_ | Yes            | `{ salt: Uint8Array }`                                                                                            | Stores the wiki's 32-byte master salt                                      |
-| **`session`**     | _Out-of-line_ | Yes            | Remembered keys (`enckeys`, `mackey`, `pushKey`, `watcherSignKey`, `watcherPubKeyB64`) or `mode: 'biometric_prf'` | Stores remembered WebCrypto keys or WebAuthn PRF-wrapped `basebits`        |
-| **`syncservers`** | _Out-of-line_ | Yes            | `{ url: string, token: string, lastSync: Date }`                                                                  | Configuration and high-water timestamps for remote sync servers            |
-| **`tiddlers`**    | `thash`       | No             | `{ thash: ArrayBuffer, iv, ct, sbiv, sbct, mtime: Date, deleted: boolean, baseMtime?, serverSyncState? }`         | Canonical local encrypted tiddler repository and per-server OCC sync state |
+| Object Store      | Key Path      | Auto Increment | Record Structure                                                                                                    | Purpose                                                                          |
+| :---------------- | :------------ | :------------- | :------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------- |
+| **`metadata`**    | _Out-of-line_ | Yes            | `{ salt: Uint8Array, keyEnvelope?: object \| null, keyEnvelopeVersion?: number }`                                   | Stores the wiki's 32-byte salt and cached v2 DEK/KEK envelope for offline unlock |
+| **`session`**     | _Out-of-line_ | Yes            | Remembered keys (`enckeys`, `mackey`, `pushKey`, `watcherSignKey`, `watcherPubKeyB64`) or `mode: 'biometric_prf'`   | Stores remembered WebCrypto keys or WebAuthn PRF-wrapped `basebits`              |
+| **`syncservers`** | _Out-of-line_ | Yes            | `{ url: string, token: string, lastSync: Date }`                                                                    | Configuration and high-water timestamps for remote sync servers                  |
+| **`tiddlers`**    | `thash`       | No             | `{ thash: ArrayBuffer, iv, ct, sbiv, sbct, mtime: Date, deleted: boolean, baseMtime?, serverSyncState?, baseEnc? }` | Canonical local encrypted tiddlers, per-server OCC state, and 3-way `baseEnc`    |
 
 ### 3.2 Lazy Binary Hydration, Bounded LRU Blob Cache & Chunked Pipelines (`plugins/tiddlypwa/blob_cache.js`)
 
@@ -288,47 +293,54 @@ TiddlyPWA exposes its internal state to the TiddlyWiki reactive macro/widget eng
 
 ### 4.1 Status Tiddlers (`$:/status/TiddlyPWA*`)
 
-| Tiddler Title                            | Values                 | Description                                                                     |
-| :--------------------------------------- | :--------------------- | :------------------------------------------------------------------------------ |
-| `$:/status/TiddlyPWAOnline`              | `yes`, `no`            | Network connectivity indicator wired to browser `online`/`offline` events       |
-| `$:/status/TiddlyPWASyncing`             | `yes`, `no`            | Active sync lock indicator (applies `.tiddlypwa-syncing` CSS class to `<body>`) |
-| `$:/status/TiddlyPWASyncingWith`         | URL string             | The server URL currently executing a sync operation                             |
-| `$:/status/TiddlyPWARealtime`            | Status string          | SSE connection state (`connecting to...`, `connected to...`, `disconnected...`) |
-| `$:/status/TiddlyPWARemembered`          | `yes`, `no`            | Whether derived encryption keys are saved in IndexedDB `session` store          |
-| `$:/status/TiddlyPWABiometricAvailable`  | `yes`, `no`            | Whether WebAuthn (`PublicKeyCredential`) is available in a Secure Context       |
-| `$:/status/TiddlyPWABiometricConfigured` | `yes`, `no`            | Whether a WebAuthn PRF biometric session is currently stored                    |
-| `$:/status/TiddlyPWAPushSupported`       | `yes`, `no`            | Whether browser Web Push (`PushManager` + Service Worker) is supported          |
-| `$:/status/TiddlyPWAPushPermission`      | Permission string      | Notification permission (`default`, `granted`, `denied`, `unsupported`)         |
-| `$:/status/TiddlyPWAPushSubscribed`      | `yes`, `no`            | Whether this device has an active Web Push subscription                         |
-| `$:/status/TiddlyPWAConflictsCount`      | Integer string         | Count of tiddlers currently tagged with `$:/tags/TiddlyPWA/Conflict`            |
-| `$:/status/TiddlyPWAStoragePersisted`    | `yes`, `no`, `unavail` | Result of `navigator.storage.persisted()`                                       |
-| `$:/status/TiddlyPWAStorageQuota`        | Formatted string       | Human-readable quota breakdown: `<used> of <total> (<percent>%)`                |
-| `$:/status/TiddlyPWASalt`                | Base64 string          | Encoded salt value displayed in settings for manual wiki initialization         |
-| `$:/status/TiddlyPWAUpdateAvailable`     | `yes`                  | Set by Service Worker when background revalidation discovers a newer app build  |
-| `$:/status/TiddlyPWADocsMode`            | `yes`                  | Flags that the instance is running in read-only documentation/installer mode    |
+| Tiddler Title                              | Values                 | Description                                                                                              |
+| :----------------------------------------- | :--------------------- | :------------------------------------------------------------------------------------------------------- |
+| `$:/status/TiddlyPWAOnline`                | `yes`, `no`            | Network connectivity indicator wired to browser `online`/`offline` events                                |
+| `$:/status/TiddlyPWASyncing`               | `yes`, `no`            | Active sync lock indicator (applies `.tiddlypwa-syncing` CSS class to `<body>`)                          |
+| `$:/status/TiddlyPWASyncingWith`           | URL string             | The server URL currently executing a sync operation                                                      |
+| `$:/status/TiddlyPWARealtime`              | Status string          | Human-readable SSE connection state displayed in the Sync Status panel                                   |
+| `$:/status/TiddlyPWARealtimeState`         | State enum             | Machine-readable SSE state (`connecting`, `connected`, `disconnected`, `paused`, `disabled`, `follower`) |
+| `$:/status/TiddlyPWAEncryptionVersion`     | `v1`, `v2`             | Active key-derivation envelope version (`v1` direct vs `v2` DEK/KEK wrapping)                            |
+| `$:/status/TiddlyPWARecoveryKeyConfigured` | `yes`, `no`            | Whether the v2 key envelope currently has a `recoverySlot` configured                                    |
+| `$:/status/TiddlyPWARemembered`            | `yes`, `no`            | Whether derived encryption keys are saved in IndexedDB `session` store                                   |
+| `$:/status/TiddlyPWABiometricAvailable`    | `yes`, `no`            | Whether WebAuthn (`PublicKeyCredential`) is available in a Secure Context                                |
+| `$:/status/TiddlyPWABiometricConfigured`   | `yes`, `no`            | Whether a WebAuthn PRF biometric session is currently stored                                             |
+| `$:/status/TiddlyPWAPushSupported`         | `yes`, `no`            | Whether browser Web Push (`PushManager` + Service Worker) is supported                                   |
+| `$:/status/TiddlyPWAPushPermission`        | Permission string      | Notification permission (`default`, `granted`, `denied`, `unsupported`)                                  |
+| `$:/status/TiddlyPWAPushSubscribed`        | `yes`, `no`            | Whether this device has an active Web Push subscription                                                  |
+| `$:/status/TiddlyPWAConflictsCount`        | Integer string         | Count of tiddlers currently tagged with `$:/tags/TiddlyPWA/Conflict`                                     |
+| `$:/status/TiddlyPWAAutoMergeCount`        | Integer string         | Count of clean 3-way auto-merges performed in this session                                               |
+| `$:/status/TiddlyPWALastAutoMerge`         | Tiddler title          | Title of the most recently auto-merged tiddler                                                           |
+| `$:/status/TiddlyPWAStoragePersisted`      | `yes`, `no`, `unavail` | Result of `navigator.storage.persisted()`                                                                |
+| `$:/status/TiddlyPWAStorageQuota`          | Formatted string       | Human-readable quota breakdown: `<used> of <total> (<percent>%)`                                         |
+| `$:/status/TiddlyPWASalt`                  | Base64 string          | Encoded salt value displayed in settings for manual wiki initialization                                  |
+| `$:/status/TiddlyPWAUpdateAvailable`       | `yes`                  | Set by Service Worker when background revalidation discovers a newer app build                           |
+| `$:/status/TiddlyPWADocsMode`              | `yes`                  | Flags that the instance is running in read-only documentation/installer mode                             |
 
 ### 4.2 Configuration Tiddlers (`$:/config/TiddlyPWA/*`)
 
 | Tiddler Title                             | Default | Description                                                                                    |
 | :---------------------------------------- | :------ | :--------------------------------------------------------------------------------------------- |
+| `$:/config/TiddlyPWA/RealtimeSync`        | `yes`   | Enables (`yes`) or disables (`no`) live `GET /api/events` SSE synchronization                  |
 | `$:/config/TiddlyPWA/LazyBlobEnabled`     | `yes`   | Enables (`yes`) or disables (`no`) lazy `_is_skinny` hydration for large binary/media tiddlers |
 | `$:/config/TiddlyPWA/LazyBlobThresholdKB` | `64`    | Minimum binary tiddler size in KiB required before lazy hydration applies (default `64` KiB)   |
 
 ### 4.3 Temporary & Control Tiddlers (`$:/temp/TiddlyPWA*`)
 
-| Tiddler Title                    | Purpose                                                              |
-| :------------------------------- | :------------------------------------------------------------------- |
-| `$:/temp/TiddlyPWAServers/<key>` | Dynamically generated representation of each configured sync server  |
-| `$:/temp/TiddlyPWAPairUrl`       | Generated pairing URL (with `#token=...&salt=...`, optional `&key=`) |
-| `$:/temp/HideConflictBanner`     | Set to `yes` when the user dismisses the top conflict warning banner |
+| Tiddler Title                         | Purpose                                                                  |
+| :------------------------------------ | :----------------------------------------------------------------------- |
+| `$:/temp/TiddlyPWAServers/<key>`      | Dynamically generated representation of each configured sync server      |
+| `$:/temp/TiddlyPWAPairUrl`            | Generated pairing URL (with `#token=...&salt=...`, optional `&key=`)     |
+| `$:/temp/TiddlyPWARecoveryKeyDisplay` | One-time dismissible printable Crockford Base32 Recovery Key display box |
+| `$:/temp/HideConflictBanner`          | Set to `yes` when the user dismisses the top conflict warning banner     |
 
 ### 4.4 Control Panel Tabs (`$:/tags/ControlPanel/TiddlyPWA`)
 
 The TiddlyPWA settings panel (`$:/plugins/mblackman/tiddlypwa/config`) renders child tabs:
 
 - **`config-storage.tid`**: Storage persistence, live storage telemetry widget (`<$tiddlypwa-storage-stats/>` in `plugins/tiddlypwa/storage_stats_widget.js`) showing quota usage and >80% warnings, text/binary/LRU cache breakdowns, clickable Top 10 Largest Tiddlers, lazy hydration threshold controls, non-destructive in-memory blob cache purge (`tiddlypwa-purge-blob-cache`), and local database deletion.
-- **`config-sync.tid`**: Remote server URL and token management with connection testing.
-- **`config-crypto.tid`**: Password remembering, WebAuthn biometric unlock, and salt export.
+- **`config-sync.tid`**: Remote server URL and token management with connection testing and live SSE sync toggle (`$:/config/TiddlyPWA/RealtimeSync`).
+- **`config-crypto.tid`**: Password remembering, WebAuthn biometric unlock, v1/v2 key-envelope status, zero-re-encryption passphrase rotation, printable Crockford Base32 Recovery Key kit, and salt export.
 - **`config-pair.tid`**: QR-code and pairing URL generator for adding new devices.
-- **`config-push.tid`**: Web Push subscription toggle, test push, and server watcher management.
-- **`config-conflicts.tid`**: Dedicated side-by-side conflict review and resolution workspace.
+- **`config-push.tid`**: Web Push subscription toggle, test push, visual `$:/tags/NotificationRule` builder with live next-5 dry-run preview and push diagnostics (`<$tiddlypwa-push-rules/>`), and server watcher management.
+- **`config-conflicts.tid`**: Inline visual diff and field-picker conflict resolver workspace (`<$tiddlypwa-conflict-resolver/>`) with clean auto-merge counter.

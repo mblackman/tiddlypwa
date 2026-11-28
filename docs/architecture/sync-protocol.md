@@ -8,14 +8,14 @@ TiddlyPWA uses an incremental, delta-based synchronization protocol over HTTP wi
 
 JSON-RPC API interactions flow through `/tid.dly` (or `/:halftoken/tid.dly`), while real-time Server-Sent Events (SSE) notifications stream over `/api/events` (prefixed by `BASE_PATH` when configured):
 
-| Route                   | Method                   | Purpose                                                                                                                                                                                | Authentication                                                                                            |
-| :---------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync`, `verify_auth`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode`, or Admin Argon2 `atoken` (optional `X-Client-Id` header for echo tagging)        |
-| `/api/events`           | `GET`, `OPTIONS`         | Real-time Server-Sent Events (SSE) zero-knowledge push stream                                                                                                                          | HTTP headers only: `X-TiddlyPWA-Token` or `X-TiddlyPWA-Halftoken` + `X-TiddlyPWA-Authcode`, `X-Client-Id` |
-| `/tid.dly?op=monitor`   | `GET`                    | Legacy compatibility SSE notification stream                                                                                                                                           | Single-use `ticket`, `halftoken` + `authcode`, or `token`                                                 |
-| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves compiled wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                        | Public / Token-prefix scoped                                                                              |
-| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                          | Unauthenticated                                                                                           |
-| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                    | Admin password (submitted via `POST /tid.dly`)                                                            |
+| Route                   | Method                   | Purpose                                                                                                                                                                                                                           | Authentication                                                                                            |
+| :---------------------- | :----------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync`, `verify_auth`, `get_key_envelope`, `update_key_envelope`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode`, or Admin Argon2 `atoken` (optional `X-Client-Id` header for echo tagging)        |
+| `/api/events`           | `GET`, `OPTIONS`         | Real-time Server-Sent Events (SSE) zero-knowledge push stream                                                                                                                                                                     | HTTP headers only: `X-TiddlyPWA-Token` or `X-TiddlyPWA-Halftoken` + `X-TiddlyPWA-Authcode`, `X-Client-Id` |
+| `/tid.dly?op=monitor`   | `GET`                    | Legacy compatibility SSE notification stream                                                                                                                                                                                      | Single-use `ticket`, `halftoken` + `authcode`, or `token`                                                 |
+| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves compiled wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                                                                   | Public / Token-prefix scoped                                                                              |
+| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                                                                     | Unauthenticated                                                                                           |
+| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                                                               | Admin password (submitted via `POST /tid.dly`)                                                            |
 
 ---
 
@@ -148,23 +148,30 @@ The response includes `x-server-time` (ISO 8601, exposed via `Access-Control-Exp
 	"tombstoneReset": false,
 	"conflicts": ["..."],
 	"successes": [{ "thash": "...", "mtime": "2026-09-21T18:00:01.000Z" }],
-	"pendingPatches": [{ "patchId": "...", "watcherId": "...", "patch": {}, "createdAt": 1760000000000 }]
+	"pendingPatches": [{ "patchId": "...", "watcherId": "...", "patch": {}, "createdAt": 1760000000000 }],
+	"keyEnvelope": {
+		"version": 2,
+		"kdf": { "alg": "argon2id", "m": 131072, "t": 2, "p": 1 },
+		"passphraseSlot": { "...": "..." }
+	},
+	"keyEnvelopeVersion": 1
 }
 ```
 
-(Optional trailer keys `tombstoneReset`, `conflicts`, `successes`, and `pendingPatches` are emitted only when non-empty/true.)
+(Optional trailer keys `tombstoneReset`, `conflicts`, `successes`, `pendingPatches`, and `keyEnvelope`/`keyEnvelopeVersion` are emitted only when non-empty/present.)
 
 ---
 
-### 3.2 `op: "verify_auth"` (Pre-Unlock Credential Verification)
+### 3.2 `op: "verify_auth"`, `"get_key_envelope"` & `"update_key_envelope"`
 
-Allows a freshly paired client (e.g., unlocking via `#key=...`) to verify its derived `authcode` against the server without mutating state:
-
-```json
-POST /tid.dly
-{ "tiddlypwa": 1, "op": "verify_auth", "token": "...", "authcode": "..." }
-// Response: HTTP 200 { "ok": true, "hasAuthcode": true } (or 401 EAUTH)
-```
+- **`verify_auth`**: Allows a freshly paired client (e.g., unlocking via `#key=...`) to verify its derived `authcode` against the server without mutating state:
+  ```json
+  POST /tid.dly
+  { "tiddlypwa": 1, "op": "verify_auth", "token": "...", "authcode": "..." }
+  // Response: HTTP 200 { "ok": true, "hasAuthcode": true } (or 401 EAUTH)
+  ```
+- **`get_key_envelope`**: Returns the wiki's current `{ keyEnvelope, keyEnvelopeVersion }` (requires `token` + `authcode`).
+- **`update_key_envelope`**: Atomically updates the v2 DEK/KEK `keyEnvelope` using Optimistic Concurrency Control on `expectedVersion` (requires `token`, `authcode`, `keyEnvelope`, `expectedVersion`; optional `X-Client-Id` / `browserToken` for SSE echo tagging). Returns `200 { ok: true, keyEnvelopeVersion }` on success or `409 { error: "ECONFLICT", keyEnvelope, keyEnvelopeVersion }` if another device rotated concurrently. See [Cryptography & Security](cryptography.md#23-zero-knowledge-in-place-v1---v2-migration--passphrase-rotation).
 
 ---
 

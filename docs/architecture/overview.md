@@ -38,7 +38,7 @@ flowchart TD
 
     subgraph Network ["Transport (HTTPS)"]
         HTTPS_RPC["POST /tid.dly (JSON-RPC)"]
-        SSE_MONITOR["GET /tid.dly?op=monitor (SSE)"]
+        SSE_MONITOR["GET /api/events (SSE)"]
         STATIC_APP["GET /:halftoken/app.html"]
         HEALTHZ["GET /healthz"]
     end
@@ -47,7 +47,7 @@ flowchart TD
         App["TiddlyPWASyncApp (server/app.ts)"]
         ArgonW["Argon2 Worker (server/argon_worker.ts)"]
         Sched["Scheduler Loop (server/scheduler.ts)"]
-        Chan["Deno BroadcastChannel (In-Process Bus)"]
+        SSEHub["SseBroker (server/sse.ts)"]
         SQLiteEngine["SQLiteDatastore (server/sqlite.ts)"]
         DB[("Embedded node:sqlite DB\n(WAL Mode / STRICT)")]
 
@@ -55,7 +55,7 @@ flowchart TD
         App -.->|Admin Auth| ArgonW
         Sched <--> SQLiteEngine
         SQLiteEngine <--> DB
-        App <--> Chan
+        App <--> SSEHub
     end
 
     Adaptor <-->|Push/Pull Deltas| HTTPS_RPC
@@ -117,12 +117,19 @@ Responsible for first-boot orchestration:
 - `PWASaver` intercepts manual save clicks and routes them to the save/export modal. `exports.canSave` aligns with `globalThis.isSecureContext` (with a safe fallback checking `https:`, `localhost`, `127.0.0.1`, and `[::1]` when `isSecureContext` is undefined), enabling saving on all secure and loopback origins.
 - `DummySaver` neutralizes TiddlyWiki's legacy `$:/core/modules/savers/put.js` module, which unhelpfully emits premature `OPTIONS` and `HEAD` network requests during startup.
 
+#### Key Wrapping, 3-Way Merge, Realtime & Push Modules
+
+- **v2 Key Wrapping (`plugins/tiddlypwa/crypto_envelope.js`)**: Implements the DEK/KEK key-wrapping envelope with slot/salt AAD binding, zero-re-encryption passphrase rotation, and Crockford Base32 Recovery Key generation (see [Cryptography & Security](cryptography.md)).
+- **3-Way Auto-Merge & Visual Diff Resolver (`plugins/tiddlypwa/merge_engine.js`, `plugins/tiddlypwa/diff_widget.js`)**: Deterministically merges disjoint fields, `tags` sets, and non-overlapping text hunks against an encrypted IndexedDB ancestor snapshot (`baseEnc`), escalating collisions to `<$tiddlypwa-conflict-resolver>` (see [Conflict Resolution](conflict-resolution.md)).
+- **Realtime SSE & Multi-Tab Coordination (`plugins/tiddlypwa/tab_coord.js`)**: Coordinates `navigator.locks` SSE leader election and sync serialization, sanitized `BroadcastChannel` tab updates, and header-authenticated `GET /api/events` streaming (see [Sync Protocol & Realtime](sync-protocol.md)).
+- **Actionable Push & Visual Rule Builder (`plugins/tiddlypwa/push_actions.js`, `plugins/tiddlypwa/push_rule_widget.js`)**: Normalizes `Open`, `Snooze`, and `Dismiss` notification actions for `sw.js` and renders the `<$tiddlypwa-push-rules>` `$:/tags/NotificationRule` builder with live next-5 dry-run previews (see [Web Push Notifications](push-notifications.md)).
+
 #### `sw.js` (Service Worker)
 
 - Employs a **Stale-While-Revalidate (SWR)** caching strategy for same-origin `GET` requests (excluding `/tid.dly` and `/bootstrap.json`).
 - Isolates CacheStorage per registration scope using `tiddlypwa:v2:${SCOPE_PATH}` (derived from `self.registration.scope` pathname). Multiple wikis hosted on the same origin under different paths never share or overwrite each other's cached `app.html`. On `activate`, legacy `'tiddlypwa'` and superseded caches for the same scope are pruned.
 - Revalidates in the background using conditional `If-None-Match` requests (short-circuiting on `304 Not Modified`) and a body-less header clone to avoid double-buffering multi-megabyte HTML in memory; if the server serves a newer ETag, broadcasts `{ op: 'refresh' }` to client tabs.
-- Handles incoming RFC 8291 Web Push events (decrypting client-encrypted Tier 2/3 envelopes via `pushKey` in `tiddlypwa-push:<scopePathname>`) and `notificationclick` routing.
+- Handles incoming RFC 8291 Web Push events (decrypting client-encrypted Tier 2/3 envelopes via `pushKey` in `tiddlypwa-push:<scopePathname>`) and actionable `notificationclick` intents (`Open`, `Snooze`, `Dismiss`).
 
 #### Web App Manifest Generator (`plugins/web-app-manifest/main.js`)
 
@@ -133,22 +140,22 @@ Responsible for first-boot orchestration:
 
 ### 3.2 Server Components
 
-#### `TiddlyPWASyncApp` (`server/app.ts`)
+#### `TiddlyPWASyncApp` (`server/app.ts`) & `SseBroker` (`server/sse.ts`)
 
 The unified HTTP request handler:
 
 - Implements route decorators (`@route`, `@adminAuth`, `@getWiki`) over web-standard `Request` and `Response`.
-- Handles JSON-RPC operations at `/tid.dly` (`sync`, `verify_auth`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_info`, `push_subscribe`, `push_unsubscribe`, `push_test`, `sync_schedules`, `sync_watchers`, `list_watchers`, `run_watcher`) and liveness checks at `GET /healthz`.
+- Handles JSON-RPC operations at `/tid.dly` (`sync`, `verify_auth`, `get_key_envelope`, `update_key_envelope`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_info`, `push_subscribe`, `push_unsubscribe`, `push_test`, `sync_schedules`, `sync_watchers`, `list_watchers`, `run_watcher`) and liveness checks at `GET /healthz`.
 - Isolates admin password Argon2 verification inside a zero-permission Deno Worker (`server/argon_worker.ts`) with a 5-second timeout and concurrency cap (`ADMIN_VERIFY_MAX_INFLIGHT = 4`), paired with per-IP and global admin auth failure rate limiting (honoring proxy headers only when `TRUST_PROXY=true`).
 - Locks down `op: "uploadapp"` by default (`403 EFORBIDDEN`) unless `ALLOW_CUSTOM_APP_UPLOAD=true`.
-- Streams real-time Server-Sent Events (SSE) at `GET /tid.dly?op=monitor` with 25-second keepalive pings and clean teardown on `shutdown()`.
+- Streams header-authenticated, zero-knowledge Server-Sent Events (SSE) at `GET <basePath>/api/events` via `SseBroker` (`server/sse.ts`) with 25-second keepalive pings, per-wiki/global connection caps (`MAX_SSE_PER_WIKI`, `MAX_SSE_TOTAL`), and clean teardown on `shutdown()` (retaining legacy `GET /tid.dly?op=monitor` for backward compatibility).
 - Serves static wiki bundles at `/:halftoken/:filename` using native `node:zlib` Brotli compression/decompression (quality 8, 50 MiB decompression cap) with pass-through when the client advertises `Accept-Encoding: br`.
 - Streams large sync deltas via keyset-paginated (`tiddlersChangedPage`, `PAGE_SIZE = 16`) chunked JSON (`streamsponse`) without buffering entire wikis in server RAM.
 
 #### `SQLiteDatastore` (`server/sqlite.ts`)
 
 - Built on Deno's native `node:sqlite` (`DatabaseSync` and `StatementSync`), requiring no external SQLite driver.
-- Configures file-backed databases with `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;` and all databases with `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;` (`user_version = 5`).
+- Configures file-backed databases with `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;` and all databases with `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;` (`user_version = 6`).
 - Wraps multi-row write operations in `BEGIN IMMEDIATE` transactions (with nested `SAVEPOINT` support) to prevent lock-upgrade deadlocks under concurrent writers.
 - Enforces multi-tenant data isolation by composite primary keys `(token, thash)` on `tiddlers` and `(token, name)` on `wikifiles`.
 - Executes atomic Optimistic Concurrency Control (OCC) upserts:
@@ -166,10 +173,11 @@ The unified HTTP request handler:
   ```
   (Legacy clients omitting `baseMtime` fall back to `WHERE mtime < :clientMtime` with `clientMtime` clamped to `now + 60s`.)
 
-#### Scheduler, Watchers & CLI Runners (`server/scheduler.ts`, `server/watcher_runner.ts`, `server/run.ts`, `server/hash-admin-password.ts`)
+#### Scheduler, Watchers & CLI Runners (`server/scheduler.ts`, `server/watcher_runner.ts`, `server/cli_ops.ts`, `server/run.ts`, `server/hash-admin-password.ts`)
 
 - `scheduler.ts`: Runs a non-overlapping background loop (default every 30s, configurable via `SCHEDULER_INTERVAL_MS`) that dispatches due `scheduled_notifications`, evaluates cron-matched `watcher_modules`, and executes daily maintenance (pruning tombstones older than 90 days, pruning old/excess pending patches, cleaning orphaned file blobs, and running `PRAGMA wal_checkpoint(PASSIVE)`).
 - `watcher_runner.ts`: Executes Ed25519-signed watcher modules inside a concurrency-capped (`MAX_CONCURRENT_WATCHERS = 2`) pool of zero-permission Deno Workers with SSRF-guarded `host.fetch`.
+- `cli_ops.ts`: Implements built-in SQLite operational subcommands (`backup`, `verify`, `gc`, `restore`) dispatched by `server/run.ts` and `docker-entrypoint.sh`.
 - `run.ts`: Bootstraps the application over TCP (`--port`, `--host`) or Unix domain sockets (`--socket`), parsing CLI flags and environment variables via `@std/dotenv` and `@std/cli/parse-args`. Handles `SIGTERM`/`SIGINT` gracefully by stopping the scheduler, aborting active SSE streams (`app.shutdown()`), draining in-flight HTTP requests (up to 5s), running `PRAGMA wal_checkpoint(TRUNCATE)` via `checkpointAndClose()`, and removing any Unix socket file.
 - `hash-admin-password.ts`: Interactive CLI utility prompting for an administrative secret and generating Base64URL Argon2 salt and hash strings for production configuration.
 
@@ -233,8 +241,8 @@ stateDiagram-v2
    - If the network is unreachable, `backgroundSync()` fails gracefully, leaving local timestamps and dirty state intact.
    - Once the browser fires an `online` event or visibility returns (`visibilitychange`), `backgroundSync()` triggers automatically and synchronizes accumulated deltas; `pagehide` / `visibilitychange` (`hidden`) also flushes pending local syncs.
 3. **Multi-Tab Safety**:
-   - `BroadcastChannel("tiddlypwa-changes:<path>")` keeps multiple open browser tabs synchronized locally in real time.
-   - `navigator.locks.request("tiddlypwa:<path>")` serializes remote sync network executions so concurrent tabs never cause race conditions against the server.
+   - `TabCoordinator` (`plugins/tiddlypwa/tab_coord.js`) uses `BroadcastChannel("tiddlypwa:<wikiId>")` (alongside auxiliary `tiddlypwa-changes:<path>`, `tiddlypwa-servers:<path>`, and `tiddlypwa-session:<path>` channels) to keep multiple open browser tabs synchronized locally in real time without ever broadcasting key material.
+   - `navigator.locks` elects a single SSE leader (`tiddlypwa-leader:<wikiId>`) and serializes remote sync executions (`tiddlypwa-sync:<wikiId>`) so concurrent tabs never open duplicate streams or race against the server.
 
 ---
 
@@ -242,7 +250,7 @@ stateDiagram-v2
 
 TiddlyPWA includes a deterministic synthetic scale seeder and benchmark harness runnable via `deno task bench:scale`:
 
-- **Reproducible Profiles**: Uses a deterministic seeded PRNG to generate encrypted SQLite fixtures compatible with `pwa.db` (v1/v2 key envelopes, AES-GCM metadata + `sbiv`/`sbct` bodies, HMAC-SHA-256 `thash`):
+- **Reproducible Profiles**: Uses a deterministic seeded PRNG to generate encrypted SQLite fixtures compatible with TiddlyPWA's SQLite schema (v1/v2 key envelopes, AES-GCM metadata + `sbiv`/`sbct` bodies, HMAC-SHA-256 `thash`):
   - `--profile ci-fast`: ~500 text tiddlers + 20 binary blobs (fast CI sanity check).
   - `--profile text-heavy`: 10,000 text tiddlers.
   - `--profile media-heavy`: 2,000 text tiddlers + 150 binary blobs (~50-100 MiB total).

@@ -25,19 +25,25 @@ deno fmt --check --ignore='**/*.css' plugins server scripts tiddlers
 # Run Deno linter (with no-explicit-any enforced across server/, scripts/, and plugins/)
 deno task lint
 
-# Type-check server/ and scripts/ TypeScript modules
+# Type-check server/, scripts/, and plugin test TypeScript modules
 deno task check
 ```
 
 ### 1.2 Unit & Integration Test Suite
 
-Run all Deno unit and integration tests across `server/` and `plugins/` (testing delta sync, OCC conflict simulation, `node:sqlite` WAL/migrations, Web Push RFC 8291/8292, sandboxed watchers, scheduler, biometric crypto, encoding, and Service Worker behavior):
+Run all Deno unit and integration tests across `server/`, `plugins/`, and `scripts/` (testing delta sync, 3-way auto-merge, OCC conflict simulation, `node:sqlite` WAL/migrations, SQLite ops CLI, offline decryptor, SSE broker, Web Push RFC 8291/8292, sandboxed watchers, scheduler, biometric crypto, v2 key wrapping, blob cache, encoding, and Service Worker behavior):
 
 ```shell
 deno task test
 ```
 
-(`deno test -A server/ plugins/`)
+(`deno test -A server/ plugins/ scripts/`)
+
+Additional developer CLI tasks defined in [`deno.json`](../../deno.json):
+
+- **`deno task bench:scale`**: Run deterministic scale benchmarks (`ci-fast`, `text-heavy`, `media-heavy`, optional `--browser`; see [System Overview](overview.md#6-scale-benchmarking--performance-verification-scriptsbench_scalets)).
+- **`deno task test:watcher`**: Test `module-type: pwa-watcher` scripts offline inside the production zero-permission Deno Worker sandbox (see [Web Push Notifications](push-notifications.md#36-testing--debugging-watchers)).
+- **`deno task decrypt-backup`**: Zero-network offline SQLite backup decryptor (see [Section 6.2](#62-offline-emergency-decryptor-deno-task-decrypt-backup)).
 
 ### 1.3 Playwright E2E Test Suite (`e2e/`)
 
@@ -480,3 +486,39 @@ TIDDLYPWA_RECOVERY_KEY='XXXX-XXXX-...' deno task decrypt-backup \
   --out ./exported-tiddlers \
   --include-deleted
 ```
+
+---
+
+## 7. Upgrading from v0.4.x to v0.5.0
+
+TiddlyPWA v0.5.0 is fully backward-compatible with v0.4.x databases and v1 encrypted wikis. Follow this checklist for a zero-downtime-safe upgrade:
+
+1. **Take a Verified Live Backup First**:
+   Before pulling the new image or binary, take a consistent SQLite snapshot and verify its integrity:
+   ```shell
+   # Docker (live online backup while the v0.4.x container is still running, or after stopping it)
+   docker run --rm -v tiddly_data:/data -v "$(pwd)/backups:/backups" \
+     ghcr.io/mblackman/tiddlypwa:0.5.0 backup --db /data/pwa.db --out /backups/pre-v0.5.0.db
+   docker run --rm -v "$(pwd)/backups:/backups:ro" \
+     ghcr.io/mblackman/tiddlypwa:0.5.0 verify --db /backups/pre-v0.5.0.db
+   ```
+   (For non-Docker deployments, run `deno run --allow-read --allow-write --allow-env server/run.ts backup --db .data/tiddly.db --out ./backups/pre-v0.5.0.db` followed by `verify`.)
+
+2. **Automatic SQLite Schema Migration (`v5 -> v6`)**:
+   On first startup, `SQLiteDatastore` automatically migrates `PRAGMA user_version` from `5` to `6` inside a transaction, adding nullable `wikis.key_envelope` and `wikis.key_envelope_version` (default `0`). Existing v1 wikis require no manual SQL steps and continue syncing without interruption.
+
+3. **Custom App Wikis (Re-Upload or Reset to Default)**:
+   - Wikis that rely on the server's built-in `server/default_app/` receive the v0.5.0 client (3-way auto-merge, visual conflict diff, lazy binary hydration, SSE `/api/events`, v2 key wrapping, actionable push) automatically after the Service Worker revalidates.
+   - Wikis that previously uploaded a custom `app.html` / `sw.js` (`wikifiles` overrides) will keep serving their older bundle until you either revert them to the server default via the Admin UI (`resetapp` / `resetallapps`) or rebuild and re-upload a v0.5.0 bundle (requires `ALLOW_CUSTOM_APP_UPLOAD=true`).
+
+4. **Reverse-Proxy SSE Timeouts & Buffering (`GET <basePath>/api/events`)**:
+   v0.5.0 clients connect to `GET <basePath>/api/events` for zero-knowledge real-time sync instead of `/tid.dly?op=monitor`. Update your reverse proxy (see [Section 5](#5-reverse-proxy-configuration-nginx-caddy--traefik)) so `/api/events`:
+   - Disables response buffering and gzip/compression (`proxy_buffering off; proxy_cache off; gzip off;` in Nginx, `flush_interval -1` in Caddy, `responseForwarding.flushInterval: '-1'` in Traefik).
+   - Allows long-lived connections (`proxy_read_timeout 86400s; proxy_send_timeout 86400s;` in Nginx) so idle streams stay open across 25-second keepalives.
+   - Optionally tune `MAX_SSE_PER_WIKI` (default `16`) and `MAX_SSE_TOTAL` (default `512`) if hosting many concurrent devices.
+
+5. **Optional In-Place v1 -> v2 Key-Envelope Upgrade**:
+   Upgrading from v1 direct Argon2id derivation to the v2 DEK/KEK key-wrapping envelope is optional and performs **zero tiddler re-encryption**:
+   - Open your wiki -> `$:/ControlPanel` -> **Storage and Sync** -> **Password Protection** (`config-crypto.tid`).
+   - Use **Rotate Passphrase** (or **Generate Recovery Key**) to wrap your existing 32-byte DEK in a v2 envelope and commit it atomically via `update_key_envelope`.
+   - If you generate a Crockford Base32 **Recovery Key**, print or store it offline in a secure vault (never alongside your SQLite backup); it can unlock both the live wiki and offline backups via `deno task decrypt-backup --recovery-key`.

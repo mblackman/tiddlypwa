@@ -40,10 +40,12 @@ You have remembered the password on this device/browser. <$button message="tiddl
 If you do not want to type the password here every time, you can <$button message="tiddlypwa-remember">remember it</$button>, but be warned:
 this would leave the contents of this wiki unprotected on this device/browser, and it would be possible to access them from any web page hosted on this
 [[origin|https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy]] (<code>{{$:/status/TiddlyPWAOrigin}}</code>).
+For stronger security on supported devices, enable ''Biometric Unlock (Touch ID / Face ID)'' in ''Password Protection'' instead.
 </$reveal>
 
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-You already have a sync server configured, so your changes are automatically synchronized between local storage and the server when you are online. Enjoy!
+You already have a sync server configured, so your changes are automatically synchronized between local storage and the server when you are online.
+Real-time SSE notifications keep open devices and multiple browser tabs updated automatically. Enjoy!
 <$reveal type="match" state="$:/status/TiddlyPWAWasLocalOnly" text="yes">
 Now, it is also recommended to store the app wiki on it as well and load it from there.
 That way, you could easily install plugins/themes, and setting it up on new devices would be easier. Use the
@@ -61,8 +63,53 @@ configure a sync server in the control panel
 </$button>.
 </$reveal>
 
-Do make backups of your content, especially since TiddlyPWA is still beta quality software!
-You can use the {{$:/core/ui/Buttons/export-page}} feature (which does not provide encryption), but you can also use
+!! Key Features & Recommended Setup
+
+All TiddlyPWA settings live under ''$:/ControlPanel'' -> ''Storage and Sync'':
+
+* ''Generate a Recovery Key & manage encryption'': Open
+<$button class="tc-btn-invisible tc-tiddlylink">
+<$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-crypto"/>
+<$action-navigate $to="$:/ControlPanel"/>
+Password Protection
+</$button>
+to generate a one-time Recovery Key kit (copy or print it and store it offline) so you can click ''Use Recovery Key'' on the unlock screen if you ever forget your master passphrase. You can also rotate your master passphrase here without re-encrypting your wiki (legacy v1 wikis upgrade seamlessly to v2 wrapped-key envelopes).
+* ''Real-time sync & multi-tab coordination'': In
+<$button class="tc-btn-invisible tc-tiddlylink">
+<$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-sync"/>
+<$action-navigate $to="$:/ControlPanel"/>
+Synchronization
+</$button>,
+keep ''Enable real-time sync notifications (SSE)'' checked for instant cross-device updates. If you open this wiki in multiple browser tabs, one tab automatically acts as the sync leader while follower tabs stay updated in real time.
+* ''Automatic 3-way merge & conflict resolution'': Concurrent edits to different fields or non-overlapping text lines merge automatically on sync. If overlapping changes conflict, click ''Review Conflicts'' in the warning banner or open
+<$button class="tc-btn-invisible tc-tiddlylink">
+<$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-conflicts"/>
+<$action-navigate $to="$:/ControlPanel"/>
+Conflicts
+</$button>
+to inspect Unified / Side-by-Side diffs, pick conflicting fields, edit the merged text, and save.
+* ''Storage telemetry & lazy binary attachments'': Open
+<$button class="tc-btn-invisible tc-tiddlylink">
+<$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-storage"/>
+<$action-navigate $to="$:/ControlPanel"/>
+Browser Storage
+</$button>
+to check browser quota usage, inspect your Top 10 Largest Tiddlers, configure lazy binary blob hydration (keeps attachments above the KiB threshold on disk until opened), or clear the in-memory blob cache.
+* ''Actionable Web Push & due-date rules'': Open
+<$button class="tc-btn-invisible tc-tiddlylink">
+<$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-push"/>
+<$action-navigate $to="$:/ControlPanel"/>
+Push Notifications
+</$button>
+to enable background alerts with Open, Snooze, and Dismiss actions, build `$:/tags/NotificationRule` reminders visually with a live dry-run preview, and check Push Diagnostics.
+
+Do make backups of your content!
+You can use the {{$:/core/ui/Buttons/export-page}} feature (which does not provide encryption), or use
 the "{{$:/plugins/mblackman/tiddlypwa/save-dialog-export!!caption}}" tab in the {{$:/core/ui/Buttons/save-wiki}} menu to export the wiki as a traditional single-file TiddlyWiki
 (with encryption if you want).
 
