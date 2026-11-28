@@ -1,5 +1,5 @@
 import { Datastore } from './data.d.ts';
-import { broadcastWikiPush, VapidKeys } from './webpush.ts';
+import { broadcastWikiPush, validateAndPrepareWebPushPayload, VapidKeys } from './webpush.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import {
 	computeCodeHash,
@@ -174,7 +174,8 @@ export async function tickScheduledNotifications(
 		}
 		if (payload) {
 			try {
-				const res = await broadcastWikiPush(db, row.token, payload, vapidKeys, {
+				const prepared = validateAndPrepareWebPushPayload(payload);
+				const res = await broadcastWikiPush(db, row.token, prepared.payloadStr, vapidKeys, {
 					targetEndpoint: row.target_endpoint ?? null,
 					subject: options?.subject,
 					fetchFn: options?.fetchFn,

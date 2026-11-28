@@ -4,6 +4,7 @@
 		"build:default-app": "deno run -A scripts/build_default_app.ts",
 		"build:all": "deno task build && deno task build:default-app",
 		"test": "deno test -A server/ plugins/ scripts/",
+		"test:watcher": "deno run -A scripts/test_watcher.ts",
 		"bench:scale": "deno run -A scripts/bench_scale.ts",
 		"decrypt-backup": "deno run --allow-read --allow-write --allow-env scripts/decrypt_backup.ts",
 		"test:e2e": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts",

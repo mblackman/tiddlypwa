@@ -203,6 +203,22 @@ export async function evaluate(_items, host) {
 
 ### 3.6 Testing & Debugging Watchers
 
+- **Local CLI Test Harness (`deno task test:watcher`)**: Author and debug `module-type: pwa-watcher` modules offline without a running sync server or push subscription. The CLI runs your watcher through the exact same zero-permission `runSandboxedWatcher` isolate (`server/watcher_runner.ts`) used in production:
+  ```bash
+  deno task test:watcher \
+    --watcher scripts/fixtures/sample-watcher.js \
+    --fixtures path/to/tiddlers.json \
+    --now 2026-10-25T09:00:00Z \
+    --json
+  ```
+  - `--watcher <path>` / `-w <path>` (required): Path to a watcher JavaScript ES module file (`.js`) or a `.tid` tiddler file (headers such as `allowed-hosts` are extracted automatically).
+  - `--fixtures <tiddlers.json>` / `-f <tiddlers.json>` (optional): Path to a JSON array of `{ title, fields }` objects or flat TiddlyWiki tiddler JSON objects normalized into `WatchedItem[]`.
+  - `--now <ISO>` (optional): Deterministic ISO-8601 timestamp passed as `nowMs` and seeded into `host.getState('now')` for evaluating due-date or threshold logic.
+  - `--allowed-hosts <csv>` (optional): Comma-separated list of allowed outbound hostnames (overrides or supplements `.tid` headers).
+  - `--timeout <ms>` (optional): Execution timeout in milliseconds (defaults to the production sandbox timeout).
+  - `--json` (optional): Emit machine-readable JSON (`{ ok, watcherPath, fixturesPath, allowedHosts, now, durationMs, itemCount, resultCount, notifications, stagedPatches, nextState, results, error, sandboxViolation }`).
+  - Exit codes: `0` on success, `1` on runtime error or sandbox violation (e.g., attempting `Deno.readTextFile`, `Deno.env.get`, direct `fetch`, disallowed `host.fetch`, or infinite loops), and `2` on missing `--watcher`.
+  - See `scripts/fixtures/sample-watcher.js` for a deterministic offline reference watcher evaluating `due-date`/`due` and numeric `threshold` vs `current-value`/`value` fields with `host.getState`/`host.setState` and actionable notification output.
 - **Control Panel**: Open `$:/ControlPanel` -> **Storage and Sync** -> **Push Notifications**. Under **Registered Server Watchers**, click **Run Now** next to any watcher to execute it immediately on the server (ignoring its cron schedule) and view `lastRunAt` or `lastError`.
 - **Wikitext Button**: Trigger a watcher from anywhere in your wiki using `<$action-sendmessage>`:
   ```tid
@@ -262,7 +278,16 @@ TiddlyPWA automatically parses any of the following formats in your tiddler's `d
    - `offset-minutes`: `-15`
    - `title-template`: `Task Due Soon: {{!!title}}`
    - `body-template`: `{{!!caption}} (Due {{!!due}})`
+
 2. Any tiddler tagged `Task` with a `due` field set in the future (within the next 30 days) is automatically encrypted and scheduled on the server. When you add the `Done` tag or delete the tiddler, the scheduled notification is automatically cancelled.
+
+### 4.4 Visual Rule Builder, Live Dry-Run Preview & Push Diagnostics
+
+You do not need to author `$:/tags/NotificationRule` tiddlers by hand. Open `$:/ControlPanel` -> **Storage and Sync** -> **Push Notifications** (or open `$:/plugins/mblackman/tiddlypwa/config-push` directly) to use the built-in `<$tiddlypwa-push-rules>` widget (`plugins/tiddlypwa/push_rule_widget.js`):
+
+- **Visual Rule Builder**: Guided form for configuring the rule title/ID, TiddlyWiki filter expression (default `[tag[Task]!tag[Done]has[due]]`), `date-field` (default `due`), `default-time` (`09:00`), `offset-minutes` lead time, `title-template`, `body-template`, and an optional toggle to attach standard actionable notification buttons (`Open` and `Snooze`). Saving writes a standard `$:/tags/NotificationRule` tiddler into `$tw.wiki` (preserving client-side zero-knowledge encryption on sync). Existing rules are listed with inline edit, enable/disable, and delete controls.
+- **Live Dry-Run Next-5 Preview**: As you edit any field, `evaluateRuleDryRun()` evaluates the filter and date fields against the current `$tw.wiki` store and displays up to the next 5 upcoming trigger timestamps in chronological order alongside their rendered title and body previews, plus inline validation feedback for malformed filters or unparseable date values.
+- **Push Diagnostics Panel**: Displays live browser push readiness, including Service Worker registration/controller state, PushManager/VAPID support, `Notification.permission` state, active subscription status, and a **Send Test Notification** action. The visual rule builder and diagnostics panel remain accessible even before a remote sync server is configured so rules can be authored and previewed locally.
 
 ---
 
@@ -356,13 +381,25 @@ $tw.hooks.addHook('th-pwa-notification-action', function (event) {
 });
 ```
 
+### 5.3 Actionable Notification Buttons & Service Worker Lifecycle (`plugins/tiddlypwa/push_actions.js`, `sw.js`)
+
+TiddlyPWA provides first-class actionable notification buttons (`open`, `snooze`, `dismiss`) backed by shared normalization helpers in `plugins/tiddlypwa/push_actions.js` and handled inside `plugins/tiddlypwa/sw.js`:
+
+- **`buildNotificationOptions(payload)`**: Normalizes decrypted or plaintext Web Push payloads into `ServiceWorkerRegistration.showNotification` options with optional `actions` (`open`, `snooze`, `dismiss`) while preserving `navigateTo`, `tiddlerTitle`, `openUrl`, `clickAction`, `snoozeMinutes`, and `actionPatches`.
+- **`resolveNotificationClick({ action, data })`**: Maps a `notificationclick` event to a structured intent:
+  - **`open` (or default body click)**: Returns `{ intent: 'open-tiddler', tiddlerTitle, navigateTo }`. The Service Worker focuses an existing wiki client window (or opens the clean cached app URL) and sends a `postMessage` (`{ op: 'push-click', intent: 'open-tiddler', tiddlerTitle, navigateTo, clickEvent }`). Secrets and tiddler titles are never placed in URL hashes or query strings.
+  - **`snooze`**: Returns `{ intent: 'snooze', tiddlerTitle, snoozeMinutes }` (defaulting to `DEFAULT_SNOOZE_MINUTES = 60` unless `snoozeMinutes` is specified in `data`). The Service Worker posts `{ op: 'push-snooze', intent: 'snooze', message: 'tm-pwa-schedule-notification', snoozeMinutes, triggerAt, tiddlerTitle, navigateTo, snoozeEvent }` to an active wiki client without focusing or opening a window, or persists to IndexedDB (`pendingSnoozes`) and displays a snooze confirmation notification when no client window is open.
+  - **`dismiss`**: Returns `{ intent: 'dismiss' }`. The Service Worker closes the notification cleanly without focusing or opening any browser tab (`clients.openWindow` is never called) and without queuing pending clicks.
+  - External URLs (`openUrl`) and custom `actionPatches` remain supported alongside the built-in actions.
+
 ---
 
-## 6. Security, SSRF & Scheduler Fan-Out Safeguards
+## 6. Security, SSRF, Payload Limits & Scheduler Fan-Out Safeguards
 
-1. **VAPID & RFC 8291 Web Push (`server/webpush.ts`)**:
+1. **VAPID & RFC 8291 Web Push (`server/webpush.ts`, `server/scheduler.ts`)**:
    - On first start, the server generates an ECDSA P-256 VAPID keypair and stores it in SQLite (`server_config`).
    - All push payloads are encrypted per subscription using ECDH P-256 + HKDF-SHA-256 + AES-128-GCM (`aes128gcm` content encoding, RFC 8291).
+   - **RFC 8291 4 KiB Payload Limit**: Web Push services enforce `MAX_WEBPUSH_ENCRYPTED_BYTES = 4096`. Accounting for the 86-byte `aes128gcm` header, 1-byte padding delimiter, and 16-byte AES-GCM authentication tag (`RFC8291_AES128GCM_OVERHEAD_BYTES = 103`), plaintext envelopes must fit within `MAX_WEBPUSH_PLAINTEXT_BYTES = 3993` bytes. `validateAndPrepareWebPushPayload()` in `server/webpush.ts` (also enforced in `encryptWebPushPayload`, `sendWebPushNotification`, and `tickScheduledNotifications`) validates payload budgets before encryption, safely truncating oversized plaintext `body` text at UTF-8 boundaries or throwing a clear validation error for oversized opaque encrypted blobs instead of failing silently at the push service.
    - Both subscription registration (`push_subscribe`) and delivery (`sendWebPushNotification`) validate push endpoint URLs via `validatePublicEndpointUrl()` (HTTPS only, no credentials, blocks `localhost`/`.local`/`.internal`, loopback, RFC 1918, CGNAT `100.64.0.0/10`, link-local/cloud metadata `169.254.0.0/16`, IPv6 ULA/link-local/mapped-v4, with `redirect: 'manual'` and a 10-second timeout).
    - Stale subscriptions (`404 Not Found` / `410 Gone`) are pruned automatically.
 2. **Client-Side Zero-Knowledge Encryption for Tiers 2 & 3**:

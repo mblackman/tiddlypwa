@@ -49,6 +49,242 @@ export type VapidKeys = {
 	jwk: JsonWebKey;
 };
 
+/** RFC 8291 maximum Web Push encrypted message size in bytes (4 KiB). */
+export const MAX_WEBPUSH_ENCRYPTED_BYTES = 4096;
+
+/**
+ * RFC 8291 / RFC 8188 aes128gcm framing overhead:
+ * 86-byte header + 1-byte final record delimiter (0x02) + 16-byte AES-GCM tag.
+ */
+export const RFC8291_AES128GCM_OVERHEAD_BYTES = 86 + 1 + 16;
+
+/** Maximum UTF-8 plaintext byte budget that fits within the 4096-byte RFC 8291 limit. */
+export const MAX_WEBPUSH_PLAINTEXT_BYTES = MAX_WEBPUSH_ENCRYPTED_BYTES - RFC8291_AES128GCM_OVERHEAD_BYTES;
+
+export type PushNotificationAction = {
+	action: string;
+	title: string;
+	icon?: string;
+};
+
+const DEFAULT_PUSH_ACTION_SPECS: Record<string, PushNotificationAction> = {
+	open: { action: 'open', title: 'Open Tiddler' },
+	snooze: { action: 'snooze', title: 'Snooze' },
+	dismiss: { action: 'dismiss', title: 'Dismiss' },
+};
+
+const MAX_PUSH_ACTIONS = 4;
+const MIN_SNOOZE_MINUTES = 1;
+const MAX_SNOOZE_MINUTES = 10080;
+
+/**
+ * Validates and normalizes optional notification actions for Web Push payloads.
+ */
+export function sanitizePushActions(rawActions: unknown): PushNotificationAction[] | undefined {
+	if (rawActions === undefined || rawActions === null) return undefined;
+	if (rawActions === true || rawActions === 'default') {
+		return [
+			{ ...DEFAULT_PUSH_ACTION_SPECS.open },
+			{ ...DEFAULT_PUSH_ACTION_SPECS.snooze },
+			{ ...DEFAULT_PUSH_ACTION_SPECS.dismiss },
+		];
+	}
+	if (!Array.isArray(rawActions)) return undefined;
+	const out: PushNotificationAction[] = [];
+	const seen = new Set<string>();
+	for (const item of rawActions) {
+		if (out.length >= MAX_PUSH_ACTIONS) break;
+		if (typeof item === 'string') {
+			const preset = DEFAULT_PUSH_ACTION_SPECS[item.trim().toLowerCase()];
+			if (preset && !seen.has(preset.action)) {
+				seen.add(preset.action);
+				out.push({ ...preset });
+			}
+			continue;
+		}
+		if (item && typeof item === 'object') {
+			const rec = item as Record<string, unknown>;
+			const actionId = typeof rec.action === 'string' ? rec.action.trim() : '';
+			if (!actionId || seen.has(actionId)) continue;
+			const preset = DEFAULT_PUSH_ACTION_SPECS[actionId];
+			const title = (typeof rec.title === 'string' ? rec.title.trim() : '') || preset?.title || '';
+			if (!title) continue;
+			seen.add(actionId);
+			const normalized: PushNotificationAction = { action: actionId, title };
+			if (typeof rec.icon === 'string' && rec.icon.trim().length > 0) {
+				normalized.icon = rec.icon.trim();
+			}
+			out.push(normalized);
+		}
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function normalizeSnoozeMinutesValue(value: unknown): number | undefined {
+	if (value === undefined || value === null || value === '') return undefined;
+	const num = typeof value === 'number' ? value : Number(value);
+	if (!Number.isFinite(num) || num <= 0) return undefined;
+	return Math.min(MAX_SNOOZE_MINUTES, Math.max(MIN_SNOOZE_MINUTES, Math.round(num)));
+}
+
+function truncateUtf8ToBytes(input: string, maxBytes: number): string {
+	if (maxBytes <= 0) return '';
+	if (utfenc.encode(input).byteLength <= maxBytes) return input;
+	const ellipsis = '...';
+	const targetBytes = maxBytes >= 6 ? maxBytes - ellipsis.length : maxBytes;
+	let out = '';
+	let used = 0;
+	for (const ch of input) {
+		const chBytes = utfenc.encode(ch).byteLength;
+		if (used + chBytes > targetBytes) break;
+		out += ch;
+		used += chBytes;
+	}
+	return maxBytes >= 6 ? out + ellipsis : out;
+}
+
+function normalizePlainNotificationObject(rawNotif: Record<string, unknown>): Record<string, unknown> {
+	const notif: Record<string, unknown> = { ...rawNotif };
+	const rawData = notif.data && typeof notif.data === 'object' ? { ...(notif.data as Record<string, unknown>) } : {};
+
+	const sanitizedActions = sanitizePushActions(notif.actions);
+	if (sanitizedActions !== undefined) {
+		notif.actions = sanitizedActions;
+	} else if (notif.actions !== undefined && !Array.isArray(notif.actions)) {
+		delete notif.actions;
+	}
+
+	const rawTiddlerTitle = typeof notif.tiddlerTitle === 'string'
+		? notif.tiddlerTitle.trim()
+		: (typeof rawData.tiddlerTitle === 'string' ? rawData.tiddlerTitle.trim() : '');
+	if (rawTiddlerTitle) {
+		notif.tiddlerTitle = rawTiddlerTitle;
+		rawData.tiddlerTitle = rawTiddlerTitle;
+	} else {
+		delete notif.tiddlerTitle;
+		delete rawData.tiddlerTitle;
+	}
+
+	const rawSnooze = notif.snoozeMinutes !== undefined ? notif.snoozeMinutes : rawData.snoozeMinutes;
+	const snoozeMinutes = normalizeSnoozeMinutesValue(rawSnooze);
+	if (snoozeMinutes !== undefined) {
+		notif.snoozeMinutes = snoozeMinutes;
+		rawData.snoozeMinutes = snoozeMinutes;
+	} else {
+		delete notif.snoozeMinutes;
+		delete rawData.snoozeMinutes;
+	}
+
+	if (Object.keys(rawData).length > 0) {
+		notif.data = rawData;
+	}
+	return notif;
+}
+
+/**
+ * Validates and prepares a Web Push payload against the RFC 8291 4096-byte encrypted budget
+ * (3993 bytes max UTF-8 plaintext after 103 bytes of aes128gcm overhead).
+ * - Plain payloads normalize optional `actions`, `tiddlerTitle`, and `snoozeMinutes` fields,
+ *   and cleanly truncate `body` (or drop non-essential presentation fields) if oversized.
+ * - Encrypted envelopes and raw strings cannot be mutated safely and throw a clear error if oversized.
+ */
+export function validateAndPrepareWebPushPayload(
+	payload: Record<string, unknown> | string,
+): { payloadStr: string; byteLength: number; truncated: boolean } {
+	if (typeof payload === 'string') {
+		const byteLength = utfenc.encode(payload).byteLength;
+		if (byteLength > MAX_WEBPUSH_PLAINTEXT_BYTES) {
+			throw new Error(
+				`Web Push payload exceeds RFC 8291 limit (${byteLength} > ${MAX_WEBPUSH_PLAINTEXT_BYTES} plaintext bytes)`,
+			);
+		}
+		return { payloadStr: payload, byteLength, truncated: false };
+	}
+
+	if (payload.mode === 'encrypted') {
+		const payloadStr = JSON.stringify(payload);
+		const byteLength = utfenc.encode(payloadStr).byteLength;
+		if (byteLength > MAX_WEBPUSH_PLAINTEXT_BYTES) {
+			throw new Error(
+				`Encrypted Web Push payload exceeds RFC 8291 4096-byte limit (${byteLength} > ${MAX_WEBPUSH_PLAINTEXT_BYTES} plaintext bytes)`,
+			);
+		}
+		return { payloadStr, byteLength, truncated: false };
+	}
+
+	const isWrappedPlain = payload.mode === 'plain' && payload.notification && typeof payload.notification === 'object';
+	const working: Record<string, unknown> = isWrappedPlain
+		? { ...payload, notification: normalizePlainNotificationObject(payload.notification as Record<string, unknown>) }
+		: normalizePlainNotificationObject(payload);
+	const notifRef = isWrappedPlain ? (working.notification as Record<string, unknown>) : working;
+
+	let payloadStr = JSON.stringify(working);
+	let byteLength = utfenc.encode(payloadStr).byteLength;
+	if (byteLength <= MAX_WEBPUSH_PLAINTEXT_BYTES) {
+		return { payloadStr, byteLength, truncated: false };
+	}
+
+	// Step 1: Try truncating notification.body to fit within the RFC 8291 plaintext budget
+	if (typeof notifRef.body === 'string' && notifRef.body.length > 0) {
+		const withoutBody = { ...notifRef, body: '' };
+		if (isWrappedPlain) working.notification = withoutBody;
+		const baseBytes = utfenc.encode(JSON.stringify(isWrappedPlain ? working : withoutBody)).byteLength;
+		const remaining = MAX_WEBPUSH_PLAINTEXT_BYTES - baseBytes;
+		if (remaining > 0) {
+			// Account for JSON escaping overhead conservatively by iterating if needed
+			let budget = remaining;
+			while (budget >= 0) {
+				withoutBody.body = truncateUtf8ToBytes(notifRef.body, budget);
+				payloadStr = JSON.stringify(isWrappedPlain ? working : withoutBody);
+				byteLength = utfenc.encode(payloadStr).byteLength;
+				if (byteLength <= MAX_WEBPUSH_PLAINTEXT_BYTES) {
+					return { payloadStr, byteLength, truncated: true };
+				}
+				const overflow = byteLength - MAX_WEBPUSH_PLAINTEXT_BYTES;
+				budget -= Math.max(overflow, 4);
+			}
+		}
+		if (isWrappedPlain) working.notification = notifRef;
+	}
+
+	// Step 2: Drop non-essential presentation fields and retry body truncation
+	const stripped: Record<string, unknown> = { ...notifRef };
+	delete stripped.icon;
+	delete stripped.badge;
+	delete stripped.image;
+	delete stripped.actions;
+	if (isWrappedPlain) working.notification = stripped;
+	if (typeof stripped.body === 'string') {
+		const origBody = stripped.body;
+		stripped.body = '';
+		const baseBytes = utfenc.encode(JSON.stringify(isWrappedPlain ? working : stripped)).byteLength;
+		const remaining = MAX_WEBPUSH_PLAINTEXT_BYTES - baseBytes;
+		if (remaining >= 0) {
+			let budget = remaining;
+			while (budget >= 0) {
+				stripped.body = truncateUtf8ToBytes(origBody, budget);
+				payloadStr = JSON.stringify(isWrappedPlain ? working : stripped);
+				byteLength = utfenc.encode(payloadStr).byteLength;
+				if (byteLength <= MAX_WEBPUSH_PLAINTEXT_BYTES) {
+					return { payloadStr, byteLength, truncated: true };
+				}
+				const overflow = byteLength - MAX_WEBPUSH_PLAINTEXT_BYTES;
+				budget -= Math.max(overflow, 4);
+			}
+		}
+	}
+
+	payloadStr = JSON.stringify(isWrappedPlain ? working : stripped);
+	byteLength = utfenc.encode(payloadStr).byteLength;
+	if (byteLength <= MAX_WEBPUSH_PLAINTEXT_BYTES) {
+		return { payloadStr, byteLength, truncated: true };
+	}
+
+	throw new Error(
+		`Web Push payload exceeds RFC 8291 4096-byte limit even after truncation (${byteLength} > ${MAX_WEBPUSH_PLAINTEXT_BYTES} plaintext bytes)`,
+	);
+}
+
 /**
  * Decodes either standard Base64 or URL-safe Base64 (with or without padding).
  */
@@ -166,6 +402,11 @@ export async function encryptWebPushPayload(
 	clientAuthB64: string,
 ): Promise<Uint8Array> {
 	const plainBytes = typeof plaintext === 'string' ? utfenc.encode(plaintext) : plaintext;
+	if (plainBytes.byteLength > MAX_WEBPUSH_PLAINTEXT_BYTES) {
+		throw new Error(
+			`Web Push plaintext payload (${plainBytes.byteLength} bytes) exceeds RFC 8291 maximum of ${MAX_WEBPUSH_PLAINTEXT_BYTES} bytes (${MAX_WEBPUSH_ENCRYPTED_BYTES} bytes encrypted)`,
+		);
+	}
 	const uaPublic = decodeBase64Flexible(clientP256dhB64);
 	const authSecret = decodeBase64Flexible(clientAuthB64);
 
@@ -381,7 +622,7 @@ export async function sendWebPushNotification(
 		resolveDnsFn: options.resolveDnsFn,
 		skipDns: Boolean(options.fetchFn && !options.resolveDnsFn),
 	});
-	const payloadStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
+	const { payloadStr } = validateAndPrepareWebPushPayload(payload);
 	const body = await encryptWebPushPayload(payloadStr, sub.p256dh, sub.auth);
 	const { authorization } = await createVapidAuthHeader(
 		sub.endpoint,

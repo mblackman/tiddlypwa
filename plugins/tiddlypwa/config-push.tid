@@ -4,13 +4,15 @@ caption: Push Notifications
 
 \define tv-wikilinks() no
 
+<h3>Web Push Notifications</h3>
+
 <$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0">
-<p>You do not have a sync server configured yet. Configure a sync server in the ''Synchronization'' tab first to enable Web Push notifications.</p>
+<p class="tiddlypwa-callout-info" data-testid="push-sync-server-notice">
+	No sync server is configured yet. Configure a sync server in the ''Synchronization'' tab to enable remote Web Push delivery. You can still author notification rules, preview upcoming triggers, and inspect local push diagnostics below.
+</p>
 </$reveal>
 
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-
-<h3>🔔 Web Push Notifications</h3>
 
 <$reveal type="nomatch" state="$:/status/TiddlyPWAPushSupported" text="yes">
 <p class="tiddlypwa-text-muted">
@@ -22,7 +24,7 @@ caption: Push Notifications
 
 <$reveal type="match" state="$:/status/TiddlyPWAPushSubscribed" text="yes">
 <p class="tiddlypwa-callout-success">
-	<strong>✅ Push Notifications are enabled on this device.</strong> Background alerts from watchers, scheduled notification rules, and timers will wake this device even when the app is closed.
+	<strong>Push Notifications are enabled on this device.</strong> Background alerts from watchers, scheduled notification rules, and timers will wake this device even when the app is closed.
 </p>
 <p>
 	<$button message="tiddlypwa-test-push" class="tc-btn-primary">Send Test Notification</$button>
@@ -34,7 +36,7 @@ caption: Push Notifications
 <p>Receive background push notifications from your TiddlyPWA server for plugin watchers, due-date rules, and timers - even when the browser or mobile PWA is closed.</p>
 <$reveal type="match" state="$:/status/TiddlyPWAPushPermission" text="denied">
 <p class="tiddlypwa-callout-danger">
-	⚠️ Notification permission is currently blocked for this site in your browser settings. Please allow notifications in your browser's site permissions and try again.
+	Notification permission is currently blocked for this site in your browser settings. Please allow notifications in your browser's site permissions and try again.
 </p>
 </$reveal>
 <p>
@@ -50,9 +52,17 @@ caption: Push Notifications
 
 </$reveal>
 
+</$reveal>
+
 <hr class="tiddlypwa-divider"/>
 
-<h3>🛰️ Server Watchers (<code>module-type: pwa-watcher</code>)</h3>
+<$tiddlypwa-push-rules/>
+
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
+
+<hr class="tiddlypwa-divider"/>
+
+<h3>Server Watchers (<code>module-type: pwa-watcher</code>)</h3>
 <p class="tiddlypwa-text-muted">
 	See <$button class="tc-btn-invisible tc-tiddlylink"><$action-navigate $to="$:/plugins/mblackman/tiddlypwa/notifications"/>Push Notification Developer Guide</$button> for instructions on authoring watchers, due-date rules (<code>$:/tags/NotificationRule</code>), and timer messages (<code>tm-pwa-schedule-notification</code>).
 </p>
@@ -75,7 +85,7 @@ caption: Push Notifications
 	</div>
 	<$reveal type="nomatch" state="!!last-error" text="">
 	<div class="tiddlypwa-text-danger" style="margin-top: 4px;">
-		⚠️ Error: <$view field="last-error"/>
+		Error: <$view field="last-error"/>
 	</div>
 	</$reveal>
 </div>

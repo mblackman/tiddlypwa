@@ -9,19 +9,210 @@ Formatted with `deno fmt`.
 /// <reference types="npm:@types/serviceworker" />
 const SCOPE_PATH = new URL('.', self.registration ? self.registration.scope : self.location.href).pathname;
 const CACHE = `tiddlypwa:v2:${SCOPE_PATH}`;
+const DEFAULT_SNOOZE_MINUTES = 60;
+const MIN_SNOOZE_MINUTES = 1;
+const MAX_SNOOZE_MINUTES = 10080;
+const MAX_NOTIFICATION_ACTIONS = 4;
 const DEFAULT_NOTIFICATION_ICON = 'data:image/svg+xml;charset=utf-8,' +
 	encodeURIComponent(
 		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2a5a9e"/><path d="M18 34l10 10 18-22" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 	);
+const DEFAULT_ACTION_SPECS = Object.freeze({
+	open: Object.freeze({ action: 'open', title: 'Open Tiddler' }),
+	snooze: Object.freeze({ action: 'snooze', title: 'Snooze' }),
+	dismiss: Object.freeze({ action: 'dismiss', title: 'Dismiss' }),
+});
 
 /**
  * @typedef {object} PendingPushClick
  * @property {string} id - Unique identifier for the click event.
  * @property {number} clickedAt - Epoch timestamp in milliseconds.
  * @property {string} action - Notification action identifier or 'default'.
+ * @property {string} [intent] - Resolved semantic click intent.
+ * @property {string} [tiddlerTitle] - Target tiddler title if present.
  * @property {string} tag - Notification tag string.
  * @property {Record<string, unknown>} data - Notification payload data.
  */
+
+/**
+ * @typedef {object} PendingPushSnooze
+ * @property {string} id - Unique identifier for the snooze event.
+ * @property {number} snoozedAt - Epoch timestamp in milliseconds when snoozed.
+ * @property {number} snoozeMinutes - Requested snooze duration in minutes.
+ * @property {number} triggerAt - Epoch timestamp in milliseconds when the snoozed reminder should fire.
+ * @property {string} title - Notification title to reschedule.
+ * @property {string} body - Notification body to reschedule.
+ * @property {string} tag - Notification tag string.
+ * @property {string} [tiddlerTitle] - Target tiddler title if present.
+ * @property {string} [navigateTo] - Navigation target if present.
+ * @property {Record<string, unknown>} data - Original notification data payload.
+ */
+
+/**
+ * Extracts a trimmed non-empty string or returns undefined.
+ * @param {unknown} value - Candidate value.
+ * @returns {string | undefined}
+ */
+function swToNonEmptyString(value) {
+	if (typeof value !== 'string') return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Normalizes a snooze duration in minutes to a bounded integer.
+ * @param {unknown} value - Raw snooze minutes.
+ * @param {number} [fallback=60] - Fallback minutes.
+ * @returns {number}
+ */
+function swNormalizeSnoozeMinutes(value, fallback = DEFAULT_SNOOZE_MINUTES) {
+	if (value === undefined || value === null || value === '') return fallback;
+	const num = typeof value === 'number' ? value : Number(value);
+	if (!Number.isFinite(num) || num <= 0) return fallback;
+	const rounded = Math.round(num);
+	if (rounded < MIN_SNOOZE_MINUTES) return MIN_SNOOZE_MINUTES;
+	if (rounded > MAX_SNOOZE_MINUTES) return MAX_SNOOZE_MINUTES;
+	return rounded;
+}
+
+/**
+ * Normalizes notification action buttons with fallback support for shorthand names.
+ * @param {unknown} rawActions - Raw actions from push payload.
+ * @param {boolean} [actionable=false] - Whether to emit default open/snooze/dismiss actions.
+ * @returns {Array<{ action: string, title: string, icon?: string }>}
+ */
+function swNormalizeNotificationActions(rawActions, actionable = false) {
+	if (rawActions === true || rawActions === 'default') {
+		return [
+			{ action: DEFAULT_ACTION_SPECS.open.action, title: DEFAULT_ACTION_SPECS.open.title },
+			{ action: DEFAULT_ACTION_SPECS.snooze.action, title: DEFAULT_ACTION_SPECS.snooze.title },
+			{ action: DEFAULT_ACTION_SPECS.dismiss.action, title: DEFAULT_ACTION_SPECS.dismiss.title },
+		];
+	}
+	if (!Array.isArray(rawActions)) {
+		return actionable ? swNormalizeNotificationActions(true) : [];
+	}
+	const out = [];
+	const seen = new Set();
+	for (const item of rawActions) {
+		if (out.length >= MAX_NOTIFICATION_ACTIONS) break;
+		if (typeof item === 'string') {
+			const preset = DEFAULT_ACTION_SPECS[item.trim().toLowerCase()];
+			if (preset && !seen.has(preset.action)) {
+				seen.add(preset.action);
+				out.push({ action: preset.action, title: preset.title });
+			}
+			continue;
+		}
+		if (item && typeof item === 'object') {
+			const actionId = swToNonEmptyString(item.action);
+			if (!actionId || seen.has(actionId)) continue;
+			const preset = DEFAULT_ACTION_SPECS[actionId];
+			const title = swToNonEmptyString(item.title) || (preset ? preset.title : undefined);
+			if (!title) continue;
+			seen.add(actionId);
+			const normalized = { action: actionId, title };
+			const icon = swToNonEmptyString(item.icon);
+			if (icon) normalized.icon = icon;
+			out.push(normalized);
+		}
+	}
+	return out;
+}
+
+/**
+ * Builds ServiceWorkerRegistration.showNotification options, delegating to
+ * `self.TiddlyPWAPushActions.buildNotificationOptions` when loaded.
+ * @param {Record<string, unknown>} payload - Push notification payload.
+ * @returns {NotificationOptions}
+ */
+function buildSwNotificationOptions(payload) {
+	const shared = self.TiddlyPWAPushActions;
+	if (shared && typeof shared.buildNotificationOptions === 'function') {
+		return shared.buildNotificationOptions(payload);
+	}
+	const notif = payload && typeof payload === 'object' ? payload : {};
+	const rawData = notif.data && typeof notif.data === 'object' ? notif.data : {};
+	const navigateTo = swToNonEmptyString(notif.navigateTo) || swToNonEmptyString(rawData.navigateTo);
+	const tiddlerTitle = swToNonEmptyString(notif.tiddlerTitle) || swToNonEmptyString(rawData.tiddlerTitle) || navigateTo;
+	const openUrl = swToNonEmptyString(notif.openUrl) || swToNonEmptyString(rawData.openUrl);
+	const clickAction = swToNonEmptyString(notif.clickAction) || swToNonEmptyString(rawData.clickAction);
+	const actionPatches = (notif.actionPatches && typeof notif.actionPatches === 'object')
+		? notif.actionPatches
+		: (rawData.actionPatches && typeof rawData.actionPatches === 'object' ? rawData.actionPatches : undefined);
+	const rawSnooze = notif.snoozeMinutes !== undefined ? notif.snoozeMinutes : rawData.snoozeMinutes;
+	const snoozeMinutes = rawSnooze !== undefined && rawSnooze !== null && rawSnooze !== ''
+		? swNormalizeSnoozeMinutes(rawSnooze, DEFAULT_SNOOZE_MINUTES)
+		: undefined;
+	return {
+		body: notif.body !== undefined && notif.body !== null ? String(notif.body) : '',
+		icon: swToNonEmptyString(notif.icon) || DEFAULT_NOTIFICATION_ICON,
+		badge: swToNonEmptyString(notif.badge),
+		tag: swToNonEmptyString(notif.tag),
+		renotify: Boolean(notif.renotify),
+		requireInteraction: Boolean(notif.requireInteraction),
+		actions: swNormalizeNotificationActions(notif.actions, Boolean(notif.actionable)),
+		data: {
+			...rawData,
+			actionPatches,
+			navigateTo,
+			openUrl,
+			clickAction,
+			tiddlerTitle,
+			snoozeMinutes,
+		},
+	};
+}
+
+/**
+ * Resolves a notification click action and data into an intent, delegating to
+ * `self.TiddlyPWAPushActions.resolveNotificationClick` when loaded.
+ * @param {{ action?: string, data?: Record<string, unknown> | null }} params - Click action and data.
+ * @returns {{ intent: 'open-tiddler' | 'snooze' | 'dismiss', tiddlerTitle?: string, navigateTo?: string, snoozeMinutes?: number, openUrl?: string, clickAction?: string }}
+ */
+function resolveSwNotificationClick(params) {
+	const shared = self.TiddlyPWAPushActions;
+	if (shared && typeof shared.resolveNotificationClick === 'function') {
+		return shared.resolveNotificationClick(params);
+	}
+	const action = swToNonEmptyString(params?.action) || 'default';
+	const data = params?.data && typeof params.data === 'object' ? params.data : {};
+	const actionSpec = data.actionPatches && typeof data.actionPatches === 'object'
+		? data.actionPatches[action]
+		: undefined;
+	const specNavigateTo = swToNonEmptyString(actionSpec?.navigateTo);
+	const dataNavigateTo = swToNonEmptyString(data.navigateTo);
+	const dataTiddlerTitle = swToNonEmptyString(data.tiddlerTitle);
+	const tiddlerTitle = specNavigateTo || dataTiddlerTitle || dataNavigateTo;
+	const navigateTo = specNavigateTo || dataNavigateTo || dataTiddlerTitle;
+	const clickAction = swToNonEmptyString(actionSpec?.clickAction) ||
+		(action === 'default' ? swToNonEmptyString(data.clickAction) : undefined);
+
+	if (action === 'dismiss' || clickAction === 'dismiss') {
+		const res = { intent: 'dismiss' };
+		if (tiddlerTitle) res.tiddlerTitle = tiddlerTitle;
+		return res;
+	}
+	if (action === 'snooze' || clickAction === 'snooze') {
+		const rawSnooze = actionSpec?.snoozeMinutes !== undefined ? actionSpec.snoozeMinutes : data.snoozeMinutes;
+		const res = { intent: 'snooze', snoozeMinutes: swNormalizeSnoozeMinutes(rawSnooze, DEFAULT_SNOOZE_MINUTES) };
+		if (tiddlerTitle) res.tiddlerTitle = tiddlerTitle;
+		if (navigateTo) res.navigateTo = navigateTo;
+		return res;
+	}
+	const externalUrl = swToNonEmptyString(actionSpec?.openUrl) ||
+		(action === 'open-url' ? (swToNonEmptyString(data.openUrl) || swToNonEmptyString(data.url)) : undefined) ||
+		(action === 'default' && clickAction !== 'navigate' && clickAction !== 'none' &&
+				swToNonEmptyString(data.openUrl) && (clickAction === 'open-url' || !dataNavigateTo)
+			? swToNonEmptyString(data.openUrl)
+			: undefined);
+	const res = { intent: 'open-tiddler' };
+	if (tiddlerTitle) res.tiddlerTitle = tiddlerTitle;
+	if (navigateTo) res.navigateTo = navigateTo;
+	if (externalUrl && action !== 'open') res.openUrl = externalUrl;
+	if (clickAction) res.clickAction = clickAction;
+	return res;
+}
 
 /**
  * Normalizes a Request or URL string into a query-less GET Request for Cache API lookups.
@@ -106,6 +297,34 @@ async function appendPendingClick(clickEvent) {
 				// Cap queue at 50 entries to prevent unbounded growth
 				if (existing.length > 50) existing.splice(0, existing.length - 50);
 				store.put(existing, 'pendingClicks');
+			};
+			txn.oncomplete = () => resolve();
+			txn.onerror = () => reject(txn.error);
+		});
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Appends a notification snooze event to the bounded IndexedDB pendingSnoozes queue
+ * when no wiki client tab is currently open to handle the snooze reschedule.
+ * @param {PendingPushSnooze} snoozeEvent - Snooze event metadata to persist.
+ * @returns {Promise<void>}
+ */
+async function appendPendingSnooze(snoozeEvent) {
+	const db = await openPushDb();
+	try {
+		await new Promise((resolve, reject) => {
+			const txn = db.transaction('state', 'readwrite');
+			const store = txn.objectStore('state');
+			const getReq = store.get('pendingSnoozes');
+			getReq.onsuccess = () => {
+				const existing = Array.isArray(getReq.result) ? getReq.result : [];
+				existing.push(snoozeEvent);
+				// Cap queue at 50 entries to prevent unbounded growth
+				if (existing.length > 50) existing.splice(0, existing.length - 50);
+				store.put(existing, 'pendingSnoozes');
 			};
 			txn.oncomplete = () => resolve();
 			txn.onerror = () => reject(txn.error);
@@ -285,24 +504,8 @@ self.addEventListener('push', (evt) => {
 
 		if (!notif || !notif.title) return;
 
-		const notifData = {
-			...(typeof notif.data === 'object' && notif.data ? notif.data : {}),
-			actionPatches: notif.actionPatches || notif.data?.actionPatches || undefined,
-			navigateTo: notif.navigateTo || notif.data?.navigateTo || undefined,
-			openUrl: notif.openUrl || notif.data?.openUrl || undefined,
-			clickAction: notif.clickAction || notif.data?.clickAction || undefined,
-		};
-
-		await self.registration.showNotification(String(notif.title), {
-			body: notif.body ? String(notif.body) : '',
-			icon: notif.icon || DEFAULT_NOTIFICATION_ICON,
-			badge: notif.badge || undefined,
-			tag: notif.tag || undefined,
-			renotify: Boolean(notif.renotify),
-			requireInteraction: Boolean(notif.requireInteraction),
-			actions: Array.isArray(notif.actions) ? notif.actions : [],
-			data: notifData,
-		});
+		const notifOptions = buildSwNotificationOptions(notif);
+		await self.registration.showNotification(String(notif.title), notifOptions);
 	}());
 });
 
@@ -310,17 +513,82 @@ self.addEventListener('notificationclick', (evt) => {
 	evt.notification.close();
 	evt.waitUntil(async function () {
 		const action = evt.action || 'default';
-		const data = evt.notification.data || {};
-		const actionSpec = data.actionPatches && typeof data.actionPatches === 'object'
-			? data.actionPatches[action]
-			: undefined;
+		const data = evt.notification.data && typeof evt.notification.data === 'object' ? evt.notification.data : {};
+		const resolved = resolveSwNotificationClick({ action, data });
+
+		// Dismiss closes cleanly without opening or focusing any client window
+		if (resolved.intent === 'dismiss') {
+			return;
+		}
+
+		const scopeHref = self.registration ? self.registration.scope : self.location.origin + '/';
+		const eventId = (typeof crypto.randomUUID === 'function')
+			? crypto.randomUUID()
+			: `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+		// Snooze schedules a follow-up reminder via an open client bridge, or persists in IndexedDB with confirmation
+		if (resolved.intent === 'snooze') {
+			const snoozeMinutes = resolved.snoozeMinutes || DEFAULT_SNOOZE_MINUTES;
+			const snoozedAt = Date.now();
+			const triggerAt = snoozedAt + snoozeMinutes * 60 * 1000;
+			/** @type {PendingPushSnooze} */
+			const snoozeEvent = {
+				id: eventId,
+				snoozedAt,
+				snoozeMinutes,
+				triggerAt,
+				title: evt.notification.title || 'TiddlyPWA Reminder',
+				body: evt.notification.body || '',
+				tag: evt.notification.tag || '',
+				tiddlerTitle: resolved.tiddlerTitle,
+				navigateTo: resolved.navigateTo || data.navigateTo || resolved.tiddlerTitle,
+				data,
+			};
+
+			const windowClients = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+			for (const client of windowClients) {
+				if (client.url && client.url.startsWith(scopeHref)) {
+					client.postMessage({
+						op: 'push-snooze',
+						intent: 'snooze',
+						message: 'tm-pwa-schedule-notification',
+						snoozeMinutes,
+						triggerAt,
+						tiddlerTitle: resolved.tiddlerTitle,
+						navigateTo: snoozeEvent.navigateTo,
+						snoozeEvent,
+					});
+					return;
+				}
+			}
+
+			try {
+				await appendPendingSnooze(snoozeEvent);
+			} catch (e) {
+				console.warn('Failed to persist pending notification snooze:', e);
+			}
+
+			try {
+				await self.registration.showNotification(`Snoozed for ${snoozeMinutes} min`, {
+					body: snoozeEvent.title ? `"${snoozeEvent.title}" will remind you later.` : 'Reminder snoozed.',
+					icon: DEFAULT_NOTIFICATION_ICON,
+					tag: 'tiddlypwa-snooze-confirm',
+					renotify: true,
+					actions: [],
+					data: { clickAction: 'dismiss', snoozed: true, snoozeEvent },
+				});
+			} catch (e) {
+				console.warn('Failed to show snooze confirmation notification:', e);
+			}
+			return;
+		}
 
 		const clickEvent = {
-			id: (typeof crypto.randomUUID === 'function')
-				? crypto.randomUUID()
-				: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+			id: eventId,
 			clickedAt: Date.now(),
 			action,
+			intent: resolved.intent,
+			tiddlerTitle: resolved.tiddlerTitle,
 			tag: evt.notification.tag || '',
 			data,
 		};
@@ -332,32 +600,29 @@ self.addEventListener('notificationclick', (evt) => {
 		}
 
 		// If the clicked action specifies an external URL to open directly, open it
-		const clickAction = actionSpec?.clickAction || (action === 'default' ? data.clickAction : undefined);
-		const externalUrl = actionSpec?.openUrl ||
-			(action === 'open-url' && (data.openUrl || data.url)) ||
-			(action === 'default' && clickAction !== 'navigate' && clickAction !== 'none' &&
-					data.openUrl && (clickAction === 'open-url' || !data.navigateTo)
-				? data.openUrl
-				: null);
-
-		if (externalUrl) {
-			await clients.openWindow(externalUrl);
+		if (resolved.openUrl) {
+			await clients.openWindow(resolved.openUrl);
 			return;
 		}
 
-		const scopeHref = self.registration ? self.registration.scope : self.location.origin + '/';
 		const windowClients = await clients.matchAll({ type: 'window', includeUncontrolled: true });
 		for (const client of windowClients) {
 			if (client.url && client.url.startsWith(scopeHref)) {
 				if (typeof client.focus === 'function') {
 					await client.focus().catch(() => {});
 				}
-				client.postMessage({ op: 'push-click', clickEvent });
+				client.postMessage({
+					op: 'push-click',
+					intent: 'open-tiddler',
+					tiddlerTitle: resolved.tiddlerTitle,
+					navigateTo: resolved.navigateTo || data.navigateTo || resolved.tiddlerTitle,
+					clickEvent,
+				});
 				return;
 			}
 		}
 
-		// Find cached app URL if present, otherwise open scope root or app.html
+		// Find cached app URL if present, otherwise open scope root (never leak secrets or titles in URL hash)
 		let targetAppUrl = scopeHref;
 		try {
 			const cache = await caches.open(CACHE);

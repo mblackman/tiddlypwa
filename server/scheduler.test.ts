@@ -363,3 +363,77 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 	assertEquals(remaining.length, 1);
 	assertEquals(remaining[0].trigger_at, 999999999);
 });
+
+Deno.test('scheduler: validates actionable fields and enforces RFC 8291 4 KiB budget on scheduled pushes', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const token = 'wiki_sched_rfc8291_123456789012345678';
+	db.createWiki(token);
+	const sub = await generateMockBrowserSubscription();
+	const endpoint = 'https://push.example.net/send/rfc8291';
+	db.upsertPushSubscription({
+		token,
+		endpoint,
+		p256dh: sub.p256dh,
+		auth: sub.auth,
+		created_at: 1000,
+	});
+
+	// 1. Oversized plain scheduled payload with actions/tiddlerTitle/snoozeMinutes is truncated cleanly
+	db.upsertScheduledNotification({
+		token,
+		schedule_id: 'sched-plain-big',
+		trigger_at: 4000,
+		payload_json: JSON.stringify({
+			mode: 'plain',
+			notification: {
+				title: 'Project Review',
+				body: 'B'.repeat(4500),
+				actions: ['open', 'snooze', 'dismiss'],
+				tiddlerTitle: 'Projects/Q4',
+				snoozeMinutes: 45,
+			},
+		}),
+		target_endpoint: endpoint,
+		created_at: 1000,
+	});
+
+	// 2. Oversized encrypted scheduled payload fails validation cleanly without sending
+	db.upsertScheduledNotification({
+		token,
+		schedule_id: 'sched-enc-oversized',
+		trigger_at: 4500,
+		payload_json: JSON.stringify({
+			mode: 'encrypted',
+			iv: 'dGVzdGl2MTIzNDU2',
+			ct: 'Z'.repeat(4200),
+		}),
+		target_endpoint: endpoint,
+		created_at: 1001,
+	});
+
+	const delivered: Uint8Array[] = [];
+	const mockFetch: typeof fetch = async (_input, init) => {
+		delivered.push(new Uint8Array(await new Response(init?.body).arrayBuffer()));
+		return new Response(null, { status: 201 });
+	};
+
+	const origErr = console.error;
+	console.error = () => {};
+	try {
+		const vapid = await getOrCreateVapidKeys(db);
+		const res = await tickScheduledNotifications(db, vapid, { nowMs: 5000, fetchFn: mockFetch });
+		assertEquals(res, { processed: 2, sent: 1, failed: 1, pruned: 0 });
+	} finally {
+		console.error = origErr;
+	}
+
+	assertEquals(delivered.length, 1);
+	assertEquals(delivered[0].byteLength <= 4096, true);
+	const decrypted = JSON.parse(
+		await decryptWebPushPayload(delivered[0], sub.keyPair.privateKey, sub.pubRaw, sub.authBytes),
+	);
+	assertEquals(decrypted.notification.tiddlerTitle, 'Projects/Q4');
+	assertEquals(decrypted.notification.snoozeMinutes, 45);
+	assertEquals(decrypted.notification.actions.length, 3);
+	assertEquals(decrypted.notification.body.endsWith('...'), true);
+});

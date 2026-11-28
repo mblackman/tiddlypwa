@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
@@ -9,7 +9,10 @@ import {
 	encryptWebPushPayload,
 	generateVapidKeys,
 	getOrCreateVapidKeys,
+	MAX_WEBPUSH_ENCRYPTED_BYTES,
+	MAX_WEBPUSH_PLAINTEXT_BYTES,
 	sendWebPushNotification,
+	validateAndPrepareWebPushPayload,
 } from './webpush.ts';
 
 const utfenc = new TextEncoder();
@@ -433,4 +436,81 @@ Deno.test('Batch 5 push: caps push_subscriptions at 32 per wiki', async () => {
 	assertEquals(stored.length, 32);
 	assertEquals(stored[0].endpoint.endsWith('/dev-3'), true);
 	assertEquals(stored[31].endpoint.endsWith('/dev-34'), true);
+});
+
+Deno.test('WebPush RFC 8291: enforces 4096-byte encrypted budget, truncates plain body, rejects oversized encrypted blobs', async () => {
+	const sub = await createMockBrowserSubscription();
+
+	// 1. Exact boundary: 3993 plaintext bytes encrypts to exactly 4096 bytes
+	const exactMaxPlain = 'a'.repeat(MAX_WEBPUSH_PLAINTEXT_BYTES);
+	const exactPacket = await encryptWebPushPayload(exactMaxPlain, sub.keys.p256dh, sub.keys.auth);
+	assertEquals(exactPacket.byteLength, MAX_WEBPUSH_ENCRYPTED_BYTES);
+
+	// 2. One byte over fails encryption cleanly
+	await assertRejects(
+		() => encryptWebPushPayload('a'.repeat(MAX_WEBPUSH_PLAINTEXT_BYTES + 1), sub.keys.p256dh, sub.keys.auth),
+		Error,
+		'exceeds RFC 8291 maximum',
+	);
+
+	// 3. Plain payload normalizes actions, tiddlerTitle, snoozeMinutes and truncates oversized UTF-8 body
+	const prepared = validateAndPrepareWebPushPayload({
+		mode: 'plain',
+		notification: {
+			title: 'Long Reminder',
+			body: '🔔'.repeat(1500),
+			actions: ['open', 'snooze', 'dismiss'],
+			tiddlerTitle: 'Inbox/LongNote',
+			snoozeMinutes: 30,
+		},
+	});
+	assertEquals(prepared.truncated, true);
+	assertEquals(prepared.byteLength <= MAX_WEBPUSH_PLAINTEXT_BYTES, true);
+	const parsed = JSON.parse(prepared.payloadStr);
+	assertEquals(parsed.notification.tiddlerTitle, 'Inbox/LongNote');
+	assertEquals(parsed.notification.snoozeMinutes, 30);
+	assertEquals(parsed.notification.actions.length, 3);
+	assertEquals(parsed.notification.body.endsWith('...'), true);
+
+	const truncatedPacket = await encryptWebPushPayload(prepared.payloadStr, sub.keys.p256dh, sub.keys.auth);
+	assertEquals(truncatedPacket.byteLength <= MAX_WEBPUSH_ENCRYPTED_BYTES, true);
+
+	// 4. Oversized encrypted envelope throws clear validation error instead of mutating ciphertext
+	assertThrows(
+		() =>
+			validateAndPrepareWebPushPayload({
+				mode: 'encrypted',
+				iv: 'dGVzdGl2MTIzNDU2',
+				ct: 'A'.repeat(MAX_WEBPUSH_PLAINTEXT_BYTES + 100),
+			}),
+		Error,
+		'Encrypted Web Push payload exceeds RFC 8291 4096-byte limit',
+	);
+
+	// 5. sendWebPushNotification delivers truncated plain payload <= 4096 bytes
+	const vapid = await generateVapidKeys();
+	let deliveredSize = 0;
+	const res = await sendWebPushNotification(
+		{ endpoint: sub.endpoint, p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+		{
+			mode: 'plain',
+			notification: {
+				title: 'Oversized Plain',
+				body: 'x'.repeat(5000),
+				actions: ['open', 'snooze', 'dismiss'],
+				tiddlerTitle: 'BigNote',
+				snoozeMinutes: 60,
+			},
+		},
+		vapid,
+		{
+			fetchFn: async (_input, init) => {
+				const buf = new Uint8Array(await new Response(init?.body).arrayBuffer());
+				deliveredSize = buf.byteLength;
+				return new Response(null, { status: 201 });
+			},
+		},
+	);
+	assertEquals(res.ok, true);
+	assertEquals(deliveredSize <= MAX_WEBPUSH_ENCRYPTED_BYTES, true);
 });
