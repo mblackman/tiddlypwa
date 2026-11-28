@@ -319,6 +319,11 @@ Formatted with `deno fmt`.
 		saltInput = null;
 		saltValidator = null;
 		isFresh = false;
+		recoveryEnabled = false;
+		recoveryMode = false;
+		recoveryLbl = null;
+		recoveryInput = null;
+		recoveryToggleBtn = null;
 		submit = dm('button', { class: 'tiddlypwa-btn-primary', attributes: { type: 'submit' }, text: 'Log in' });
 		feedback = dm('div', {});
 
@@ -473,6 +478,49 @@ Formatted with `deno fmt`.
 		}
 
 		/**
+		 * Enables the Recovery Key unlock toggle option in the login form.
+		 * @returns {void}
+		 */
+		enableRecoveryKeyOption() {
+			this.recoveryEnabled = true;
+		}
+
+		/**
+		 * Returns true if the form is currently in Recovery Key unlock mode.
+		 * @returns {boolean}
+		 */
+		isRecoveryMode() {
+			return Boolean(this.recoveryMode);
+		}
+
+		/**
+		 * Switches between password unlock and recovery key unlock mode.
+		 * @param {boolean} enabled - True to show recovery key input, false for password input.
+		 * @returns {void}
+		 */
+		setRecoveryMode(enabled) {
+			this.recoveryMode = Boolean(enabled);
+			if (this.recoveryMode) {
+				this.passLbl.style.display = 'none';
+				this.passInput.required = false;
+				if (this.recoveryLbl) this.recoveryLbl.style.display = '';
+				if (this.recoveryInput) this.recoveryInput.required = true;
+				if (this.recoveryToggleBtn) this.recoveryToggleBtn.textContent = 'Use Password instead';
+				this.submit.textContent = 'Unlock with Recovery Key';
+				this.recoveryInput?.focus();
+			} else {
+				this.passLbl.style.display = '';
+				this.passInput.required = true;
+				if (this.recoveryLbl) this.recoveryLbl.style.display = 'none';
+				if (this.recoveryInput) this.recoveryInput.required = false;
+				if (this.recoveryToggleBtn) this.recoveryToggleBtn.textContent = 'Use Recovery Key';
+				this.submit.textContent = this.isFresh ? 'Create & Encrypt Wiki' : 'Log in';
+				this.passInput.focus();
+			}
+			this.setFeedback('');
+		}
+
+		/**
 		 * Renders and appends the login/setup form to the modal.
 		 * @param {boolean} [empty] - When true, renders only the feedback container without password inputs.
 		 * @returns {void}
@@ -489,7 +537,42 @@ Formatted with `deno fmt`.
 					this.confirmLbl.appendChild(this.makePasswordField(this.confirmInput));
 					this.form.appendChild(this.confirmLbl);
 				}
+				if (this.recoveryEnabled && !this.isFresh) {
+					this.recoveryLbl = dm('label', {
+						attributes: { for: 'tiddlypwa-recovery-key' },
+						style: { display: 'none' },
+						text: 'Recovery Key',
+					});
+					this.recoveryInput = dm('input', {
+						attributes: {
+							id: 'tiddlypwa-recovery-key',
+							type: 'text',
+							name: 'recovery-key',
+							autocomplete: 'off',
+							spellcheck: 'false',
+							placeholder: 'XXXX-XXXX-XXXX-...',
+							'data-testid': 'unlock-recovery-key-input',
+						},
+					});
+					this.recoveryLbl.appendChild(this.recoveryInput);
+					this.form.appendChild(this.recoveryLbl);
+				}
 				this.form.appendChild(this.submit);
+				if (this.recoveryEnabled && !this.isFresh) {
+					this.recoveryToggleBtn = dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: {
+							type: 'button',
+							'data-testid': 'unlock-use-recovery-key-toggle',
+						},
+						text: 'Use Recovery Key',
+						eventListeners: [{
+							name: 'click',
+							handlerFunction: () => this.setRecoveryMode(!this.recoveryMode),
+						}],
+					});
+					this.form.appendChild(this.recoveryToggleBtn);
+				}
 			}
 			this.form.appendChild(this.feedback);
 			this.modalBody.appendChild(this.form);
@@ -520,10 +603,19 @@ Formatted with `deno fmt`.
 		 */
 		formSubmitted() {
 			this.setInputsEnabled(true);
-			this.form.querySelector('input')?.focus();
+			if (this.recoveryMode && this.recoveryInput) {
+				this.recoveryInput.focus();
+			} else {
+				this.form.querySelector('input')?.focus();
+			}
 			return new Promise((resolve) => {
 				this.form.onsubmit = (e) => {
 					e.preventDefault();
+					if (this.recoveryMode && this.recoveryInput) {
+						this.setInputsEnabled(false);
+						resolve(this.recoveryInput.value);
+						return;
+					}
 					if (this.isFresh && this.confirmInput && this.passInput.value !== this.confirmInput.value) {
 						this.setFeedback(
 							'<p class="tiddlypwa-form-error">Passwords do not match. Please enter the same password in both fields.</p>',

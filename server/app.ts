@@ -168,6 +168,80 @@ function isValidAuthcode(authcode: unknown): authcode is string {
 	return typeof authcode === 'string' && authcode.length >= 1 && authcode.length <= 256;
 }
 
+const MAX_KEY_ENVELOPE_BYTES = 16 * 1024;
+
+function validateEnvelopeSlot(
+	slot: unknown,
+): { salt: string; iv: string; wrappedDek: string } | null {
+	if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return null;
+	const s = slot as Record<string, unknown>;
+	if (typeof s.salt !== 'string' || typeof s.iv !== 'string' || typeof s.wrappedDek !== 'string') {
+		return null;
+	}
+	try {
+		const saltBytes = decodeBase64(s.salt);
+		const ivBytes = decodeBase64(s.iv);
+		const wrappedBytes = decodeBase64(s.wrappedDek);
+		if (saltBytes.byteLength !== 32 || ivBytes.byteLength !== 12 || wrappedBytes.byteLength !== 48) {
+			return null;
+		}
+		return {
+			salt: s.salt,
+			iv: s.iv,
+			wrappedDek: s.wrappedDek,
+		};
+	} catch (_e) {
+		return null;
+	}
+}
+
+function validateKeyEnvelopeV2(
+	envelope: unknown,
+): { valid: true; serialized: string; passphraseSalt: string } | { valid: false } {
+	if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+		return { valid: false };
+	}
+	const env = envelope as Record<string, unknown>;
+	if (env.version !== 2) return { valid: false };
+	if (!env.kdf || typeof env.kdf !== 'object' || Array.isArray(env.kdf)) return { valid: false };
+	const kdf = env.kdf as Record<string, unknown>;
+	if (
+		kdf.alg !== 'argon2id' ||
+		typeof kdf.m !== 'number' || !Number.isInteger(kdf.m) || kdf.m < 8192 || kdf.m > 2097152 || kdf.m % 1024 !== 0 ||
+		typeof kdf.t !== 'number' || !Number.isInteger(kdf.t) || kdf.t < 1 || kdf.t > 64 ||
+		typeof kdf.p !== 'number' || !Number.isInteger(kdf.p) || kdf.p < 1 || kdf.p > 16
+	) {
+		return { valid: false };
+	}
+	const passphraseSlot = validateEnvelopeSlot(env.passphraseSlot);
+	if (!passphraseSlot) return { valid: false };
+	let recoverySlot: { salt: string; iv: string; wrappedDek: string } | null = null;
+	if (env.recoverySlot !== null && env.recoverySlot !== undefined) {
+		recoverySlot = validateEnvelopeSlot(env.recoverySlot);
+		if (!recoverySlot) return { valid: false };
+	}
+	const canonical = {
+		version: 2,
+		kdf: { alg: 'argon2id', m: kdf.m, t: kdf.t, p: kdf.p },
+		passphraseSlot,
+		recoverySlot,
+	};
+	const serialized = JSON.stringify(canonical);
+	if (utfenc.encode(serialized).byteLength > MAX_KEY_ENVELOPE_BYTES) {
+		return { valid: false };
+	}
+	return { valid: true, serialized, passphraseSalt: passphraseSlot.salt };
+}
+
+function parseStoredKeyEnvelope(raw: string | null | undefined): unknown {
+	if (!raw) return null;
+	try {
+		return JSON.parse(raw);
+	} catch (_e) {
+		return null;
+	}
+}
+
 function supportsEncoding(headers: Headers, enc: string): boolean {
 	return !!headers.get('accept-encoding')?.split(',').find((x) => x.trim().split(';')[0] === enc);
 }
@@ -562,12 +636,18 @@ export class TiddlyPWASyncApp {
 		const preWriteRows: Tiddler[] = [];
 		const conflictRows: Tiddler[] = [];
 		let pendingPatches: Array<{ patchId: string; watcherId: string; patch: unknown; createdAt: number }> = [];
+		let syncKeyEnvelope: unknown = null;
+		let syncKeyEnvelopeVersion = 0;
 
 		this.db.transaction(() => {
 			const freshWiki = this.db.getWiki(token);
 			if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
 				authFailed = true;
 				return;
+			}
+			if (freshWiki.key_envelope) {
+				syncKeyEnvelope = parseStoredKeyEnvelope(freshWiki.key_envelope);
+				syncKeyEnvelopeVersion = freshWiki.key_envelope_version ?? 0;
 			}
 			if (!freshWiki.authcode) this.db.bindWikiAuthcodeIfUnset(token, authcode);
 			if (!freshWiki.salt && typeof salt === 'string' && salt.length > 0) {
@@ -704,6 +784,9 @@ export class TiddlyPWASyncApp {
 				if (conflicts.length > 0) trailer += `,"conflicts":${JSON.stringify(conflicts)}`;
 				if (successes.length > 0) trailer += `,"successes":${JSON.stringify(successes)}`;
 				if (pendingPatches.length > 0) trailer += `,"pendingPatches":${JSON.stringify(pendingPatches)}`;
+				if (syncKeyEnvelope !== null) {
+					trailer += `,"keyEnvelope":${JSON.stringify(syncKeyEnvelope)},"keyEnvelopeVersion":${syncKeyEnvelopeVersion}`;
+				}
 				trailer += '}';
 				ctrl.enqueue(extraChunk + trailer);
 				ctrl.close();
@@ -731,6 +814,81 @@ export class TiddlyPWASyncApp {
 			headers: this.corsHeaders(),
 			status: 200,
 		});
+	}
+
+	@getWiki('EAUTH')
+	handleGetKeyEnvelope({ wiki, token, authcode }: Record<string, unknown>) {
+		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const storedAuthcode = (wiki as Wiki).authcode;
+		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const w = wiki as Wiki;
+		return Response.json(
+			{
+				keyEnvelope: parseStoredKeyEnvelope(w.key_envelope),
+				keyEnvelopeVersion: w.key_envelope_version ?? 0,
+			},
+			{ headers: this.corsHeaders(), status: 200 },
+		);
+	}
+
+	@getWiki('EAUTH')
+	handleUpdateKeyEnvelope(
+		{ wiki, token, authcode, keyEnvelope, expectedVersion }: Record<string, unknown>,
+	) {
+		if (
+			typeof token !== 'string' || !isValidAuthcode(authcode) ||
+			typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion) || expectedVersion < 0
+		) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const validated = validateKeyEnvelopeV2(keyEnvelope);
+		if (!validated.valid) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const storedAuthcode = (wiki as Wiki).authcode;
+		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		let authFailed = false;
+		let updateResult: ReturnType<Datastore['updateWikiKeyEnvelope']> | null = null;
+		this.db.transaction(() => {
+			const freshWiki = this.db.getWiki(token);
+			if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
+				authFailed = true;
+				return;
+			}
+			if (!freshWiki.authcode) {
+				this.db.bindWikiAuthcodeIfUnset(token, authcode);
+			}
+			updateResult = this.db.updateWikiKeyEnvelope(
+				token,
+				validated.serialized,
+				expectedVersion,
+				validated.passphraseSalt,
+			);
+		});
+		if (authFailed) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const res = updateResult as ReturnType<Datastore['updateWikiKeyEnvelope']> | null;
+		if (!res || !res.ok) {
+			return Response.json(
+				{
+					error: 'ECONFLICT',
+					keyEnvelope: parseStoredKeyEnvelope(res && !res.ok ? res.currentEnvelope : null),
+					keyEnvelopeVersion: res && !res.ok ? res.currentVersion : 0,
+				},
+				{ headers: this.corsHeaders(), status: 409 },
+			);
+		}
+		return Response.json(
+			{ ok: true, keyEnvelopeVersion: res.version },
+			{ headers: this.corsHeaders(), status: 200 },
+		);
 	}
 
 	@adminAuth
@@ -1689,8 +1847,10 @@ export class TiddlyPWASyncApp {
 		if (filename === 'bootstrap.json') {
 			return Response.json({
 				endpoint: this.basepath + '/tid.dly',
-				state: wiki.salt ? 'existing' : 'fresh',
+				state: (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh',
 				salt: wiki.salt,
+				keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
+				keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
 			}, { headers: { ...this.corsHeaders(), 'cache-control': 'no-store' } });
 		}
 		let file = this.db.getWikiFile(halftoken, filename);
@@ -1781,6 +1941,8 @@ export class TiddlyPWASyncApp {
 			}
 			if (data.op === 'sync') return this.handleSync(data, req.headers);
 			if (data.op === 'verify_auth') return this.handleVerifyAuth(data);
+			if (data.op === 'get_key_envelope') return this.handleGetKeyEnvelope(data);
+			if (data.op === 'update_key_envelope') return this.handleUpdateKeyEnvelope(data);
 			if (data.op === 'monitor_ticket') return this.handleMonitorTicket(data);
 			if (data.op === 'uploadapp') return await this.handleUploadApp(data);
 			if (data.op === 'push_info') return await this.handlePushInfo(data);

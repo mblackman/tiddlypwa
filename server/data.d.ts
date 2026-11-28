@@ -6,7 +6,13 @@ export type Wiki = {
 	watcher_pubkey?: string;
 	tombstone_horizon?: number;
 	last_mtime?: number;
+	key_envelope?: string | null;
+	key_envelope_version?: number;
 };
+
+export type UpdateKeyEnvelopeResult =
+	| { ok: true; version: number }
+	| { ok: false; conflict: true; currentEnvelope: string | null; currentVersion: number };
 
 export type WikiSummary = {
 	token: string;
@@ -91,6 +97,12 @@ export interface Datastore {
 	bindWikiAuthcodeIfUnset(token: string, authcode: string): boolean;
 	bindWikiSaltIfUnset(token: string, salt: string): boolean;
 	bindWikiWatcherPubKeyIfUnset(token: string, pubkey: string): boolean;
+	updateWikiKeyEnvelope(
+		token: string,
+		envelopeJson: string,
+		expectedVersion: number,
+		salt?: string,
+	): UpdateKeyEnvelopeResult;
 	clearWikiAuth(token: string): void;
 	deleteWiki(token: string): void;
 	fileExists(etag: Uint8Array): boolean;

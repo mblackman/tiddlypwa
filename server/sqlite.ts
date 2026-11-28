@@ -6,6 +6,7 @@ import {
 	PushSubscriptionRow,
 	ScheduledNotificationRow,
 	Tiddler,
+	UpdateKeyEnvelopeResult,
 	WatcherModuleRow,
 	Wiki,
 	WikiSummary,
@@ -76,10 +77,10 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
@@ -452,6 +453,26 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		const verAfterV5 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV5 < 6) {
+			const wikiCols = this.query<[number, string]>(sql`PRAGMA table_info(wikis)`).map((r) => r[1]);
+			const addKeyEnvelopeSql = wikiCols.includes('key_envelope')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN key_envelope TEXT;';
+			const addKeyEnvelopeVersionSql = wikiCols.includes('key_envelope_version')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN key_envelope_version INTEGER NOT NULL DEFAULT 0;';
+			this.execute(sql`
+				BEGIN TRANSACTION;
+				${addKeyEnvelopeSql}
+				${addKeyEnvelopeVersionSql}
+				PRAGMA user_version = 6;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -540,10 +561,56 @@ export class SQLiteDatastore implements Datastore {
 		return this.#changes > 0;
 	}
 
+	updateWikiKeyEnvelope(
+		token: string,
+		envelopeJson: string,
+		expectedVersion: number,
+		salt?: string,
+	): UpdateKeyEnvelopeResult {
+		let result: UpdateKeyEnvelopeResult = {
+			ok: false,
+			conflict: true,
+			currentEnvelope: null,
+			currentVersion: 0,
+		};
+		this.transaction(() => {
+			if (typeof salt === 'string' && salt.length > 0) {
+				this.query(
+					sql`UPDATE wikis
+						SET key_envelope = :envelopeJson,
+							key_envelope_version = key_envelope_version + 1,
+							salt = :salt
+						WHERE token = :token AND key_envelope_version = :expectedVersion`,
+					{ token, envelopeJson, expectedVersion, salt },
+				);
+			} else {
+				this.query(
+					sql`UPDATE wikis
+						SET key_envelope = :envelopeJson,
+							key_envelope_version = key_envelope_version + 1
+						WHERE token = :token AND key_envelope_version = :expectedVersion`,
+					{ token, envelopeJson, expectedVersion },
+				);
+			}
+			if (this.#changes > 0) {
+				result = { ok: true, version: expectedVersion + 1 };
+				return;
+			}
+			const current = this.getWiki(token);
+			result = {
+				ok: false,
+				conflict: true,
+				currentEnvelope: current?.key_envelope ?? null,
+				currentVersion: current?.key_envelope_version ?? 0,
+			};
+		});
+		return result;
+	}
+
 	clearWikiAuth(token: string): void {
 		this.transaction(() => {
 			this.query(
-				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL WHERE token = :token`,
+				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0 WHERE token = :token`,
 				{ token },
 			);
 			this.query(sql`DELETE FROM watcher_modules WHERE token = :token`, { token });

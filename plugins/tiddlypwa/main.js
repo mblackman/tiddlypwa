@@ -108,6 +108,7 @@ Formatted with `deno fmt`.
 			'$:/plugins/mblackman/tiddlypwa/encoding.js',
 		);
 	const { BootstrapModal } = require('$:/plugins/mblackman/tiddlypwa/bootstrap.js');
+	const cryptoEnvelope = require('$:/plugins/mblackman/tiddlypwa/crypto_envelope.js');
 
 	/**
 	 * @typedef {Object} EncryptedTiddlerRecord
@@ -558,6 +559,22 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWABiometricNotice',
 					text: 'Biometric Unlock has been disabled.',
+				});
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-rotate-passphrase', async (_evt) => {
+				await this.handleRotatePassphrase();
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-generate-recovery-key', async (_evt) => {
+				await this.handleGenerateRecoveryKey();
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-dismiss-recovery-key', (_evt) => {
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWARecoveryKeyDisplay');
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWACryptoNotice',
+					text: 'Recovery key dismissed from screen.',
 				});
 			});
 
@@ -2858,6 +2875,284 @@ Formatted with `deno fmt`.
 		}
 
 		/**
+		 * Persist salt and key envelope metadata to IndexedDB.
+		 * @returns {Promise<void>}
+		 */
+		async saveMetadata() {
+			if (!this.db) return;
+			await adb(
+				this.db.transaction('metadata', 'readwrite').objectStore('metadata').put({
+					salt: this.salt,
+					keyEnvelope: this.keyEnvelope || null,
+					keyEnvelopeVersion: this.keyEnvelopeVersion || 0,
+				}),
+			);
+		}
+
+		/**
+		 * Reflect current encryption format version and recovery key status into status tiddlers.
+		 * @returns {void}
+		 */
+		reflectCryptoStatus() {
+			const isV2 = Boolean(this.keyEnvelope && this.keyEnvelope.version === 2);
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWAEncryptionVersion',
+				text: isV2 ? 'v2' : 'v1',
+			});
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWARecoveryKeyConfigured',
+				text: isV2 && this.keyEnvelope.recoverySlot ? 'yes' : 'no',
+			});
+		}
+
+		/**
+		 * Verify a user-entered passphrase against the currently unlocked DEK (basebits) in memory.
+		 * @param {string} currentPassword
+		 * @returns {Promise<boolean>}
+		 */
+		async verifyCurrentPassphrase(currentPassword) {
+			if (!this.basebits || !currentPassword) return false;
+			const AW = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js').ArgonWorker;
+			const argon = new AW();
+			try {
+				await argon.ready;
+				if (this.keyEnvelope) {
+					const kdf = this.keyEnvelope.kdf || cryptoEnvelope.DEFAULT_KDF_PARAMS;
+					const slotSalt = b64dec(this.keyEnvelope.passphraseSlot.salt);
+					const kekBytes = await argon.hash(utfenc.encode(currentPassword), slotSalt, {
+						m: kdf.m,
+						t: kdf.t,
+						p: kdf.p,
+					});
+					const unwrapped = await cryptoEnvelope.unwrapDekWithKek({
+						envelope: this.keyEnvelope,
+						kekBytes,
+					});
+					return arrayEq(unwrapped, this.basebits);
+				}
+				if (!this.salt) return false;
+				const derived = await argon.hash(utfenc.encode(currentPassword), this.salt, { m: 1 << 17, t: 2 });
+				return arrayEq(derived, this.basebits);
+			} catch (_e) {
+				return false;
+			} finally {
+				argon.terminate();
+			}
+		}
+
+		/**
+		 * Push a new v2 key envelope to all configured sync servers using OCC before committing locally.
+		 * @param {object} newEnvelope
+		 * @returns {Promise<number>} Confirmed keyEnvelopeVersion.
+		 */
+		async pushKeyEnvelopeToServers(newEnvelope) {
+			const servers = this.db ? await adb(this.db.transaction('syncservers').objectStore('syncservers').getAll()) : [];
+			const expectedVersion = this.keyEnvelopeVersion || 0;
+			if (servers.length === 0) {
+				return expectedVersion + 1;
+			}
+			let confirmedVersion = expectedVersion + 1;
+			for (const { url, token } of servers) {
+				const authcode = await b64enc(await this.titlehash(token));
+				const resp = await fetch(url, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'update_key_envelope',
+						token,
+						authcode,
+						keyEnvelope: newEnvelope,
+						expectedVersion,
+					}),
+				});
+				if (resp.status === 409) {
+					const conflictData = await resp.json().catch(() => ({}));
+					if (
+						conflictData.keyEnvelope &&
+						cryptoEnvelope.validateEnvelopeStructure(conflictData.keyEnvelope).valid &&
+						typeof conflictData.keyEnvelopeVersion === 'number'
+					) {
+						this.keyEnvelope = conflictData.keyEnvelope;
+						this.keyEnvelopeVersion = conflictData.keyEnvelopeVersion;
+						this.salt = b64dec(conflictData.keyEnvelope.passphraseSlot.salt);
+						await this.saveMetadata();
+						this.reflectCryptoStatus();
+					}
+					throw new Error('Another device updated the encryption key envelope. Please try again.');
+				}
+				if (!resp.ok) {
+					const errJson = await resp.json().catch(() => ({}));
+					throw new Error(knownErrors[errJson.error] || errJson.error || `Server returned HTTP ${resp.status}`);
+				}
+				const okJson = await resp.json();
+				if (typeof okJson.keyEnvelopeVersion === 'number') {
+					confirmedVersion = okJson.keyEnvelopeVersion;
+				}
+			}
+			return confirmedVersion;
+		}
+
+		/**
+		 * Handle passphrase rotation (and seamless v1 -> v2 upgrade) from the Control Panel.
+		 * @returns {Promise<void>}
+		 */
+		async handleRotatePassphrase() {
+			const setNotice = (text) => this.wiki.addTiddler({ title: '$:/status/TiddlyPWACryptoNotice', text });
+			if (!this.basebits) {
+				setNotice('Please unlock with your master password (without Remember Password) before rotating passphrases.');
+				return;
+			}
+			const currentPass = this.wiki.getTiddlerText('$:/temp/TiddlyPWACurrentPassphrase') || '';
+			const newPass = this.wiki.getTiddlerText('$:/temp/TiddlyPWANewPassphrase') || '';
+			const confirmPass = this.wiki.getTiddlerText('$:/temp/TiddlyPWAConfirmPassphrase') || '';
+			if (!currentPass) {
+				setNotice('Please enter your current passphrase.');
+				return;
+			}
+			if (!newPass) {
+				setNotice('Please enter a new passphrase.');
+				return;
+			}
+			if (newPass !== confirmPass) {
+				setNotice('New passphrase and confirmation do not match.');
+				return;
+			}
+			setNotice('Verifying current passphrase and rotating encryption key envelope…');
+			try {
+				const valid = await this.verifyCurrentPassphrase(currentPass);
+				if (!valid) {
+					setNotice('Current passphrase is incorrect.');
+					return;
+				}
+				const newSalt = crypto.getRandomValues(new Uint8Array(32));
+				const kdfParams = cryptoEnvelope.DEFAULT_KDF_PARAMS;
+				const AW = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js').ArgonWorker;
+				const argon = new AW();
+				let newKekBytes;
+				try {
+					await argon.ready;
+					newKekBytes = await argon.hash(utfenc.encode(newPass), newSalt, {
+						m: kdfParams.m,
+						t: kdfParams.t,
+						p: kdfParams.p,
+					});
+				} finally {
+					argon.terminate();
+				}
+				const newEnvelope = this.keyEnvelope
+					? await cryptoEnvelope.rotatePassphraseSlot({
+						envelope: this.keyEnvelope,
+						dek: this.basebits,
+						newKekBytes,
+						newPassphraseSalt: newSalt,
+						kdfParams,
+					})
+					: await cryptoEnvelope.createV2Envelope({
+						dek: this.basebits,
+						kekBytes: newKekBytes,
+						passphraseSalt: newSalt,
+						kdfParams,
+					});
+				const newVersion = await this.pushKeyEnvelopeToServers(newEnvelope);
+				this.keyEnvelope = newEnvelope;
+				this.keyEnvelopeVersion = newVersion;
+				this.salt = newSalt;
+				await this.saveMetadata();
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWACurrentPassphrase');
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWANewPassphrase');
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWAConfirmPassphrase');
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(this.salt) });
+				this.reflectCryptoStatus();
+				await this.updatePairUrl();
+				setNotice('Passphrase rotated successfully. Your wiki is now protected with a v2 wrapped-key envelope.');
+			} catch (e) {
+				console.error('Passphrase rotation failed:', e);
+				setNotice('Failed to rotate passphrase: ' + (e?.message || String(e)));
+			}
+		}
+
+		/**
+		 * Generate or rotate a Crockford Base32 recovery key and store its wrapped DEK slot.
+		 * @returns {Promise<void>}
+		 */
+		async handleGenerateRecoveryKey() {
+			const setNotice = (text) => this.wiki.addTiddler({ title: '$:/status/TiddlyPWACryptoNotice', text });
+			if (!this.basebits) {
+				setNotice(
+					'Please unlock with your master password (without Remember Password) before generating a recovery key.',
+				);
+				return;
+			}
+			const currentPass = this.wiki.getTiddlerText('$:/temp/TiddlyPWARecoveryCurrentPassphrase') || '';
+			setNotice('Generating recovery key…');
+			try {
+				let baseEnvelope = this.keyEnvelope;
+				let upgradedSalt = null;
+				if (!baseEnvelope) {
+					if (!currentPass) {
+						setNotice('Please enter your current passphrase to upgrade this v1 wiki to v2 and add a recovery key.');
+						return;
+					}
+					const valid = await this.verifyCurrentPassphrase(currentPass);
+					if (!valid) {
+						setNotice('Current passphrase is incorrect.');
+						return;
+					}
+					upgradedSalt = crypto.getRandomValues(new Uint8Array(32));
+					const kdfParams = cryptoEnvelope.DEFAULT_KDF_PARAMS;
+					const AW = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js').ArgonWorker;
+					const argon = new AW();
+					let kekBytes;
+					try {
+						await argon.ready;
+						kekBytes = await argon.hash(utfenc.encode(currentPass), upgradedSalt, {
+							m: kdfParams.m,
+							t: kdfParams.t,
+							p: kdfParams.p,
+						});
+					} finally {
+						argon.terminate();
+					}
+					baseEnvelope = await cryptoEnvelope.createV2Envelope({
+						dek: this.basebits,
+						kekBytes,
+						passphraseSalt: upgradedSalt,
+						kdfParams,
+					});
+				} else if (currentPass) {
+					const valid = await this.verifyCurrentPassphrase(currentPass);
+					if (!valid) {
+						setNotice('Current passphrase is incorrect.');
+						return;
+					}
+				}
+				const { bytes: recoveryKeyBytes, formatted } = cryptoEnvelope.generateRecoveryKey();
+				const updatedEnvelope = await cryptoEnvelope.addRecoverySlot({
+					envelope: baseEnvelope,
+					dek: this.basebits,
+					recoveryKeyBytes,
+				});
+				const newVersion = await this.pushKeyEnvelopeToServers(updatedEnvelope);
+				this.keyEnvelope = updatedEnvelope;
+				this.keyEnvelopeVersion = newVersion;
+				if (upgradedSalt) {
+					this.salt = upgradedSalt;
+				}
+				await this.saveMetadata();
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWARecoveryCurrentPassphrase');
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWARecoveryKeyDisplay', text: formatted });
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(this.salt) });
+				this.reflectCryptoStatus();
+				await this.updatePairUrl();
+				setNotice('Recovery key generated and synced. Save it somewhere safe now; it will not be shown again.');
+			} catch (e) {
+				console.error('Recovery key generation failed:', e);
+				setNotice('Failed to generate recovery key: ' + (e?.message || String(e)));
+			}
+		}
+
+		/**
 		 * Verify the derived authcode against a sync server before completing unlock.
 		 * @param {string} url
 		 * @param {string} token
@@ -2955,10 +3250,17 @@ Formatted with `deno fmt`.
 					this.db.transaction('tiddlers').objectStore('tiddlers').openCursor().onsuccess = (evt) =>
 						resolve(!evt.target.result)
 				);
-			if (this.db && !this.salt) {
+			if (this.db) {
 				const meta = await adb(this.db.transaction('metadata').objectStore('metadata').getAll());
 				if (meta.length > 0) {
-					this.salt = meta[meta.length - 1].salt;
+					const lastMeta = meta[meta.length - 1];
+					if (!this.salt && lastMeta.salt) {
+						this.salt = lastMeta.salt;
+					}
+					if (!this.keyEnvelope && lastMeta.keyEnvelope) {
+						this.keyEnvelope = lastMeta.keyEnvelope;
+						this.keyEnvelopeVersion = lastMeta.keyEnvelopeVersion || 0;
+					}
 				}
 			}
 			if (this.db && !this.enckeys) {
@@ -2997,6 +3299,15 @@ Formatted with `deno fmt`.
 									if (typeof bData.endpoint === 'string' && bData.endpoint) {
 										pairServerUrl = new URL(bData.endpoint, document.location).href;
 									}
+									if (bData.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid) {
+										this.keyEnvelope = bData.keyEnvelope;
+										this.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number'
+											? bData.keyEnvelopeVersion
+											: 0;
+										if (!this.salt && bData.keyEnvelope.passphraseSlot?.salt) {
+											this.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
+										}
+									}
 								}
 							} catch (_e) {
 								// Fallback to /tid.dly
@@ -3015,9 +3326,7 @@ Formatted with `deno fmt`.
 							this.modal.close();
 							delete this.modal;
 							if (freshDb && this.salt) {
-								await adb(
-									this.db.transaction('metadata', 'readwrite').objectStore('metadata').put({ salt: this.salt }),
-								);
+								await this.saveMetadata();
 							}
 							if (pairToken && pairServerUrl) {
 								const tx = this.db.transaction('syncservers', 'readwrite');
@@ -3096,6 +3405,7 @@ Formatted with `deno fmt`.
 			if (!this.enckeys) {
 				let bootstrapEndpoint;
 				let serverState = null;
+				let envelopeUpdatedFromBootstrap = false;
 				const [weAreScrewed, missingWarning] = this.missingFeaturesWarning();
 				const seemsLikeDocs = $tw.wiki.getTiddlersWithTag('TiddlyPWA Docs').length > 0;
 				if (freshDb) {
@@ -3110,7 +3420,7 @@ Formatted with `deno fmt`.
 							signal: giveUp.signal,
 							cache: 'no-store',
 						});
-						const { state, endpoint, salt } = await resp.json();
+						const { state, endpoint, salt, keyEnvelope, keyEnvelopeVersion } = await resp.json();
 						serverState = state;
 						if (
 							(endpoint && typeof endpoint !== 'string') || (state && typeof state !== 'string') ||
@@ -3119,6 +3429,11 @@ Formatted with `deno fmt`.
 							this.modal.setFeedback(
 								'<p class="tiddlypwa-form-error">Server returned unexpected types in bootstrap.json.</p>',
 							);
+						}
+						if (keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(keyEnvelope).valid) {
+							this.keyEnvelope = keyEnvelope;
+							this.keyEnvelopeVersion = typeof keyEnvelopeVersion === 'number' ? keyEnvelopeVersion : 0;
+							envelopeUpdatedFromBootstrap = true;
 						}
 						bootstrapEndpoint = endpoint && { url: endpoint };
 						this.modal.abortGiveUpButton();
@@ -3166,7 +3481,14 @@ Formatted with `deno fmt`.
 								<p>Log in using your credentials below. You are using the sync server <code>${safeEndpointHtml}</code>.</p>
 							`);
 							askSalt = false;
-							this.salt = b64dec(salt);
+							if (this.keyEnvelope?.passphraseSlot?.salt) {
+								this.salt = b64dec(this.keyEnvelope.passphraseSlot.salt);
+							} else if (salt) {
+								this.salt = b64dec(salt);
+							}
+							if (this.keyEnvelope?.recoverySlot) {
+								this.modal.enableRecoveryKeyOption();
+							}
 							// XXX: upstream: we should be able to await syncFromServer
 							this.afterSyncOnceHook = async () => {
 								await this.firstChange(); // Assume the changes will come batched, because well, we queue them up synchronously
@@ -3258,6 +3580,36 @@ Formatted with `deno fmt`.
 						this.modal.showForm();
 					}
 				} else {
+					// Returning device: best-effort check of bootstrap.json for any rotated v2 key envelope
+					try {
+						const ctrl = new AbortController();
+						const timer = setTimeout(() => ctrl.abort(), 2500);
+						try {
+							const resp = await fetch('bootstrap.json', { signal: ctrl.signal, cache: 'no-store' });
+							if (resp.ok) {
+								const bData = await resp.json();
+								if (
+									bData.keyEnvelope &&
+									cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid &&
+									(!this.keyEnvelope ||
+										(typeof bData.keyEnvelopeVersion === 'number' &&
+											bData.keyEnvelopeVersion >= (this.keyEnvelopeVersion || 0)))
+								) {
+									this.keyEnvelope = bData.keyEnvelope;
+									this.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
+									this.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
+									envelopeUpdatedFromBootstrap = true;
+								}
+							}
+						} finally {
+							clearTimeout(timer);
+						}
+					} catch (_e) {
+						// Offline or local-only wiki: fall back cleanly to local IndexedDB metadata
+					}
+					if (this.keyEnvelope?.recoverySlot) {
+						this.modal.enableRecoveryKeyOption();
+					}
 					this.modal.setBody('<p>Welcome back! Please enter your password.</p>');
 					this.modal.showForm();
 				}
@@ -3269,13 +3621,45 @@ Formatted with `deno fmt`.
 					await argon.ready;
 					let checked = false;
 					while (!checked) {
-						const password = await this.modal.formSubmitted();
-						this.modal.setProgress(null, 'Deriving encryption keys…');
-						if (!this.salt) this.salt = crypto.getRandomValues(new Uint8Array(32));
+						const secret = await this.modal.formSubmitted();
+						const usingRecovery = typeof this.modal.isRecoveryMode === 'function' && this.modal.isRecoveryMode();
+						this.modal.setProgress(null, usingRecovery ? 'Unwrapping recovery key…' : 'Deriving encryption keys…');
+						if (!this.salt) {
+							if (this.keyEnvelope?.passphraseSlot?.salt) {
+								this.salt = b64dec(this.keyEnvelope.passphraseSlot.salt);
+							} else {
+								this.salt = crypto.getRandomValues(new Uint8Array(32));
+							}
+						}
 						try {
-							console.time('hash');
-							const basebits = await argon.hash(utfenc.encode(password), this.salt, { m: 1 << 17, t: 2 });
-							console.timeEnd('hash');
+							let basebits;
+							if (this.keyEnvelope) {
+								if (usingRecovery) {
+									basebits = await cryptoEnvelope.unwrapDekWithRecoveryKey({
+										envelope: this.keyEnvelope,
+										recoveryKey: secret,
+									});
+								} else {
+									const kdf = this.keyEnvelope.kdf || cryptoEnvelope.DEFAULT_KDF_PARAMS;
+									const slotSalt = b64dec(this.keyEnvelope.passphraseSlot.salt);
+									this.salt = slotSalt;
+									console.time('hash');
+									const kekBytes = await argon.hash(utfenc.encode(secret), slotSalt, {
+										m: kdf.m,
+										t: kdf.t,
+										p: kdf.p,
+									});
+									console.timeEnd('hash');
+									basebits = await cryptoEnvelope.unwrapDekWithKek({
+										envelope: this.keyEnvelope,
+										kekBytes,
+									});
+								}
+							} else {
+								console.time('hash');
+								basebits = await argon.hash(utfenc.encode(secret), this.salt, { m: 1 << 17, t: 2 });
+								console.timeEnd('hash');
+							}
 							this.basebits = basebits;
 							await this.deriveKeysFromBasebits(this.basebits);
 							if (freshDb && bootstrapEndpoint?.url && bootstrapEndpoint?.token && serverState === 'existing') {
@@ -3286,7 +3670,7 @@ Formatted with `deno fmt`.
 									this.mackey = null;
 									this.basebits = null;
 									const errMsg = authRes.reason === 'EAUTH'
-										? 'Wrong password or sync token!'
+										? (usingRecovery ? 'Wrong recovery key or sync token!' : 'Wrong password or sync token!')
 										: `Could not verify password with sync server (${
 											$tw.utils.htmlEncode(authRes.reason)
 										}). Check your connection and try again.`;
@@ -3300,24 +3684,32 @@ Formatted with `deno fmt`.
 								this.enckeys = null;
 								this.mackey = null;
 								this.basebits = null;
-								this.modal.setFeedback('<p class="tiddlypwa-form-error">Wrong password!</p>');
+								this.modal.setFeedback(
+									`<p class="tiddlypwa-form-error">${usingRecovery ? 'Wrong recovery key!' : 'Wrong password!'}</p>`,
+								);
 							}
 						} catch (e) {
 							console.error('Unlock failed:', e);
 							this.enckeys = null;
 							this.mackey = null;
 							this.basebits = null;
-							this.modal.setFeedback(
-								`<p class="tiddlypwa-form-error">Unlock failed: ${$tw.utils.htmlEncode(e?.message || String(e))}</p>`,
-							);
+							let errMsg;
+							if (usingRecovery) {
+								errMsg = 'Invalid or wrong recovery key!';
+							} else if (this.keyEnvelope && e?.name === 'OperationError') {
+								errMsg = 'Wrong password!';
+							} else {
+								errMsg = `Unlock failed: ${$tw.utils.htmlEncode(e?.message || String(e))}`;
+							}
+							this.modal.setFeedback(`<p class="tiddlypwa-form-error">${errMsg}</p>`);
 							checked = false;
 						}
 					}
 				} finally {
 					argon.terminate();
 				}
-				if (freshDb) {
-					await adb(this.db.transaction('metadata', 'readwrite').objectStore('metadata').put({ salt: this.salt }));
+				if (freshDb || envelopeUpdatedFromBootstrap) {
+					await this.saveMetadata();
 				}
 				if (bootstrapEndpoint) {
 					const { url, token } = bootstrapEndpoint;
@@ -3367,6 +3759,7 @@ Formatted with `deno fmt`.
 					title: '$:/status/TiddlyPWAMasterKeyInMemory',
 					text: this.basebits ? 'yes' : 'no',
 				});
+				this.reflectCryptoStatus();
 				await this.updatePairUrl();
 			})().catch((e) => console.error(e));
 			this.ensureSaverHydrationWrapper();
@@ -3931,7 +4324,21 @@ Formatted with `deno fmt`.
 				if (syncTimeoutTimer) clearTimeout(syncTimeoutTimer);
 			}
 			const serverTimeHdr = resp.headers.get('x-server-time');
-			const { serverChanges, appEtag, conflicts, successes, pendingPatches } = respJson;
+			const { serverChanges, appEtag, conflicts, successes, pendingPatches, keyEnvelope, keyEnvelopeVersion } =
+				respJson;
+			if (
+				keyEnvelope &&
+				cryptoEnvelope.validateEnvelopeStructure(keyEnvelope).valid &&
+				(!this.keyEnvelope ||
+					(typeof keyEnvelopeVersion === 'number' && keyEnvelopeVersion > (this.keyEnvelopeVersion || 0)))
+			) {
+				this.keyEnvelope = keyEnvelope;
+				this.keyEnvelopeVersion = typeof keyEnvelopeVersion === 'number' ? keyEnvelopeVersion : 0;
+				this.salt = b64dec(keyEnvelope.passphraseSlot.salt);
+				await this.saveMetadata();
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(this.salt) });
+				this.reflectCryptoStatus();
+			}
 			const conflictSet = new Set(conflicts || []);
 			const successMap = new Map();
 			if (successes) {

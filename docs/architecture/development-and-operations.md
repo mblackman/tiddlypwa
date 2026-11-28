@@ -168,6 +168,7 @@ The container entrypoint multiplexes commands:
 
 - **Default (`server/run.ts` or flags like `--port 8000`)**: Boots the Deno sync server with `--unstable-worker-options --allow-net --allow-env` and scoped `--allow-read`/`--allow-write` permissions limited to `/app`, `/data`, `/deno-dir`, `DB_PATH`'s parent directory, and `SOCKET`'s parent directory (when configured).
 - **Hash Utility (`docker run ... hash`)**: Executes `server/hash-admin-password.ts` to interactively generate Base64URL admin password salts and hashes.
+- **Database Maintenance CLI (`docker run ... backup | verify | gc | restore`)**: Dispatches to `server/run.ts` with scoped `--allow-read`/`--allow-write`/`--allow-env` permissions (no network access required) to run safe online SQLite backup, integrity verification, garbage collection, and atomic restore operations.
 - **Deno CLI Passthrough (`docker run ... test / fmt / lint`)**: Delegates directly to the Deno CLI.
 
 ---
@@ -300,4 +301,144 @@ notes.example.com {
         flush_interval -1
     }
 }
+```
+
+---
+
+## 6. Operational Runbooks: SQLite Backup, Maintenance & Offline Decryption
+
+### 6.1 Online SQLite Maintenance CLI (`backup`, `verify`, `gc`, `restore`)
+
+TiddlyPWA provides built-in SQLite operational subcommands in [`server/cli_ops.ts`](../../server/cli_ops.ts), dispatched via [`server/run.ts`](../../server/run.ts) locally or via [`docker-entrypoint.sh`](../../docker-entrypoint.sh) inside the production container.
+
+> [!NOTE]
+> `backup` uses the `node:sqlite` Online Backup API (`sqlite3_backup`), which takes a transactionally consistent snapshot safely while the live sync server is actively handling WAL-mode reads and writes, converts the snapshot to `DELETE` journal mode, and atomically renames it into `--out`. `restore` must only be run while the sync server is stopped.
+
+#### Online Backup (`backup`)
+
+Creates a consistent standalone SQLite snapshot, prints its SHA-256 checksum and byte size, and refuses to overwrite an existing `--out` path unless `--force` is passed.
+
+```shell
+# Local Deno CLI
+deno run --allow-read --allow-write --allow-env server/run.ts backup \
+  --db .data/tiddly.db \
+  --out ./backups/tiddly-$(date +%F).db
+
+# Docker container (against a mounted /data volume and /backups bind mount)
+docker run --rm \
+  -v tiddly_data:/data \
+  -v "$(pwd)/backups:/backups" \
+  ghcr.io/mblackman/tiddlypwa:latest backup \
+  --db /data/pwa.db \
+  --out /backups/pwa-$(date +%F).db
+```
+
+Pass `--force` to overwrite an existing output file, or `--json` for machine-readable output.
+
+#### Integrity & Zero-Knowledge Metadata Verification (`verify`)
+
+Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, reports the schema `user_version`, DB/WAL file sizes, and per-wiki zero-knowledge counts (active tiddlers, tombstones, separate-body blobs, and associated app files) without inspecting or logging secrets. Exits non-zero on any integrity or foreign-key failure.
+
+```shell
+# Local Deno CLI
+deno run --allow-read --allow-write --allow-env server/run.ts verify --db ./backups/tiddly-2026-01-01.db
+
+# Docker container
+docker run --rm -v "$(pwd)/backups:/backups:ro" \
+  ghcr.io/mblackman/tiddlypwa:latest verify --db /backups/pwa-2026-01-01.db
+```
+
+#### Garbage Collection (`gc`)
+
+Prunes orphaned `files` rows (not referenced by `wikifiles`) and orphaned child rows whose `token` is no longer in `wikis`, while strictly preserving active tiddler tombstones required for multi-device delta sync.
+
+```shell
+# Preview what would be pruned (no writes performed)
+deno run --allow-read --allow-write --allow-env server/run.ts gc --db .data/tiddly.db --dry-run
+
+# Apply garbage collection and reclaim free pages via VACUUM + WAL checkpoint
+deno run --allow-read --allow-write --allow-env server/run.ts gc --db .data/tiddly.db --vacuum
+
+# Docker container
+docker run --rm -v tiddly_data:/data \
+  ghcr.io/mblackman/tiddlypwa:latest gc --db /data/pwa.db --vacuum
+```
+
+#### Atomic Restore (`restore`)
+
+Validates the backup snapshot (`PRAGMA integrity_check` and `PRAGMA foreign_key_check`) before modifying the destination, refuses to overwrite an existing `--to` database unless `--force` is passed, atomically replaces `--to` via a same-directory temp file rename, and removes stale `-wal`/`-shm` sidecars.
+
+```shell
+# 1. Stop the running sync server first
+docker compose stop tiddlypwa
+
+# 2. Restore from verified backup (Docker)
+docker run --rm \
+  -v tiddly_data:/data \
+  -v "$(pwd)/backups:/backups:ro" \
+  ghcr.io/mblackman/tiddlypwa:latest restore \
+  --from /backups/pwa-2026-01-01.db \
+  --to /data/pwa.db \
+  --force
+
+# Or locally via Deno CLI
+deno run --allow-read --allow-write --allow-env server/run.ts restore \
+  --from ./backups/tiddly-2026-01-01.db \
+  --to .data/tiddly.db \
+  --force
+
+# 3. Restart the sync server
+docker compose start tiddlypwa
+```
+
+---
+
+### 6.2 Offline Emergency Decryptor (`deno task decrypt-backup`)
+
+[`scripts/decrypt_backup.ts`](../../scripts/decrypt_backup.ts) is a standalone, **zero-network** CLI (`deno task decrypt-backup` runs without `--allow-net`) that decrypts a TiddlyPWA SQLite backup file directly into standard TiddlyWiki `.tid` files or a TiddlyWiki JSON array, even if the server or web client is completely unavailable.
+
+It supports:
+
+- **v1 wikis** (direct Argon2id -> `basebits`) using the master passphrase.
+- **v2 wikis** (DEK/KEK envelope) using either the master passphrase or the printable Crockford Base32 Recovery Key.
+- **Multi-wiki databases** via `--wiki <token-or-prefix>` (optional when the DB contains a single wiki; if omitted on a multi-wiki DB, lists available wiki token prefixes and notes and exits non-zero).
+- **Tombstone recovery** via `--include-deleted` (deleted tiddlers are excluded by default).
+
+> [!WARNING]
+> To prevent secrets from leaking into shell history or process listings (`ps`), `scripts/decrypt_backup.ts` **never** accepts `--passphrase` or `--password` CLI flags. Supply secrets via interactive TTY prompt, piped stdin, or environment variables (`TIDDLYPWA_PASSPHRASE` / `TIDDLYPWA_RECOVERY_KEY`).
+
+#### Interactive Export (Recommended)
+
+```shell
+# Export active tiddlers as individual .tid files (prompts interactively for passphrase)
+deno task decrypt-backup \
+  --db ./backups/tiddly-2026-01-01.db \
+  --format tid \
+  --out ./exported-tiddlers
+
+# Export active tiddlers as a single TiddlyWiki JSON file using a v2 Recovery Key
+deno task decrypt-backup \
+  --db ./backups/tiddly-2026-01-01.db \
+  --format json \
+  --out ./exported-wiki.json \
+  --recovery-key
+```
+
+#### Non-Interactive / Scripted Export (Environment Variables)
+
+```shell
+# Decrypt using TIDDLYPWA_PASSPHRASE (works for v1 and v2 wikis)
+TIDDLYPWA_PASSPHRASE='your-master-passphrase' deno task decrypt-backup \
+  --db ./backups/tiddly-2026-01-01.db \
+  --wiki <token-prefix> \
+  --format json \
+  --out ./exported-wiki.json
+
+# Decrypt a v2 wiki using TIDDLYPWA_RECOVERY_KEY, including deleted tombstones
+TIDDLYPWA_RECOVERY_KEY='XXXX-XXXX-...' deno task decrypt-backup \
+  --db ./backups/tiddly-2026-01-01.db \
+  --wiki <token-prefix> \
+  --format tid \
+  --out ./exported-tiddlers \
+  --include-deleted
 ```

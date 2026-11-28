@@ -4,6 +4,106 @@ caption: Password Protection
 
 \define tv-wikilinks() no
 
+<h3>Encryption Format &amp; Key Management</h3>
+
+<p>
+	Encryption format:
+	<strong data-testid="crypto-encryption-version">{{$:/status/TiddlyPWAEncryptionVersion}}</strong>
+	<$reveal type="match" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
+		(Wrapped-key envelope v2 - passphrase rotation &amp; recovery key supported)
+	</$reveal>
+	<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
+		(Legacy v1 - rotating your passphrase or generating a recovery key upgrades seamlessly to v2 without re-encrypting tiddlers)
+	</$reveal>
+</p>
+
+<p>
+	Recovery key configured:
+	<strong data-testid="crypto-recovery-status">{{$:/status/TiddlyPWARecoveryKeyConfigured}}</strong>
+</p>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWACryptoNotice" text="">
+<p class="tiddlypwa-callout-info" data-testid="crypto-notice">{{$:/status/TiddlyPWACryptoNotice}}</p>
+</$reveal>
+
+<hr class="tiddlypwa-divider">
+
+<h3>Rotate Master Passphrase</h3>
+
+<p class="tiddlypwa-text-muted">
+	Change your master passphrase without re-encrypting your wiki data. Your server receives only the new opaque wrapped-key envelope.
+</p>
+
+<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no">
+<p class="tiddlypwa-callout-warning">
+	To rotate your passphrase or generate a recovery key, click <strong>Forget it</strong> below and unlock once with your master password.
+</p>
+</$reveal>
+
+<div>
+	<p>
+		<label>Current passphrase:<br>
+			<span data-testid="rotate-current-passphrase">
+				<$edit-text tiddler="$:/temp/TiddlyPWACurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" />
+			</span>
+		</label>
+	</p>
+	<p>
+		<label>New passphrase:<br>
+			<span data-testid="rotate-new-passphrase">
+				<$edit-text tiddler="$:/temp/TiddlyPWANewPassphrase" tag="input" type="password" placeholder="New passphrase" autocomplete="new-password" />
+			</span>
+		</label>
+	</p>
+	<p>
+		<label>Confirm new passphrase:<br>
+			<span data-testid="rotate-confirm-passphrase">
+				<$edit-text tiddler="$:/temp/TiddlyPWAConfirmPassphrase" tag="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password" />
+			</span>
+		</label>
+	</p>
+	<p>
+		<$button message="tiddlypwa-rotate-passphrase" class="tc-btn-big tc-btn-primary" data-testid="rotate-passphrase-btn">Rotate Passphrase</$button>
+	</p>
+</div>
+
+<hr class="tiddlypwa-divider">
+
+<h3>Recovery Key</h3>
+
+<p class="tiddlypwa-text-muted">
+	A recovery key lets you unlock your wiki if you forget your master passphrase. Generating a new recovery key replaces any previous recovery key.
+</p>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
+<p>
+	<label>Current passphrase (required to upgrade v1 to v2):<br>
+		<span data-testid="recovery-current-passphrase">
+			<$edit-text tiddler="$:/temp/TiddlyPWARecoveryCurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" />
+		</span>
+	</label>
+</p>
+</$reveal>
+
+<p>
+	<$button message="tiddlypwa-generate-recovery-key" class="tc-btn-big tc-btn-primary" data-testid="generate-recovery-key-btn">
+		<$reveal type="match" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Rotate Recovery Key</$reveal>
+		<$reveal type="nomatch" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Generate Recovery Key</$reveal>
+	</$button>
+</p>
+
+<$reveal type="nomatch" state="$:/temp/TiddlyPWARecoveryKeyDisplay" text="">
+<div class="tiddlypwa-callout-warning" data-testid="recovery-key-kit">
+	<p><strong>Save this Recovery Key now!</strong> It will only be shown once and cannot be retrieved from the server.</p>
+	<p><code data-testid="recovery-key-value" style="font-size: 1.05em; word-break: break-all; user-select: all;">{{$:/temp/TiddlyPWARecoveryKeyDisplay}}</code></p>
+	<p>
+		<$button message="tiddlypwa-dismiss-recovery-key" data-testid="dismiss-recovery-key-btn">Dismiss / I have saved my key</$button>
+	</p>
+</div>
+</$reveal>
+
+<hr class="tiddlypwa-divider">
+
 <h3>🔐 Biometric Unlock (Touch ID / Face ID)</h3>
 
 <$reveal type="match" state="$:/status/TiddlyPWABiometricAvailable" text="yes">

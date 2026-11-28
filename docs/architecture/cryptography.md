@@ -17,23 +17,56 @@ TiddlyPWA enforces an **end-to-end, zero-knowledge encryption architecture**. Th
 
 ---
 
-## 2. Key Derivation Hierarchy
+## 2. Key Derivation Hierarchy (v1 Direct vs v2 Key-Wrapping Envelope)
+
+TiddlyPWA supports two key-derivation modes that converge on the same 32-byte Data Encryption Key (`basebits` / DEK), keeping all downstream HKDF operational keys, `thash` primary keys, `authcode` server proofs, and encrypted tiddler rows 100% compatible across versions:
+
+- **v1 (Legacy Direct Derivation)**: `Argon2id(passphrase, salt)` outputs the 32-byte `basebits` directly. Changing the passphrase in v1 would require re-encrypting every tiddler and regenerating `thash` and `authcode`.
+- **v2 (DEK/KEK Key-Wrapping Envelope)**: A persistent 32-byte random (or migrated v1) DEK (`basebits`) is wrapped with an AES-GCM-256 Key Encryption Key (KEK) derived from the user's passphrase, and optionally wrapped in a second slot by a KEK derived from a printable 256-bit Crockford Base32 Recovery Key. Passphrase rotation and recovery-key rotation re-wrap only the 32-byte DEK without re-encrypting any tiddlers.
 
 ```mermaid
 flowchart TD
-    Pass["Master Passphrase (User Input)"]
-    Salt["32-Byte Cryptographic Salt (crypto.getRandomValues)"]
-    WASM["Argon2id WASM Worker (argon2ian.js)\nm=131072 KiB (128 MiB), t=2 iterations, p=1"]
+    subgraph V1 ["v1 Legacy Direct Path (key_envelope absent)"]
+        PassV1["Master Passphrase"]
+        SaltV1["32-Byte Wiki Salt"]
+        ArgonV1["Argon2id WASM Worker (m=128 MiB, t=2, p=1)"]
+        PassV1 --> ArgonV1
+        SaltV1 --> ArgonV1
+    end
 
-    Pass --> WASM
-    Salt --> WASM
-    WASM -->|"32-Byte Stretched Key Material (basebits)"| BaseKey["HKDF Base Key (WebCrypto importKey)"]
+    subgraph V2 ["v2 DEK/KEK Envelope Path (key_envelope present)"]
+        PassV2["Master Passphrase"]
+        SlotSaltP["passphraseSlot.salt (32 B)"]
+        ArgonV2["Argon2id (m=128 MiB, t=2, p=1)"]
+        PassKEK["Passphrase KEK (AES-GCM-256)"]
+        PassSlot["passphraseSlot.wrappedDek + AAD"]
 
-    subgraph HKDF ["HKDF-SHA-256 Key Derivation"]
-        BaseKey -->|"salt: 'tiddly.pwa.tiddlers.0..7'"| K07["8x AES-GCM-256 Content Keys"]
-        BaseKey -->|"salt: 'tiddly.pwa.titles'"| KMAC["HMAC-SHA-256 Key (mackey)"]
-        BaseKey -->|"salt: 'tiddly.pwa.push'"| KPUSH["AES-GCM-256 Push Key (pushKey)"]
-        BaseKey -->|"salt: 'tiddly.pwa.watchers.ed25519'"| KED["Ed25519 Watcher Signing Keypair"]
+        PassV2 --> ArgonV2
+        SlotSaltP --> ArgonV2
+        ArgonV2 --> PassKEK
+        PassKEK -->|"Unwrap with AAD"| PassSlot
+
+        RecKey["Crockford Base32 Recovery Key (256-bit)"]
+        SlotSaltR["recoverySlot.salt (32 B)"]
+        RecHKDF["HKDF-SHA-256 (info: tiddlypwa:recovery-kek:v2)"]
+        RecKEK["Recovery KEK (AES-GCM-256)"]
+        RecSlot["recoverySlot.wrappedDek + AAD"]
+
+        RecKey --> RecHKDF
+        SlotSaltR --> RecHKDF
+        RecHKDF --> RecKEK
+        RecKEK -->|"Unwrap with AAD"| RecSlot
+    end
+
+    ArgonV1 -->|"32-Byte basebits"| BaseKey["32-Byte DEK (basebits) -> HKDF Base Key"]
+    PassSlot -->|"32-Byte DEK (basebits)"| BaseKey
+    RecSlot -->|"32-Byte DEK (basebits)"| BaseKey
+
+    subgraph HKDF ["HKDF-SHA-256 Operational Key Expansion"]
+        BaseKey -->|"salt: tiddly.pwa.tiddlers.0..7"| K07["8x AES-GCM-256 Content Keys"]
+        BaseKey -->|"salt: tiddly.pwa.titles"| KMAC["HMAC-SHA-256 Key (mackey)"]
+        BaseKey -->|"salt: tiddly.pwa.push"| KPUSH["AES-GCM-256 Push Key (pushKey)"]
+        BaseKey -->|"salt: tiddly.pwa.watchers.ed25519"| KED["Ed25519 Watcher Signing Keypair"]
     end
 
     subgraph Operations ["Cryptographic Operations"]
@@ -55,7 +88,76 @@ flowchart TD
   - Variant: `Argon2id` (hybrid data-dependent / data-independent mode offering resistance against both side-channel and GPU-based dictionary attacks).
 - **Rationale for Web Worker**: Argon2 key stretching requires intensive CPU and memory allocation. Executing it in a worker prevents freezing the browser main thread and allows progress reporting in `BootstrapModal`.
 
-### 2.2 Server-Side Argon2 Worker Isolation (`server/argon_worker.ts`)
+### 2.2 v2 Key-Wrapping Envelope Schema & AAD Binding (`crypto_envelope.js`)
+
+In v2, the server stores an opaque JSON `key_envelope` and monotonic integer `key_envelope_version` on the `wikis` table (mirrored in IndexedDB `metadata` for offline unlock and returned by `GET /:halftoken/bootstrap.json` and sync trailers). The server never sees the plaintext passphrase, recovery key, KEK, or unwrapped DEK.
+
+#### Exact v2 JSON Envelope Schema
+
+```json
+{
+	"version": 2,
+	"kdf": {
+		"alg": "argon2id",
+		"m": 131072,
+		"t": 2,
+		"p": 1
+	},
+	"passphraseSlot": {
+		"salt": "<base64-32-bytes>",
+		"iv": "<base64-12-bytes>",
+		"wrappedDek": "<base64-ciphertext-plus-16B-gcm-tag>"
+	},
+	"recoverySlot": {
+		"salt": "<base64-32-bytes>",
+		"iv": "<base64-12-bytes>",
+		"wrappedDek": "<base64-ciphertext-plus-16B-gcm-tag>"
+	}
+}
+```
+
+- `passphraseSlot` is always present in a v2 envelope and wraps the 32-byte DEK using an AES-GCM-256 KEK derived from the user's passphrase via Argon2id with `passphraseSlot.salt` and `kdf` parameters.
+- `recoverySlot` is optional (`null` or omitted until the user generates a Recovery Key).
+
+#### Associated Authenticated Data (AAD) Binding
+
+Every AES-GCM-256 wrap and unwrap operation binds context-specific UTF-8 AAD into the GCM authentication tag:
+
+- **Passphrase slot AAD**: `tiddlypwa:key-envelope:v2:passphrase:<passphraseSlot.salt>`
+- **Recovery slot AAD**: `tiddlypwa:key-envelope:v2:recovery:<recoverySlot.salt>`
+
+Binding the protocol prefix, envelope version (`v2`), slot role (`passphrase` vs `recovery`), and exact Base64 salt string into AAD defends against an active server attacker attempting:
+
+1. **Slot-swapping attacks**: Moving `recoverySlot` ciphertext into `passphraseSlot` (or vice versa) fails GCM tag verification because the slot role in the AAD does not match.
+2. **Version downgrade or cross-protocol replay**: Replaying a wrapped key blob from another envelope version or subsystem fails AAD verification.
+3. **Salt tampering**: Modifying `slot.salt` alongside a precomputed or substituted ciphertext fails GCM authentication immediately.
+
+### 2.3 Zero-Knowledge In-Place v1 -> v2 Migration & Passphrase Rotation
+
+Existing v1 wikis upgrade to v2 transparently in place with **zero tiddler re-encryption**:
+
+1. **Verify current secret**: The client verifies the user's current passphrase against the active session (deriving v1 `basebits` or unwrapping the current v2 `passphraseSlot`) and confirms it matches the in-memory `basebits` / `authcode`.
+2. **Wrap existing `basebits` as DEK**: The client generates a fresh 32-byte `passphraseSlot.salt` and 12-byte random IV, derives the new passphrase KEK via Argon2id, and AES-GCM wraps the existing 32-byte `basebits` with `passphraseSlot` AAD. Because `basebits` is unchanged, all derived content keys, `mackey`, `thash`, `authcode`, `pushKey`, and `watcherSignKey` remain identical.
+3. **Atomic OCC server commit (`update_key_envelope`)**: Before persisting locally, the client sends `POST /tid.dly` with `op: "update_key_envelope"`, `authcode`, `keyEnvelope`, and `expectedVersion` (the last known `key_envelope_version`, `0` for a v1 -> v2 upgrade). The server enforces Optimistic Concurrency Control (`UPDATE wikis SET key_envelope = :envelope, key_envelope_version = key_envelope_version + 1 WHERE token = :token AND key_envelope_version = :expectedVersion`), returning `200 { ok: true, keyEnvelopeVersion }` on success or `409 { error: "ECONFLICT", keyEnvelope, keyEnvelopeVersion }` if another device rotated concurrently.
+4. **Local commit & multi-device propagation**: Only after the server accepts the new envelope does the client persist the updated `keyEnvelope`, `keyEnvelopeVersion`, and `salt` to IndexedDB. Other devices receive the updated envelope automatically on their next sync trailer or `bootstrap.json` fetch.
+
+### 2.4 Printable Crockford Base32 Recovery Key & Threat Model
+
+Users can generate an optional Recovery Key from **Control Panel -> Storage and Sync -> Password Protection** (`config-crypto.tid`):
+
+- **Entropy & Encoding**: 32 cryptographically random bytes (256 bits) encoded in **Crockford Base32** (alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, excluding visually ambiguous `I`, `L`, `O`, `U`), formatted into uppercase hyphen-separated groups for reliable printing or handwriting. Decoding is human-tolerant: hyphens/spaces are stripped, input is uppercased, and `I`/`L` map to `1` while `O` maps to `0`.
+- **Recovery KEK Derivation**: Because the Recovery Key already carries full 256-bit uniform entropy, password stretching is unnecessary. The client derives the 256-bit AES-GCM wrapping KEK via **HKDF-SHA-256**:
+  - `IKM`: 32 decoded recovery key bytes
+  - `salt`: 32 random bytes stored in `recoverySlot.salt`
+  - `info`: UTF-8 `"tiddlypwa:recovery-kek:v2"`
+- **Wrapping**: The 32-byte DEK (`basebits`) is AES-GCM-256 encrypted with the Recovery KEK, a fresh 12-byte IV, and AAD `tiddlypwa:key-envelope:v2:recovery:<recoverySlot.salt>`.
+- **Threat Model & Operational Guidance**:
+  - **Equivalent capability to passphrase**: Anyone possessing both the Recovery Key and access to the wiki's `key_envelope` (or SQLite backup) can unwrap the DEK and decrypt all tiddlers.
+  - **One-time display**: The plaintext Recovery Key is shown once in a dismissible printable recovery kit box (`$:/temp/TiddlyPWARecoveryKeyDisplay`) and is never persisted in IndexedDB or sent to the server.
+  - **Offline storage**: Store the printed Recovery Key in a physical safe or separate password manager vault, never alongside the unencrypted SQLite backup file.
+  - **Revocation / Rotation**: Generating a new Recovery Key replaces `recoverySlot` atomically via `update_key_envelope`, immediately invalidating the previous Recovery Key against the live server (though any previously archived SQLite backup containing the old `recoverySlot` remains decryptable with the old Recovery Key).
+
+### 2.5 Server-Side Argon2 Worker Isolation (`server/argon_worker.ts`)
 
 Administrative password verification (`ADMIN_PASSWORD_HASH` / `ADMIN_PASSWORD_SALT`) runs on the server inside an isolated, zero-permission Deno Worker (`new Worker(new URL('./argon_worker.ts', import.meta.url).href, { type: 'module', deno: { permissions: 'none' } })`):
 
@@ -64,9 +166,9 @@ Administrative password verification (`ADMIN_PASSWORD_HASH` / `ADMIN_PASSWORD_SA
 - Caps concurrent in-flight verifications at `4` (`ADMIN_VERIFY_MAX_INFLIGHT = 4`), returning `429 ERATELIMIT` when saturated.
 - Server-side secret comparisons (`authcode`, `watcher_pubkey`, `browserToken`) use `constantTimeEqual` (`SHA-256` digest comparison via `node:crypto` `timingSafeEqual`).
 
-### 2.3 HKDF-SHA-256 Key Expansion
+### 2.6 HKDF-SHA-256 Key Expansion
 
-WebCrypto derives the primary HKDF key using the raw 32 bytes (`basebits`) from Argon2id:
+WebCrypto derives the primary HKDF key using the raw 32 bytes (`basebits` / DEK):
 
 ```javascript
 const basekey = await crypto.subtle.importKey('raw', basebits, 'HKDF', false, ['deriveKey', 'deriveBits']);
@@ -87,7 +189,7 @@ From this master key, `deriveKeysFromBasebits()` derives 11 non-extractable oper
    - HKDF Salt: `utfenc.encode('tiddly.pwa.watchers.ed25519')` (256 bits wrapped in PKCS#8)
    - Usages: `['sign']` (public key `watcherPubKeyB64` is pinned on the server to verify Tier 1 watcher modules)
 
-### 2.4 WebAuthn PRF Biometric Unlock
+### 2.7 WebAuthn PRF Biometric Unlock
 
 When a user enables biometric unlock (Touch ID, Face ID, Windows Hello) in a Secure Context:
 
@@ -185,14 +287,16 @@ TiddlyPWA supports this natively while maintaining full encryption:
 
 ## 9. Cryptographic Specifications Summary
 
-| Primitive                    | Parameter / Standard                               | Usage                                                              |
-| :--------------------------- | :------------------------------------------------- | :----------------------------------------------------------------- |
-| **KDF (Passphrase -> Base)** | Argon2id ($m=128\text{ MiB}, t=2, p=1$)            | Stretches user password with 32-byte salt (client & server worker) |
-| **KDF (Base -> Keys)**       | HKDF-SHA-256                                       | Expands `basebits` into 8 AES keys, `mackey`, `pushKey`, Ed25519   |
-| **Symmetric Cipher**         | AES-GCM-256 (128-bit auth tag)                     | Authenticated encryption of metadata, body, push, and PRF wrap     |
-| **Symmetric Nonce**          | 96-bit (12-byte) CSPRNG (`crypto.getRandomValues`) | Fresh per ciphertext encryption                                    |
-| **Keyed MAC**                | HMAC-SHA-256                                       | Deterministic `thash` and zero-knowledge `authcode`                |
-| **Digital Signatures**       | Ed25519                                            | Client-signed Tier 1 server watcher modules                        |
-| **Biometric Wrapping**       | WebAuthn PRF + HKDF-SHA-256 + AES-GCM-256          | Hardware-backed wrapping of `basebits` in IndexedDB `session`      |
-| **Compression**              | Gzip via Web Streams `CompressionStream`           | Pre-encryption compression for texts > 512 bytes (128 MiB cap)     |
-| **Traffic Padding**          | 256-byte block alignment                           | Elimination of granular ciphertext length leakage                  |
+| Primitive                        | Parameter / Standard                               | Usage                                                                        |
+| :------------------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------- |
+| **KDF (Passphrase -> KEK/Base)** | Argon2id ($m=128\text{ MiB}, t=2, p=1$)            | Stretches user passphrase with 32-byte salt (v1 `basebits` / v2 KEK / admin) |
+| **KDF (Recovery -> KEK)**        | HKDF-SHA-256 (`info: "tiddlypwa:recovery-kek:v2"`) | Derives 256-bit Recovery KEK from 256-bit Crockford Base32 Recovery Key      |
+| **v2 Key Wrapping**              | AES-GCM-256 + Slot/Salt AAD                        | Wraps 32-byte DEK (`basebits`) in `passphraseSlot` and `recoverySlot`        |
+| **KDF (DEK -> Operational)**     | HKDF-SHA-256                                       | Expands `basebits` into 8 AES keys, `mackey`, `pushKey`, Ed25519             |
+| **Symmetric Cipher**             | AES-GCM-256 (128-bit auth tag)                     | Authenticated encryption of metadata, body, push, envelope, and PRF wrap     |
+| **Symmetric Nonce**              | 96-bit (12-byte) CSPRNG (`crypto.getRandomValues`) | Fresh per ciphertext and per key-wrap slot                                   |
+| **Keyed MAC**                    | HMAC-SHA-256                                       | Deterministic `thash` and zero-knowledge `authcode`                          |
+| **Digital Signatures**           | Ed25519                                            | Client-signed Tier 1 server watcher modules                                  |
+| **Biometric Wrapping**           | WebAuthn PRF + HKDF-SHA-256 + AES-GCM-256          | Hardware-backed wrapping of `basebits` in IndexedDB `session`                |
+| **Compression**                  | Gzip via Web Streams `CompressionStream`           | Pre-encryption compression for texts > 512 bytes (128 MiB cap)               |
+| **Traffic Padding**              | 256-byte block alignment                           | Elimination of granular ciphertext length leakage                            |

@@ -4,6 +4,7 @@ import { decodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { startSchedulerLoop } from './scheduler.ts';
+import { isOpsSubcommand, runCliOps } from './cli_ops.ts';
 
 export interface ListenArgs {
 	dotenv?: boolean;
@@ -137,4 +138,9 @@ export async function listen(args: ListenArgs) {
 	}
 }
 
-if (import.meta.main) await listen(parseArgs(Deno.args));
+if (import.meta.main) {
+	if (isOpsSubcommand(Deno.args[0])) {
+		Deno.exit(await runCliOps(Deno.args));
+	}
+	await listen(parseArgs(Deno.args));
+}
