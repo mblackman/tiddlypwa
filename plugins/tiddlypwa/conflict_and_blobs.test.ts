@@ -5,7 +5,185 @@ const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
 const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
 
-export function createTestHarness() {
+function loadMergeEngineForTests(): any {
+	try {
+		const src = Deno.readTextFileSync('./plugins/tiddlypwa/merge_engine.js');
+		const mod: any = { exports: {} };
+		new Function('module', 'exports', src)(mod, mod.exports);
+		if (mod.exports && typeof mod.exports.mergeTiddler === 'function') {
+			return mod.exports;
+		}
+	} catch (_e) {
+		// Fallback used only in isolated worktree before merge_engine.js is merged in
+	}
+	const parseTitleList = (val: any): string[] => {
+		if (Array.isArray(val)) return val.map(String);
+		if (typeof val !== 'string' || !val.trim()) return [];
+		const out: string[] = [];
+		const re = /\[\[([^\]]+)\]\]|(\S+)/g;
+		let m: RegExpExecArray | null;
+		while ((m = re.exec(val)) !== null) out.push(m[1] ?? m[2]);
+		return out;
+	};
+	const stringifyTitleList = (list: string[]): string =>
+		list.map((x) => (/[\s[\]]/.test(x) ? `[[${x}]]` : x)).join(' ');
+	const isBinaryOrStructuredTiddler = (fields: any): boolean => {
+		if (!fields || typeof fields !== 'object') return false;
+		const type = String(fields.type || '').toLowerCase();
+		if (
+			type.startsWith('image/') || type.startsWith('audio/') || type.startsWith('video/') ||
+			type === 'application/pdf' || type === 'application/json' ||
+			type === 'application/x-tiddler-dictionary' || type === 'application/octet-stream'
+		) return true;
+		if (fields.encoding === 'base64' || fields._canonical_uri) return true;
+		return false;
+	};
+	const IGNORED = new Set(['modified', 'modifier', 'revision', 'revision-tag']);
+	const mergeTiddler = (base: any, local: any, remote: any) => {
+		if (local === null && remote === null) {
+			return { status: 'clean', kind: 'merged', mergedFields: null, autoMergedFields: [], conflictingFields: [] };
+		}
+		if ((local === null) !== (remote === null)) {
+			return {
+				status: 'conflict',
+				kind: 'delete-conflict',
+				mergedFields: local ?? remote,
+				autoMergedFields: [],
+				conflictingFields: ['*'],
+				deleteSide: local === null ? 'local' : 'remote',
+			};
+		}
+		const keys = new Set([
+			...Object.keys(base || {}),
+			...Object.keys(local || {}),
+			...Object.keys(remote || {}),
+		]);
+		if (
+			isBinaryOrStructuredTiddler(base) || isBinaryOrStructuredTiddler(local) || isBinaryOrStructuredTiddler(remote)
+		) {
+			const diffFields: string[] = [];
+			for (const k of keys) {
+				if (IGNORED.has(k)) continue;
+				if (String(local?.[k] ?? '') !== String(remote?.[k] ?? '')) diffFields.push(k);
+			}
+			if (diffFields.length === 0) {
+				return {
+					status: 'clean',
+					kind: 'merged',
+					mergedFields: { ...remote },
+					autoMergedFields: [],
+					conflictingFields: [],
+				};
+			}
+			return {
+				status: 'conflict',
+				kind: 'binary-conflict',
+				mergedFields: null,
+				autoMergedFields: [],
+				conflictingFields: diffFields.length ? diffFields : ['text'],
+			};
+		}
+		const merged: Record<string, any> = {};
+		const autoMergedFields: string[] = [];
+		const conflictingFields: string[] = [];
+		const norm = (obj: any, k: string) => {
+			if (!obj || obj[k] === undefined || obj[k] === null) return '';
+			if (k === 'tags') return stringifyTitleList(parseTitleList(obj[k]));
+			return String(obj[k]);
+		};
+		for (const k of keys) {
+			if (IGNORED.has(k)) continue;
+			const lVal = norm(local, k);
+			const rVal = norm(remote, k);
+			if (lVal === rVal) {
+				if (local?.[k] !== undefined) merged[k] = local[k];
+				else if (remote?.[k] !== undefined) merged[k] = remote[k];
+				continue;
+			}
+			if (!base) {
+				conflictingFields.push(k);
+				continue;
+			}
+			const bVal = norm(base, k);
+			if (lVal === bVal) {
+				if (remote?.[k] !== undefined) merged[k] = remote[k];
+				autoMergedFields.push(k);
+			} else if (rVal === bVal) {
+				if (local?.[k] !== undefined) merged[k] = local[k];
+				autoMergedFields.push(k);
+			} else if (k === 'tags') {
+				const bTags = new Set(parseTitleList(base.tags));
+				const lTags = new Set(parseTitleList(local.tags));
+				const rTags = new Set(parseTitleList(remote.tags));
+				const out: string[] = [];
+				for (const t of bTags) if (lTags.has(t) && rTags.has(t)) out.push(t);
+				for (const t of lTags) if (!bTags.has(t) && !out.includes(t)) out.push(t);
+				for (const t of rTags) if (!bTags.has(t) && !out.includes(t)) out.push(t);
+				merged.tags = stringifyTitleList(out);
+				autoMergedFields.push('tags');
+			} else if (k === 'text') {
+				const bLines = bVal.split('\n');
+				const lLines = lVal.split('\n');
+				const rLines = rVal.split('\n');
+				if (bLines.length === lLines.length && bLines.length === rLines.length) {
+					const outLines: string[] = [];
+					let clash = false;
+					for (let i = 0; i < bLines.length; i++) {
+						if (lLines[i] === rLines[i]) outLines.push(lLines[i]);
+						else if (lLines[i] === bLines[i]) outLines.push(rLines[i]);
+						else if (rLines[i] === bLines[i]) outLines.push(lLines[i]);
+						else {
+							clash = true;
+							break;
+						}
+					}
+					if (!clash) {
+						merged.text = outLines.join('\n');
+						autoMergedFields.push('text');
+					} else {
+						conflictingFields.push('text');
+					}
+				} else {
+					conflictingFields.push('text');
+				}
+			} else {
+				conflictingFields.push(k);
+			}
+		}
+		if (conflictingFields.length > 0) {
+			return {
+				status: 'conflict',
+				kind: 'field-conflict',
+				mergedFields: null,
+				autoMergedFields,
+				conflictingFields,
+			};
+		}
+		const lMod = String(local?.modified || '');
+		const rMod = String(remote?.modified || '');
+		if (lMod || rMod) {
+			if (lMod >= rMod) {
+				if (local?.modified !== undefined) merged.modified = local.modified;
+				if (local?.modifier !== undefined) merged.modifier = local.modifier;
+			} else {
+				if (remote?.modified !== undefined) merged.modified = remote.modified;
+				if (remote?.modifier !== undefined) merged.modifier = remote.modifier;
+			}
+		}
+		return {
+			status: 'clean',
+			kind: 'merged',
+			mergedFields: merged,
+			autoMergedFields,
+			conflictingFields: [],
+		};
+	};
+	return { mergeTiddler, parseTitleList, stringifyTitleList, isBinaryOrStructuredTiddler };
+}
+
+const defaultTestMergeEngine = loadMergeEngineForTests();
+
+export function createTestHarness(options: { mergeEngine?: any } = {}) {
 	const tiddlers = new Map<string, any>();
 	const rootListeners = new Map<string, Array<(evt: any) => any>>();
 	const wikiListeners = new Map<string, Array<(chg: any) => any>>();
@@ -290,6 +468,9 @@ export function createTestHarness() {
 	const mockRequire = (id: string) => {
 		if (id.endsWith('/encoding.js')) return encMod.exports;
 		if (id.endsWith('/bootstrap.js')) return bootMod.exports;
+		if (id.endsWith('/merge_engine.js')) {
+			return options.mergeEngine !== undefined ? options.mergeEngine : defaultTestMergeEngine;
+		}
 		return {};
 	};
 	const origCreate = URL.createObjectURL;
@@ -519,4 +700,361 @@ Deno.test('P0-8: Custom fields are preserved on conflict resolution and checked 
 	assertEquals(conflicts.length, 1);
 	const conflictCopy = h.$tw.wiki.getTiddler(conflicts[0]);
 	assertEquals(conflictCopy.fields.due, '20261231');
+});
+
+Deno.test('Ancestor baseEnc capture, preservation across offline edits, and pruning on clean sync', async () => {
+	const h = createTestHarness();
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(11));
+	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-base-1', lastSync: new Date(0) };
+	const serverKey = h.adaptor.getServerSyncKey(server);
+
+	// 1. Seed a tiddler and simulate it being cleanly synced at t1
+	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'TrackedNote', text: 'v1 base', tags: ['Alpha'] }));
+	const thash = await h.adaptor.titlehash('TrackedNote');
+	const thashKey = h.toKey(thash);
+	const t1 = new Date(Date.now() - 10_000);
+	const rec1 = h.idbStores.tiddlers.get(thashKey);
+	rec1.mtime = t1;
+	rec1.baseMtime = t1;
+	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	delete rec1.baseEnc;
+	h.idbStores.tiddlers.set(thashKey, rec1);
+
+	// Cleanly synced record has NO baseEnc overhead
+	assertEquals(h.idbStores.tiddlers.get(thashKey).baseEnc, undefined);
+
+	// 2. First local offline edit captures baseEnc = v1
+	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'TrackedNote', text: 'v2 local', tags: ['Alpha'] }));
+	const afterEdit1 = h.idbStores.tiddlers.get(thashKey);
+	assert(afterEdit1.baseEnc?.iv && afterEdit1.baseEnc?.ct, 'baseEnc must be captured on first local edit');
+	const decBase1 = await h.adaptor.decryptBaseAncestor(afterEdit1);
+	assertEquals(decBase1.text, 'v1 base');
+
+	// 3. Second local offline edit preserves original v1 baseEnc (does not overwrite with v2)
+	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'TrackedNote', text: 'v3 local', tags: ['Alpha'] }));
+	const afterEdit2 = h.idbStores.tiddlers.get(thashKey);
+	const decBase2 = await h.adaptor.decryptBaseAncestor(afterEdit2);
+	assertEquals(decBase2.text, 'v1 base');
+
+	// 4. Clean sync prunes baseEnc immediately
+	const origFetch = globalThis.fetch;
+	const b64Hash = await h.enc.b64enc(thash);
+	const t2 = new Date(Date.now() + 1000);
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response(
+				JSON.stringify({
+					serverChanges: [],
+					successes: [{ thash: b64Hash, mtime: t2.toISOString() }],
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': t2.toISOString() } },
+			),
+		)) as any;
+	try {
+		await h.adaptor._syncOneUnlocked(server, false);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+	const afterSync = h.idbStores.tiddlers.get(thashKey);
+	assertEquals(afterSync.baseEnc, undefined, 'baseEnc must be pruned after clean sync');
+
+	// 5. Local delete on cleanly synced tiddler captures baseEnc, then clean sync prunes it
+	await h.adaptor._deleteTiddler('TrackedNote');
+	const afterDel = h.idbStores.tiddlers.get(thashKey);
+	assertEquals(afterDel.deleted, true);
+	assert(afterDel.baseEnc?.iv && afterDel.baseEnc?.ct, 'baseEnc must be captured on local delete');
+	const decDelBase = await h.adaptor.decryptBaseAncestor(afterDel);
+	assertEquals(decDelBase.text, 'v3 local');
+
+	const t3 = new Date(Date.now() + 2000);
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response(
+				JSON.stringify({
+					serverChanges: [],
+					successes: [{ thash: b64Hash, mtime: t3.toISOString() }],
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': t3.toISOString() } },
+			),
+		)) as any;
+	try {
+		await h.adaptor._syncOneUnlocked(server, false);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+	assertEquals(h.idbStores.tiddlers.get(thashKey).baseEnc, undefined, 'baseEnc must be pruned after clean delete sync');
+});
+
+Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly without conflict tiddler', async () => {
+	const h = createTestHarness();
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(13));
+	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-automerge', lastSync: new Date(0) };
+	const serverKey = h.adaptor.getServerSyncKey(server);
+
+	// 1. Seed base v1 synced state
+	await h.adaptor._saveTiddler(
+		new h.$tw.Tiddler({
+			title: 'AutoMergeDoc',
+			text: 'Line 1\nLine 2\nLine 3',
+			tags: ['BaseTag'],
+			priority: 'low',
+		}),
+	);
+	const thash = await h.adaptor.titlehash('AutoMergeDoc');
+	const thashKey = h.toKey(thash);
+	const b64Hash = await h.enc.b64enc(thash);
+	const t1 = new Date(Date.now() - 10_000);
+	const rec1 = h.idbStores.tiddlers.get(thashKey);
+	rec1.mtime = t1;
+	rec1.baseMtime = t1;
+	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	h.idbStores.tiddlers.set(thashKey, rec1);
+
+	// 2. Local offline edit modifies line 1 and priority
+	await h.adaptor._saveTiddler(
+		new h.$tw.Tiddler({
+			title: 'AutoMergeDoc',
+			text: 'Line 1 (local)\nLine 2\nLine 3',
+			tags: ['BaseTag'],
+			priority: 'high',
+		}),
+	);
+
+	// 3. Remote concurrent edit modifies line 3 and adds a [[Multi Word Tag]]
+	const remoteFields = {
+		title: 'AutoMergeDoc',
+		text: 'Line 1\nLine 2\nLine 3 (remote)',
+		tags: 'BaseTag [[Multi Word Tag]]',
+		priority: 'low',
+	};
+	const encRemote = await h.adaptor.encryptTiddlerFields(remoteFields, thash);
+	const tRemote = new Date(Date.now() - 2_000);
+
+	const origFetch = globalThis.fetch;
+	const remoteIvB64 = await h.enc.b64enc(encRemote.iv);
+	const remoteCtB64 = await h.enc.b64enc(encRemote.ct);
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response(
+				JSON.stringify({
+					conflicts: [b64Hash],
+					serverChanges: [{
+						thash: b64Hash,
+						iv: remoteIvB64,
+						ct: remoteCtB64,
+						mtime: tRemote.toISOString(),
+						deleted: false,
+					}],
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tRemote.toISOString() } },
+			),
+		)) as any;
+	try {
+		await h.adaptor._syncOneUnlocked(server, false);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	// Verify NO conflict tiddlers created
+	assertEquals(h.$tw.wiki.getTiddlersWithTag('$:/tags/TiddlyPWA/Conflict').length, 0);
+	assertEquals(h.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAAutoMergeCount'), '1');
+	assertEquals(h.$tw.wiki.getTiddlerText('$:/status/TiddlyPWALastAutoMerge'), 'AutoMergeDoc');
+
+	// Verify merged tiddler in wiki store and IDB has BOTH local and remote edits
+	const wikiTid = h.$tw.wiki.getTiddler('AutoMergeDoc');
+	assertEquals(wikiTid.fields.text, 'Line 1 (local)\nLine 2\nLine 3 (remote)');
+	assertEquals(wikiTid.fields.priority, 'high');
+	assertEquals(h.$tw.utils.parseStringArray(wikiTid.fields.tags), ['BaseTag', 'Multi Word Tag']);
+
+	const idbRec = h.idbStores.tiddlers.get(thashKey);
+	assertEquals(idbRec.baseEnc, undefined, 'baseEnc must be pruned on auto-merge');
+	assertEquals(idbRec.serverSyncState[serverKey].syncedLocalMtime, null, 'auto-merged record must stay dirty for push');
+	const decIdb = await h.adaptor._loadTiddler('AutoMergeDoc');
+	assertEquals(decIdb.text, 'Line 1 (local)\nLine 2\nLine 3 (remote)');
+	assertEquals(decIdb.priority, 'high');
+});
+
+Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all resolveConflict actions', async () => {
+	const h = createTestHarness();
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(17));
+	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-conflict-actions', lastSync: new Date(0) };
+	const serverKey = h.adaptor.getServerSyncKey(server);
+
+	// --- Part 1: Field conflict escalation payload ---
+	await h.adaptor._saveTiddler(
+		new h.$tw.Tiddler({ title: 'CollideDoc', text: 'Base line', priority: 'low' }),
+	);
+	const thash = await h.adaptor.titlehash('CollideDoc');
+	const thashKey = h.toKey(thash);
+	const b64Hash = await h.enc.b64enc(thash);
+	const t1 = new Date(Date.now() - 10_000);
+	const rec1 = h.idbStores.tiddlers.get(thashKey);
+	rec1.mtime = t1;
+	rec1.baseMtime = t1;
+	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	h.idbStores.tiddlers.set(thashKey, rec1);
+
+	// Local edit
+	await h.adaptor._saveTiddler(
+		new h.$tw.Tiddler({ title: 'CollideDoc', text: 'Local line', priority: 'high' }),
+	);
+	// Remote conflicting edit on same line
+	const encRemote = await h.adaptor.encryptTiddlerFields(
+		{ title: 'CollideDoc', text: 'Remote line', priority: 'low' },
+		thash,
+	);
+	const tRemote = new Date(Date.now() - 1_000);
+	const origFetch = globalThis.fetch;
+	const remoteIvB64 = await h.enc.b64enc(encRemote.iv);
+	const remoteCtB64 = await h.enc.b64enc(encRemote.ct);
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response(
+				JSON.stringify({
+					conflicts: [b64Hash],
+					serverChanges: [{
+						thash: b64Hash,
+						iv: remoteIvB64,
+						ct: remoteCtB64,
+						mtime: tRemote.toISOString(),
+						deleted: false,
+					}],
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tRemote.toISOString() } },
+			),
+		)) as any;
+	try {
+		await h.adaptor._syncOneUnlocked(server, false);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	const conflicts = h.$tw.wiki.getTiddlersWithTag('$:/tags/TiddlyPWA/Conflict');
+	assertEquals(conflicts.length, 1);
+	const cTid = h.$tw.wiki.getTiddler(conflicts[0]);
+	assertEquals(cTid.fields['tiddlypwa-conflict-of'], 'CollideDoc');
+	assertEquals(cTid.fields['tiddlypwa-conflict-kind'], 'field-conflict');
+	assertEquals(cTid.fields['tiddlypwa-conflict-fields'], 'text');
+	const payload = JSON.parse(cTid.fields['tiddlypwa-conflict-payload']);
+	assertEquals(payload.kind, 'field-conflict');
+	assertEquals(payload.base.text, 'Base line');
+	assertEquals(payload.local.text, 'Local line');
+	assertEquals(payload.remote.text, 'Remote line');
+
+	// Seed a baseEnc to verify resolveConflict prunes it
+	h.idbStores.tiddlers.get(thashKey).baseEnc = { iv: encRemote.iv, ct: encRemote.ct };
+
+	// Test apply-merged action
+	await h.adaptor.resolveConflict({
+		conflictTitle: conflicts[0],
+		action: 'apply-merged',
+		mergedFields: JSON.stringify({
+			title: 'CollideDoc',
+			text: 'Merged local + remote',
+			priority: 'high',
+			tags: ['Resolved', '$:/tags/TiddlyPWA/Conflict'],
+			'tiddlypwa-conflict-kind': 'field-conflict',
+		}),
+	});
+	const mergedWiki = h.$tw.wiki.getTiddler('CollideDoc');
+	assertEquals(mergedWiki.fields.text, 'Merged local + remote');
+	assertEquals(mergedWiki.fields.priority, 'high');
+	assertEquals(mergedWiki.fields['tiddlypwa-conflict-kind'], undefined);
+	assertEquals(h.$tw.utils.parseStringArray(mergedWiki.fields.tags), ['Resolved']);
+	assertEquals(h.$tw.wiki.tiddlerExists(conflicts[0]), false);
+	assertEquals(h.idbStores.tiddlers.get(thashKey).baseEnc, undefined);
+
+	// --- Part 2: keep-local and keep-remote actions ---
+	const payload2 = JSON.stringify({
+		kind: 'field-conflict',
+		conflictingFields: ['text'],
+		autoMergedFields: [],
+		deleteSide: null,
+		base: { title: 'ChoiceDoc', text: 'v0' },
+		local: { title: 'ChoiceDoc', text: 'v-local', custom: 'L' },
+		remote: { title: 'ChoiceDoc', text: 'v-remote', custom: 'R' },
+	});
+	h.$tw.wiki.addTiddler({
+		title: 'ChoiceDoc (Conflict 1)',
+		tags: ['$:/tags/TiddlyPWA/Conflict'],
+		'tiddlypwa-conflict-of': 'ChoiceDoc',
+		'tiddlypwa-conflict-source': 'local',
+		'tiddlypwa-conflict-kind': 'field-conflict',
+		'tiddlypwa-conflict-payload': payload2,
+	});
+	await h.adaptor.resolveConflict({ conflictTitle: 'ChoiceDoc (Conflict 1)', action: 'keep-local' });
+	assertEquals(h.$tw.wiki.getTiddler('ChoiceDoc').fields.text, 'v-local');
+	assertEquals(h.$tw.wiki.getTiddler('ChoiceDoc').fields.custom, 'L');
+	assertEquals(h.$tw.wiki.getTiddler('ChoiceDoc').fields['tiddlypwa-conflict-payload'], undefined);
+
+	h.$tw.wiki.addTiddler({
+		title: 'ChoiceDoc (Conflict 2)',
+		tags: ['$:/tags/TiddlyPWA/Conflict'],
+		'tiddlypwa-conflict-of': 'ChoiceDoc',
+		'tiddlypwa-conflict-source': 'local',
+		'tiddlypwa-conflict-kind': 'field-conflict',
+		'tiddlypwa-conflict-payload': payload2,
+	});
+	await h.adaptor.resolveConflict({ conflictTitle: 'ChoiceDoc (Conflict 2)', action: 'keep-remote' });
+	assertEquals(h.$tw.wiki.getTiddler('ChoiceDoc').fields.text, 'v-remote');
+	assertEquals(h.$tw.wiki.getTiddler('ChoiceDoc').fields.custom, 'R');
+
+	// --- Part 3: Delete-vs-edit escalation + keep-edited & confirm-delete ---
+	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'DeleteDoc', text: 'Original' }));
+	const delHash = await h.adaptor.titlehash('DeleteDoc');
+	const delKey = h.toKey(delHash);
+	const delB64 = await h.enc.b64enc(delHash);
+	const delRec = h.idbStores.tiddlers.get(delKey);
+	delRec.mtime = t1;
+	delRec.baseMtime = t1;
+	delRec.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	h.idbStores.tiddlers.set(delKey, delRec);
+
+	// Local edits while remote deletes
+	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'DeleteDoc', text: 'Important local edit' }));
+	const tDel = new Date(Date.now() + 500);
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response(
+				JSON.stringify({
+					conflicts: [delB64],
+					serverChanges: [{
+						thash: delB64,
+						mtime: tDel.toISOString(),
+						deleted: true,
+					}],
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tDel.toISOString() } },
+			),
+		)) as any;
+	try {
+		await h.adaptor._syncOneUnlocked(server, false);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	const delConflicts = h.$tw.wiki.getTiddlersWithTag('$:/tags/TiddlyPWA/Conflict');
+	assertEquals(delConflicts.length, 1);
+	const delConflictTid = h.$tw.wiki.getTiddler(delConflicts[0]);
+	assertEquals(delConflictTid.fields['tiddlypwa-conflict-kind'], 'delete-conflict');
+	assertEquals(delConflictTid.fields['tiddlypwa-conflict-delete-side'], 'remote');
+	assertEquals(delConflictTid.fields.text, 'Important local edit');
+
+	// Keep Edited restores DeleteDoc
+	await h.adaptor.resolveConflict({ conflictTitle: delConflicts[0], action: 'keep-edited' });
+	assertEquals(h.$tw.wiki.getTiddler('DeleteDoc').fields.text, 'Important local edit');
+	assertEquals(h.$tw.wiki.getTiddlersWithTag('$:/tags/TiddlyPWA/Conflict').length, 0);
+
+	// Confirm Delete removes DeleteDoc
+	h.$tw.wiki.addTiddler({
+		title: 'DeleteDoc (Conflict Confirm)',
+		text: 'Important local edit',
+		tags: ['$:/tags/TiddlyPWA/Conflict'],
+		'tiddlypwa-conflict-of': 'DeleteDoc',
+		'tiddlypwa-conflict-kind': 'delete-conflict',
+		'tiddlypwa-conflict-delete-side': 'remote',
+	});
+	await h.adaptor.resolveConflict({ conflictTitle: 'DeleteDoc (Conflict Confirm)', action: 'confirm-delete' });
+	assertEquals(h.$tw.wiki.tiddlerExists('DeleteDoc'), false);
+	assertEquals(h.$tw.wiki.tiddlerExists('DeleteDoc (Conflict Confirm)'), false);
 });

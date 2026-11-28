@@ -109,6 +109,15 @@ Formatted with `deno fmt`.
 		);
 	const { BootstrapModal } = require('$:/plugins/mblackman/tiddlypwa/bootstrap.js');
 	const cryptoEnvelope = require('$:/plugins/mblackman/tiddlypwa/crypto_envelope.js');
+	let defaultMergeEngine = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/merge_engine.js');
+		if (mod && typeof mod.mergeTiddler === 'function') {
+			defaultMergeEngine = mod;
+		}
+	} catch (_e) {
+		defaultMergeEngine = null;
+	}
 
 	/**
 	 * @typedef {Object} EncryptedTiddlerRecord
@@ -120,6 +129,7 @@ Formatted with `deno fmt`.
 	 * @property {Date} mtime Local modification timestamp used for sync ordering
 	 * @property {boolean} [deleted] Tombstone flag for deleted tiddlers
 	 * @property {Date|null} [baseMtime] Last synced server mtime for conflict detection
+	 * @property {{ iv: Uint8Array, ct: ArrayBuffer, sbiv?: Uint8Array, sbct?: ArrayBuffer }|undefined} [baseEnc] Encrypted common-ancestor snapshot captured on local divergence and pruned on clean sync/resolution
 	 * @property {Record<string, { baseMtime: string|Date|null }>} [serverSyncState] Per-server sync watermarks
 	 */
 
@@ -267,6 +277,7 @@ Formatted with `deno fmt`.
 
 		constructor(options) {
 			this.wiki = options.wiki;
+			this.mergeEngine = options.mergeEngine || defaultMergeEngine;
 			this.tiddlersInFile = new Set(this.wiki.getTiddlers({ includeSystem: true }));
 			this.logger = new $tw.utils.Logger('tiddlypwa-storage');
 			this.monitorTimeout = 2000;
@@ -2312,53 +2323,270 @@ Formatted with `deno fmt`.
 			}
 		}
 
-		resolveConflict({ conflictTitle, action } = {}) {
-			if (!conflictTitle) return;
+		getMergeEngine() {
+			if (this.mergeEngine && typeof this.mergeEngine.mergeTiddler === 'function') {
+				return this.mergeEngine;
+			}
+			return defaultMergeEngine;
+		}
+
+		isRecordCleanlySynced(existing) {
+			if (!existing || existing.deleted || !existing.iv || !existing.ct) return false;
+			const mtimeMs = existing.mtime instanceof Date ? existing.mtime.getTime() : 0;
+			if (!mtimeMs) return false;
+			const state = existing.serverSyncState;
+			if (state && typeof state === 'object' && Object.keys(state).length > 0) {
+				return Object.values(state).some(
+					(entry) => entry && entry.syncedLocalMtime != null && entry.syncedLocalMtime === mtimeMs,
+				);
+			}
+			return existing.baseMtime instanceof Date && existing.baseMtime.getTime() === mtimeMs;
+		}
+
+		captureBaseEnc(existing) {
+			if (!existing) return undefined;
+			if (existing.baseEnc && existing.baseEnc.iv && existing.baseEnc.ct) {
+				return existing.baseEnc;
+			}
+			if (this.isRecordCleanlySynced(existing)) {
+				return {
+					iv: existing.iv,
+					ct: existing.ct,
+					...(existing.sbiv && existing.sbct ? { sbiv: existing.sbiv, sbct: existing.sbct } : {}),
+				};
+			}
+			return undefined;
+		}
+
+		async decryptBaseAncestor(record) {
+			if (!record || !record.baseEnc || !record.baseEnc.iv || !record.baseEnc.ct) return null;
+			return await this.decryptRawTiddler({
+				thash: record.thash,
+				iv: record.baseEnc.iv,
+				ct: record.baseEnc.ct,
+				sbiv: record.baseEnc.sbiv,
+				sbct: record.baseEnc.sbct,
+				deleted: false,
+			});
+		}
+
+		async pruneBaseAncestor(title) {
+			if (!title || !this.db || !this.mackey) return;
+			try {
+				const thash = await this.titlehash(title);
+				await new Promise((resolve, reject) => {
+					const txn = this.db.transaction('tiddlers', 'readwrite');
+					const store = txn.objectStore('tiddlers');
+					const getReq = store.get(thash);
+					getReq.onsuccess = () => {
+						const current = getReq.result;
+						if (current && current.baseEnc !== undefined) {
+							delete current.baseEnc;
+							store.put(current);
+						}
+					};
+					txn.oncomplete = () => resolve();
+					txn.onerror = () => reject(txn.error);
+				});
+			} catch (e) {
+				console.warn('Failed to prune base ancestor for', title, e);
+			}
+		}
+
+		async encryptTiddlerFields(fields, thash) {
+			const tiddler = fields instanceof $tw.Tiddler ? fields : new $tw.Tiddler(fields);
+			const key = this.enckey(thash);
+			const isBin = this.isBinaryContentType(tiddler.fields.type) ||
+				(tiddler.fields.title ? this.wiki.isBinaryTiddler(tiddler.fields.title) : false);
+			const textVal = typeof tiddler.fields.text === 'string' ? tiddler.fields.text : '';
+			const isSepBody = Boolean(textVal) && (isBin || textVal.length > 256);
+			const isBlobUrl = typeof tiddler.fields._canonical_uri === 'string' &&
+				tiddler.fields._canonical_uri.startsWith('blob:');
+			const blobEntry = isBlobUrl ? this.blobRegistry.get(tiddler.fields._canonical_uri) : null;
+			const json = JSON.stringify(
+				Object.keys(tiddler.fields).reduce((o, k) => {
+					if (tiddler.fields[k] === undefined || tiddler.fields[k] === null) return o;
+					if (k === 'text' && isSepBody) return o;
+					if (k === '_canonical_uri' && isBlobUrl) return o;
+					o[k] = tiddler.getFieldString(k);
+					return o;
+				}, Object.create(null)),
+			);
+			const iv = crypto.getRandomValues(new Uint8Array(12));
+			const ct = await crypto.subtle.encrypt(
+				{ name: 'AES-GCM', iv },
+				key,
+				await encodeData(json, false, 256),
+			);
+			let sbiv, sbct;
+			if (isSepBody) {
+				sbiv = crypto.getRandomValues(new Uint8Array(12));
+				sbct = await crypto.subtle.encrypt(
+					{ name: 'AES-GCM', iv: sbiv },
+					key,
+					await encodeData(textVal, isBin, 256),
+				);
+			} else if (blobEntry) {
+				sbiv = crypto.getRandomValues(new Uint8Array(12));
+				sbct = await crypto.subtle.encrypt(
+					{ name: 'AES-GCM', iv: sbiv },
+					key,
+					await encodeBinaryBytes(blobEntry.rawBytes, 256),
+				);
+			}
+			return { iv, ct, sbiv, sbct };
+		}
+
+		recordAutoMerge(title) {
+			const prevCount = parseInt(this.wiki.getTiddlerText('$:/status/TiddlyPWAAutoMergeCount', '0'), 10) || 0;
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWAAutoMergeCount',
+				text: String(prevCount + 1),
+			});
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWALastAutoMerge',
+				text: String(title || ''),
+			});
+		}
+
+		resolveConflict({ conflictTitle, action, mergedFields } = {}) {
+			if (!conflictTitle) return Promise.resolve();
 			const conflictTid = this.wiki.getTiddler(conflictTitle);
 			if (!conflictTid) {
 				this.updateConflictCount();
-				return;
+				return Promise.resolve();
 			}
-			if (action === 'keep-conflict') {
-				const origTitle = conflictTid.fields['tiddlypwa-conflict-of'];
-				if (origTitle) {
-					const nextFields = Object.create(null);
-					for (const [k, v] of Object.entries(conflictTid.fields)) {
-						if (
-							k === 'title' ||
-							k === 'tiddlypwa-conflict-of' ||
-							k === 'tiddlypwa-conflict-source' ||
-							k === 'tiddlypwa-conflict-date'
-						) {
-							continue;
-						}
-						nextFields[k] = v;
-					}
-					const cleanTags = $tw.utils.parseStringArray(conflictTid.fields.tags || '').filter(
-						(t) => t !== '$:/tags/TiddlyPWA/Conflict',
-					);
-					if (cleanTags.length > 0) {
-						nextFields.tags = cleanTags;
-					} else {
-						delete nextFields.tags;
-					}
-					nextFields.title = origTitle;
-					nextFields.modified = new Date();
-					if (typeof nextFields._canonical_uri === 'string' && nextFields._canonical_uri.startsWith('blob:')) {
-						this.bindBlobTitle(origTitle, nextFields._canonical_uri);
-					} else {
-						this.releaseBlobForTitle(origTitle);
-					}
-					this.wiki.addTiddler(new $tw.Tiddler(nextFields));
-					const draftTitle = this.wiki.findDraft?.(origTitle) || `Draft of '${origTitle}'`;
-					if (this.wiki.tiddlerExists(draftTitle)) {
-						this.wiki.deleteTiddler(draftTitle);
-					}
+			const origTitle = conflictTid.fields['tiddlypwa-conflict-of'];
+			let payload = null;
+			const rawPayload = conflictTid.fields['tiddlypwa-conflict-payload'];
+			if (typeof rawPayload === 'string' && rawPayload.trim()) {
+				try {
+					payload = JSON.parse(rawPayload);
+				} catch (_e) {
+					payload = null;
 				}
 			}
+
+			const stripConflictMetadata = (rawFields, targetTitle) => {
+				const nextFields = Object.create(null);
+				for (const [k, v] of Object.entries(rawFields || {})) {
+					if (k === 'title' || k.startsWith('tiddlypwa-conflict-')) {
+						continue;
+					}
+					nextFields[k] = v;
+				}
+				const cleanTags = $tw.utils.parseStringArray(rawFields?.tags || '').filter(
+					(t) => t !== '$:/tags/TiddlyPWA/Conflict',
+				);
+				if (cleanTags.length > 0) {
+					nextFields.tags = cleanTags;
+				} else {
+					delete nextFields.tags;
+				}
+				nextFields.title = targetTitle;
+				nextFields.modified = new Date();
+				return nextFields;
+			};
+
+			const applyResolvedFields = (targetTitle, nextFields) => {
+				if (!targetTitle) return;
+				if (typeof nextFields._canonical_uri === 'string' && nextFields._canonical_uri.startsWith('blob:')) {
+					if (this.blobRegistry.has(nextFields._canonical_uri)) {
+						this.bindBlobTitle(targetTitle, nextFields._canonical_uri);
+					} else {
+						const existingTid = this.wiki.getTiddler(targetTitle);
+						const existingUri = existingTid?.fields?._canonical_uri;
+						if (
+							typeof existingUri === 'string' && existingUri.startsWith('blob:') && this.blobRegistry.has(existingUri)
+						) {
+							nextFields._canonical_uri = existingUri;
+						}
+					}
+				} else {
+					this.releaseBlobForTitle(targetTitle);
+				}
+				this.wiki.addTiddler(new $tw.Tiddler(nextFields));
+				const draftTitle = this.wiki.findDraft?.(targetTitle) || `Draft of '${targetTitle}'`;
+				if (this.wiki.tiddlerExists(draftTitle)) {
+					this.wiki.deleteTiddler(draftTitle);
+				}
+			};
+
+			const deleteOriginalIfPresent = (targetTitle) => {
+				if (!targetTitle) return;
+				if (this.wiki.tiddlerExists(targetTitle)) {
+					this.wiki.deleteTiddler(targetTitle);
+				}
+				this.releaseBlobForTitle(targetTitle);
+				const draftTitle = this.wiki.findDraft?.(targetTitle) || `Draft of '${targetTitle}'`;
+				if (this.wiki.tiddlerExists(draftTitle)) {
+					this.wiki.deleteTiddler(draftTitle);
+				}
+			};
+
+			if (action === 'keep-conflict') {
+				if (origTitle) {
+					applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
+				}
+			} else if (action === 'keep-local') {
+				if (origTitle) {
+					if (payload && payload.local && typeof payload.local === 'object') {
+						applyResolvedFields(origTitle, stripConflictMetadata(payload.local, origTitle));
+					} else if (payload && payload.local === null) {
+						deleteOriginalIfPresent(origTitle);
+					} else if (conflictTid.fields['tiddlypwa-conflict-source'] === 'local') {
+						applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
+					}
+				}
+			} else if (action === 'keep-remote') {
+				if (origTitle) {
+					if (payload && payload.remote && typeof payload.remote === 'object') {
+						applyResolvedFields(origTitle, stripConflictMetadata(payload.remote, origTitle));
+					} else if (payload && payload.remote === null) {
+						deleteOriginalIfPresent(origTitle);
+					} else if (conflictTid.fields['tiddlypwa-conflict-source'] === 'remote') {
+						applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
+					}
+				}
+			} else if (action === 'keep-edited') {
+				if (origTitle) {
+					const editedSource = (payload && payload.local && typeof payload.local === 'object')
+						? payload.local
+						: (payload && payload.remote && typeof payload.remote === 'object')
+						? payload.remote
+						: conflictTid.fields;
+					applyResolvedFields(origTitle, stripConflictMetadata(editedSource, origTitle));
+				}
+			} else if (action === 'confirm-delete') {
+				if (origTitle) {
+					deleteOriginalIfPresent(origTitle);
+				}
+			} else if (action === 'apply-merged') {
+				let parsed = null;
+				if (typeof mergedFields === 'string' && mergedFields.trim()) {
+					try {
+						parsed = JSON.parse(mergedFields);
+					} catch (e) {
+						this.logger.alert('Invalid mergedFields JSON in apply-merged', e);
+						return Promise.resolve();
+					}
+				} else if (mergedFields && typeof mergedFields === 'object') {
+					parsed = mergedFields;
+				}
+				if (!parsed || typeof parsed !== 'object') {
+					this.logger.alert('Missing mergedFields in apply-merged');
+					return Promise.resolve();
+				}
+				const targetTitle = origTitle || parsed.title;
+				if (targetTitle) {
+					applyResolvedFields(targetTitle, stripConflictMetadata(parsed, targetTitle));
+				}
+			}
+			// 'discard-conflict' keeps the canonical tiddler intact and deletes the conflict copy.
 			this.wiki.deleteTiddler(conflictTitle);
 			this.releaseBlobForTitle(conflictTitle);
 			this.updateConflictCount();
+			return origTitle ? this.pruneBaseAncestor(origTitle) : Promise.resolve();
 		}
 
 		checkDraftCollision(title, fullTid, mtime) {
@@ -2372,7 +2600,22 @@ Formatted with `deno fmt`.
 			const draftFields = draftTid?.fields || {};
 			const changedVsDraft = !this.tiddlersAreEqual(draftFields, fullTid, { checkDraftTitle: true });
 			if (changedVsBase && changedVsDraft) {
-				const conflictTid = this.createConflictTiddler(fullTid, title, 'remote', mtime || new Date());
+				const localDraftClean = { ...draftFields, title };
+				delete localDraftClean['draft.of'];
+				delete localDraftClean['draft.title'];
+				const baseFields = baseIsFull ? { ...baseTid.fields } : null;
+				const engine = this.getMergeEngine();
+				const mergeRes = engine ? engine.mergeTiddler(baseFields, localDraftClean, fullTid) : null;
+				const conflictMeta = {
+					kind: mergeRes?.kind && mergeRes.kind !== 'merged' ? mergeRes.kind : 'field-conflict',
+					deleteSide: mergeRes?.deleteSide || null,
+					conflictingFields: mergeRes?.conflictingFields?.length ? mergeRes.conflictingFields : ['text'],
+					autoMergedFields: mergeRes?.autoMergedFields || [],
+					base: baseFields,
+					local: localDraftClean,
+					remote: fullTid,
+				};
+				const conflictTid = this.createConflictTiddler(fullTid, title, 'remote', mtime || new Date(), conflictMeta);
 				if (
 					typeof conflictTid.fields._canonical_uri === 'string' && conflictTid.fields._canonical_uri.startsWith('blob:')
 				) {
@@ -2536,7 +2779,7 @@ Formatted with `deno fmt`.
 			return candidate;
 		}
 
-		createConflictTiddler(sourceTid, originalTitle, source, date) {
+		createConflictTiddler(sourceTid, originalTitle, source, date, conflictMeta = null) {
 			const conflictTitle = this.formatConflictTitle(originalTitle, date);
 			const originalTags = $tw.utils.parseStringArray(sourceTid.tags || '');
 			const newTags = Array.from(new Set([...originalTags, '$:/tags/TiddlyPWA/Conflict']));
@@ -2550,6 +2793,26 @@ Formatted with `deno fmt`.
 				'tiddlypwa-conflict-source': source,
 				'tiddlypwa-conflict-date': d.toISOString(),
 			};
+			if (conflictMeta && typeof conflictMeta === 'object') {
+				const kind = conflictMeta.kind || 'field-conflict';
+				const conflictingFields = Array.isArray(conflictMeta.conflictingFields) ? conflictMeta.conflictingFields : [];
+				const autoMergedFields = Array.isArray(conflictMeta.autoMergedFields) ? conflictMeta.autoMergedFields : [];
+				const deleteSide = conflictMeta.deleteSide || null;
+				conflictFields['tiddlypwa-conflict-kind'] = kind;
+				if (kind === 'delete-conflict' || deleteSide) {
+					conflictFields['tiddlypwa-conflict-delete-side'] = deleteSide || '';
+				}
+				conflictFields['tiddlypwa-conflict-fields'] = $tw.utils.stringifyList(conflictingFields);
+				conflictFields['tiddlypwa-conflict-payload'] = JSON.stringify({
+					kind,
+					conflictingFields,
+					autoMergedFields,
+					deleteSide,
+					base: conflictMeta.base || null,
+					local: conflictMeta.local || null,
+					remote: conflictMeta.remote || null,
+				});
+			}
 			return new $tw.Tiddler(conflictFields);
 		}
 
@@ -3905,6 +4168,7 @@ Formatted with `deno fmt`.
 						finalSbct = existing.sbct;
 					}
 					const baseMtime = existing ? (existing.baseMtime !== undefined ? existing.baseMtime : existing.mtime) : null;
+					const baseEnc = this.captureBaseEnc(existing);
 					const serverSyncState = existing?.serverSyncState ? structuredClone(existing.serverSyncState) : undefined;
 					let minTime = Date.now();
 					if (baseMtime instanceof Date && baseMtime.getTime() >= minTime) {
@@ -3926,6 +4190,7 @@ Formatted with `deno fmt`.
 						mtime: new Date(minTime), // Has to be unencrypted for sync conflict resolution
 						// also, *not* using the tiddler's modified field allows for importing tiddlers last modified in the past
 						baseMtime,
+						...(baseEnc ? { baseEnc } : {}),
 						...(serverSyncState ? { serverSyncState } : {}),
 					});
 				};
@@ -4033,6 +4298,7 @@ Formatted with `deno fmt`.
 				getReq.onsuccess = () => {
 					const existing = getReq.result;
 					const baseMtime = existing ? (existing.baseMtime !== undefined ? existing.baseMtime : existing.mtime) : null;
+					const baseEnc = this.captureBaseEnc(existing);
 					const serverSyncState = existing?.serverSyncState ? structuredClone(existing.serverSyncState) : undefined;
 					let minTime = Date.now();
 					if (baseMtime instanceof Date && baseMtime.getTime() >= minTime) {
@@ -4054,6 +4320,7 @@ Formatted with `deno fmt`.
 						mtime: new Date(minTime),
 						deleted: true,
 						baseMtime,
+						...(baseEnc ? { baseEnc } : {}),
 						...(serverSyncState ? { serverSyncState } : {}),
 					});
 				};
@@ -4351,6 +4618,8 @@ Formatted with `deno fmt`.
 			const idbWrites = [];
 			const conflictTiddlersToAdd = [];
 			const conflictedTitlesInPass = new Set();
+			const autoMergedHashes = new Set();
+			let autoMergedInPass = false;
 
 			for (const { thash, iv, ct, sbiv, sbct, mtime, deleted } of serverChanges) {
 				const dhash = b64dec(thash);
@@ -4390,111 +4659,180 @@ Formatted with `deno fmt`.
 						// Both deleted: no-op, retain deletion
 						idbWrites.push(remotetid);
 						titleHashesToDelete.add(thash);
-					} else if (ourtid && !ourtid.deleted && !remotetid.deleted) {
-						// Both edited concurrently
-						const ourDecrypted = await this.decryptRawTiddler(ourtid);
-						const remoteDecrypted = await this.decryptRawTiddler(remotetid);
+					} else if (ourtid) {
+						const baseDecrypted = await this.decryptBaseAncestor(ourtid);
+						const localDecrypted = ourtid.deleted ? null : await this.decryptRawTiddler(ourtid);
+						const remoteDecrypted = remotetid.deleted ? null : await this.decryptRawTiddler(remotetid);
 
-						if (this.tiddlersAreEqual(ourDecrypted, remoteDecrypted)) {
+						if (localDecrypted && remoteDecrypted && this.tiddlersAreEqual(localDecrypted, remoteDecrypted)) {
 							this.logger.log('False conflict suppressed (identical payload):', thash);
-							this.revokeTempBlob(ourDecrypted);
+							this.revokeTempBlob(baseDecrypted);
+							this.revokeTempBlob(localDecrypted);
 							this.revokeTempBlob(remoteDecrypted);
 							idbWrites.push(remotetid);
 							toDecrypt.push(remotetid);
 						} else {
-							const originalTitle = ourDecrypted?.title || remoteDecrypted?.title || 'Untitled';
-							if (isServerConflict || remotetid.mtime.getTime() >= ourMtime.getTime()) {
-								// Server canonical version wins; preserve local edit in conflict copy
-								this.logger.log('Server is canonical; preserving local conflict copy');
-								if (ourDecrypted) {
-									const conflictTid = this.createConflictTiddler(ourDecrypted, originalTitle, 'local', ourMtime);
-									if (
-										typeof conflictTid.fields._canonical_uri === 'string' &&
-										conflictTid.fields._canonical_uri.startsWith('blob:')
-									) {
-										this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
-									}
-									conflictTiddlersToAdd.push(conflictTid);
-									conflictedTitlesInPass.add(originalTitle);
-								}
-								this.revokeTempBlob(remoteDecrypted);
-								idbWrites.push(remotetid);
-								toDecrypt.push(remotetid);
-							} else {
-								// Local is newer and was accepted by server: local remains canonical, preserve remote copy
-								this.logger.log('Local is newer; keeping local canonical and saving remote conflict copy');
-								if (remoteDecrypted) {
-									const conflictTid = this.createConflictTiddler(
-										remoteDecrypted,
-										originalTitle,
-										'remote',
-										remotetid.mtime,
+							const engine = this.getMergeEngine();
+							const mergeResult = engine ? engine.mergeTiddler(baseDecrypted, localDecrypted, remoteDecrypted) : null;
+
+							if (mergeResult && mergeResult.status === 'clean') {
+								if (mergeResult.mergedFields === null) {
+									this.revokeTempBlob(baseDecrypted);
+									this.revokeTempBlob(localDecrypted);
+									this.revokeTempBlob(remoteDecrypted);
+									idbWrites.push(remotetid);
+									titleHashesToDelete.add(thash);
+								} else {
+									const mergedTitle = mergeResult.mergedFields.title || localDecrypted?.title ||
+										remoteDecrypted?.title || 'Untitled';
+									const encMerged = await this.encryptTiddlerFields(mergeResult.mergedFields, dhash.buffer);
+									const mergedMtime = new Date(
+										Math.max(Date.now(), serverMtime.getTime() + 1, ourMtime.getTime() + 1),
 									);
-									if (
-										typeof conflictTid.fields._canonical_uri === 'string' &&
-										conflictTid.fields._canonical_uri.startsWith('blob:')
-									) {
-										this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
+									const mergedRecord = {
+										thash: dhash.buffer,
+										iv: encMerged.iv,
+										ct: encMerged.ct,
+										sbiv: encMerged.sbiv,
+										sbct: encMerged.sbct,
+										mtime: mergedMtime,
+										baseMtime: serverMtime,
+										deleted: false,
+										_isAutoMerged: true,
+									};
+									this.revokeTempBlob(baseDecrypted);
+									this.revokeTempBlob(localDecrypted);
+									this.revokeTempBlob(remoteDecrypted);
+									idbWrites.push(mergedRecord);
+									toDecrypt.push(mergedRecord);
+									this.recordAutoMerge(mergedTitle);
+									autoMergedHashes.add(thash);
+									autoMergedInPass = true;
+									this.logger.log('3-way auto-merge succeeded cleanly for:', mergedTitle);
+								}
+							} else {
+								const isDeleteConflict = mergeResult?.kind === 'delete-conflict' ||
+									(localDecrypted === null) !== (remoteDecrypted === null);
+								const deleteSide = mergeResult?.deleteSide ||
+									(isDeleteConflict ? (localDecrypted === null ? 'local' : 'remote') : null);
+								const conflictKind = mergeResult?.kind && mergeResult.kind !== 'merged'
+									? mergeResult.kind
+									: (isDeleteConflict ? 'delete-conflict' : 'field-conflict');
+								const conflictMeta = {
+									kind: conflictKind,
+									deleteSide,
+									conflictingFields: mergeResult?.conflictingFields || (isDeleteConflict ? ['*'] : []),
+									autoMergedFields: mergeResult?.autoMergedFields || [],
+									base: baseDecrypted || null,
+									local: localDecrypted || null,
+									remote: remoteDecrypted || null,
+								};
+								const originalTitle = localDecrypted?.title || remoteDecrypted?.title ||
+									baseDecrypted?.title || 'Untitled';
+
+								if (isDeleteConflict) {
+									if (localDecrypted && !remoteDecrypted) {
+										// Local edit vs Remote delete: NEVER silently delete the edited version.
+										this.logger.log('Delete-vs-edit conflict (remote deleted); preserving local edit as conflict');
+										const conflictTid = this.createConflictTiddler(
+											localDecrypted,
+											originalTitle,
+											'local',
+											ourMtime,
+											conflictMeta,
+										);
+										if (
+											typeof conflictTid.fields._canonical_uri === 'string' &&
+											conflictTid.fields._canonical_uri.startsWith('blob:')
+										) {
+											this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
+										}
+										conflictTiddlersToAdd.push(conflictTid);
+										conflictedTitlesInPass.add(originalTitle);
+										this.revokeTempBlob(baseDecrypted);
+										if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
+											idbWrites.push(remotetid);
+											titleHashesToDelete.add(thash);
+										}
+									} else if (!localDecrypted && remoteDecrypted) {
+										// Local delete vs Remote edit: NEVER silently delete the edited version.
+										this.logger.log('Delete-vs-edit conflict (local deleted); preserving remote edit as conflict');
+										const conflictTid = this.createConflictTiddler(
+											remoteDecrypted,
+											originalTitle,
+											'remote',
+											remotetid.mtime,
+											conflictMeta,
+										);
+										if (
+											typeof conflictTid.fields._canonical_uri === 'string' &&
+											conflictTid.fields._canonical_uri.startsWith('blob:')
+										) {
+											this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
+										}
+										conflictTiddlersToAdd.push(conflictTid);
+										conflictedTitlesInPass.add(originalTitle);
+										this.revokeTempBlob(baseDecrypted);
+										if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
+											idbWrites.push(remotetid);
+											toDecrypt.push(remotetid);
+										}
+									} else {
+										this.revokeTempBlob(baseDecrypted);
+										idbWrites.push(remotetid);
+										if (remotetid.deleted) {
+											titleHashesToDelete.add(thash);
+										} else {
+											toDecrypt.push(remotetid);
+										}
 									}
-									conflictTiddlersToAdd.push(conflictTid);
-									conflictedTitlesInPass.add(originalTitle);
+								} else if (isServerConflict || remotetid.mtime.getTime() >= ourMtime.getTime()) {
+									// Server canonical version wins; preserve local edit in conflict copy
+									this.logger.log('Server is canonical; preserving local conflict copy');
+									if (localDecrypted) {
+										const conflictTid = this.createConflictTiddler(
+											localDecrypted,
+											originalTitle,
+											'local',
+											ourMtime,
+											conflictMeta,
+										);
+										if (
+											typeof conflictTid.fields._canonical_uri === 'string' &&
+											conflictTid.fields._canonical_uri.startsWith('blob:')
+										) {
+											this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
+										}
+										conflictTiddlersToAdd.push(conflictTid);
+										conflictedTitlesInPass.add(originalTitle);
+									}
+									this.revokeTempBlob(baseDecrypted);
+									this.revokeTempBlob(remoteDecrypted);
+									idbWrites.push(remotetid);
+									toDecrypt.push(remotetid);
+								} else {
+									// Local is newer and was accepted by server: local remains canonical, preserve remote copy
+									this.logger.log('Local is newer; keeping local canonical and saving remote conflict copy');
+									if (remoteDecrypted) {
+										const conflictTid = this.createConflictTiddler(
+											remoteDecrypted,
+											originalTitle,
+											'remote',
+											remotetid.mtime,
+											conflictMeta,
+										);
+										if (
+											typeof conflictTid.fields._canonical_uri === 'string' &&
+											conflictTid.fields._canonical_uri.startsWith('blob:')
+										) {
+											this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
+										}
+										conflictTiddlersToAdd.push(conflictTid);
+										conflictedTitlesInPass.add(originalTitle);
+									}
+									this.revokeTempBlob(baseDecrypted);
+									this.revokeTempBlob(localDecrypted);
 								}
-								this.revokeTempBlob(ourDecrypted);
-							}
-						}
-					} else if (ourtid && !ourtid.deleted && remotetid.deleted) {
-						// Local edit vs Remote delete
-						const ourDecrypted = await this.decryptRawTiddler(ourtid);
-						const originalTitle = ourDecrypted?.title || 'Untitled';
-						if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
-							// Remote delete is canonical: Apply deletion, preserve local edits in conflict copy
-							this.logger.log('Remote delete is canonical; preserving local edit in conflict copy');
-							if (ourDecrypted) {
-								const conflictTid = this.createConflictTiddler(ourDecrypted, originalTitle, 'local', ourMtime);
-								if (
-									typeof conflictTid.fields._canonical_uri === 'string' &&
-									conflictTid.fields._canonical_uri.startsWith('blob:')
-								) {
-									this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
-								}
-								conflictTiddlersToAdd.push(conflictTid);
-								conflictedTitlesInPass.add(originalTitle);
-							}
-							idbWrites.push(remotetid);
-							titleHashesToDelete.add(thash);
-						} else {
-							// Local edit is newer: Local edit resurrects tiddler
-							this.revokeTempBlob(ourDecrypted);
-							this.logger.log('Local edit is newer than remote delete; resurrecting local');
-						}
-					} else if (ourtid && ourtid.deleted && !remotetid.deleted) {
-						// Local delete vs Remote edit
-						const remoteDecrypted = await this.decryptRawTiddler(remotetid);
-						const originalTitle = remoteDecrypted?.title || 'Untitled';
-						if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
-							// Remote edit is newer: Remote edit resurrects tiddler
-							this.revokeTempBlob(remoteDecrypted);
-							this.logger.log('Remote edit is canonical; applying remote edit');
-							idbWrites.push(remotetid);
-							toDecrypt.push(remotetid);
-						} else {
-							// Local delete is newer: Delete wins, preserve remote edit in conflict copy
-							this.logger.log('Local delete is newer than remote edit; preserving remote edit in conflict copy');
-							if (remoteDecrypted) {
-								const conflictTid = this.createConflictTiddler(
-									remoteDecrypted,
-									originalTitle,
-									'remote',
-									remotetid.mtime,
-								);
-								if (
-									typeof conflictTid.fields._canonical_uri === 'string' &&
-									conflictTid.fields._canonical_uri.startsWith('blob:')
-								) {
-									this.bindBlobTitle(conflictTid.fields.title, conflictTid.fields._canonical_uri);
-								}
-								conflictTiddlersToAdd.push(conflictTid);
-								conflictedTitlesInPass.add(originalTitle);
 							}
 						}
 					} else {
@@ -4527,6 +4865,8 @@ Formatted with `deno fmt`.
 				const txn = this.db.transaction('tiddlers', 'readwrite');
 				const store = txn.objectStore('tiddlers');
 				for (const tid of idbWrites) {
+					const isAutoMerged = Boolean(tid._isAutoMerged);
+					const serverCanonicalMtime = isAutoMerged ? tid.baseMtime : tid.mtime;
 					const getReq = store.get(tid.thash);
 					getReq.onsuccess = () => {
 						const current = getReq.result;
@@ -4548,11 +4888,20 @@ Formatted with `deno fmt`.
 								[...localChangesByHash.keys()].find((k) => arrayEq(localChangesByHash.get(k).thash, tid.thash)),
 							);
 							if (snapshotEntry && current.mtime.getTime() > snapshotEntry.mtime.getTime()) {
-								nextState[serverKey] = { baseMtime: tid.mtime, syncedLocalMtime: null };
+								nextState[serverKey] = { baseMtime: serverCanonicalMtime, syncedLocalMtime: null };
 								current.serverSyncState = nextState;
-								current.baseMtime = tid.mtime;
-								if (current.mtime.getTime() <= tid.mtime.getTime()) {
-									current.mtime = new Date(tid.mtime.getTime() + 1);
+								current.baseMtime = serverCanonicalMtime;
+								if (!isAutoMerged && !tid.deleted && tid.iv && tid.ct) {
+									current.baseEnc = {
+										iv: tid.iv,
+										ct: tid.ct,
+										...(tid.sbiv && tid.sbct ? { sbiv: tid.sbiv, sbct: tid.sbct } : {}),
+									};
+								} else {
+									delete current.baseEnc;
+								}
+								if (current.mtime.getTime() <= serverCanonicalMtime.getTime()) {
+									current.mtime = new Date(serverCanonicalMtime.getTime() + 1);
 								}
 								store.put(current);
 								skippedByNewerLocalEdit.add(tid);
@@ -4560,11 +4909,16 @@ Formatted with `deno fmt`.
 							}
 						}
 						nextState[serverKey] = {
-							baseMtime: tid.mtime,
-							syncedLocalMtime: tid.mtime instanceof Date ? tid.mtime.getTime() : null,
+							baseMtime: serverCanonicalMtime,
+							syncedLocalMtime: isAutoMerged ? null : (tid.mtime instanceof Date ? tid.mtime.getTime() : null),
 						};
-						tid.serverSyncState = nextState;
-						store.put(tid);
+						const recordToStore = isAutoMerged ? { ...tid } : tid;
+						if (isAutoMerged) {
+							delete recordToStore._isAutoMerged;
+						}
+						delete recordToStore.baseEnc;
+						recordToStore.serverSyncState = nextState;
+						store.put(recordToStore);
 					};
 				}
 				await new Promise((resolve, reject) => {
@@ -4614,19 +4968,19 @@ Formatted with `deno fmt`.
 			}
 
 			// Update baseMtime for successfully synced local changes that did not conflict.
-			// Read-modify-write: only touch baseMtime and per-server sync state, keeping local mtime monotonic.
+			// Read-modify-write: only touch baseMtime, baseEnc, and per-server sync state, keeping local mtime monotonic.
 			const nonConflictedLocalHashes = [];
 			for (const [b64hash, tid] of localChangesByHash) {
-				if (!conflictSet.has(b64hash)) {
+				if (!conflictSet.has(b64hash) && !autoMergedHashes.has(b64hash)) {
 					const newBaseMtime = successMap.get(b64hash) || tid.mtime;
 					if (newBaseMtime > newestChg) newestChg = newBaseMtime;
-					nonConflictedLocalHashes.push({ thash: tid.thash, newBaseMtime, oldMtime: tid.mtime });
+					nonConflictedLocalHashes.push({ thash: tid.thash, newBaseMtime, oldMtime: tid.mtime, syncedTid: tid });
 				}
 			}
 			if (nonConflictedLocalHashes.length > 0) {
 				const txn = this.db.transaction('tiddlers', 'readwrite');
 				const store = txn.objectStore('tiddlers');
-				for (const { thash, newBaseMtime, oldMtime } of nonConflictedLocalHashes) {
+				for (const { thash, newBaseMtime, oldMtime, syncedTid } of nonConflictedLocalHashes) {
 					const getReq = store.get(thash);
 					getReq.onsuccess = () => {
 						const current = getReq.result;
@@ -4641,6 +4995,17 @@ Formatted with `deno fmt`.
 							};
 							current.serverSyncState = nextState;
 							current.baseMtime = newBaseMtime;
+							if (unchangedDuringFetch) {
+								delete current.baseEnc;
+							} else if (syncedTid && !syncedTid.deleted && syncedTid.iv && syncedTid.ct) {
+								current.baseEnc = {
+									iv: syncedTid.iv,
+									ct: syncedTid.ct,
+									...(syncedTid.sbiv && syncedTid.sbct ? { sbiv: syncedTid.sbiv, sbct: syncedTid.sbct } : {}),
+								};
+							} else {
+								delete current.baseEnc;
+							}
 							store.put(current);
 						}
 					};
@@ -4649,6 +5014,14 @@ Formatted with `deno fmt`.
 					txn.oncomplete = resolve;
 					txn.onerror = () => reject(txn.error);
 				});
+			}
+
+			if (autoMergedInPass) {
+				if (this.isSyncing) {
+					this.wantResync = true;
+				} else {
+					this.backgroundSync();
+				}
 			}
 
 			// Add conflict copies to wiki runtime (which triggers syncer save and server replication)

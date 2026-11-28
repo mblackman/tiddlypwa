@@ -5,7 +5,8 @@ tags: $:/tags/PageTemplate
 <$reveal type="nomatch" state="$:/temp/HideConflictBanner" text="yes">
 <div class="tc-plugin-reload-warning tiddlypwa-banner-warning" role="alert">
   <div>
-    <strong>⚠️ Sync conflict detected:</strong> one or more conflict copies were preserved.
+    <strong>Sync conflict detected:</strong>
+    <$count filter="[tag[$:/tags/TiddlyPWA/Conflict]]"/> unresolved conflict(s) require your review.
     <$button message="tiddlypwa-open-conflicts" class="tc-btn-small">
       Review Conflicts
     </$button>

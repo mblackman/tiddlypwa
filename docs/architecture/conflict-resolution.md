@@ -1,64 +1,99 @@
-# Conflict Detection & Non-Destructive Resolution
+# Conflict Detection, 3-Way Auto-Merge & Non-Destructive Resolution
 
-In an offline-first system where devices operate disconnected for hours or days, concurrent updates to the same document are inevitable. TiddlyPWA implements a **content-aware, non-destructive conflict resolution engine** that preserves data integrity while preventing silent overwrites.
-
----
-
-## 1. Conflict Detection Philosophy
-
-1. **Zero Data Loss**: When two devices diverge, neither edit is discarded. One version is chosen as canonical; the other is safely preserved as a dedicated conflict tiddler.
-2. **False Conflict Suppression**: If two devices make identical edits (or save without changing content), the engine detects payload equality (including binary `_canonical_uri` blob SHA-256 digests) and suppresses false conflict warnings.
-3. **Transparent User Workflows**: Conflicts are announced via toast notifications, marked with a prominent banner, and managed within a dedicated Control Panel workspace.
-4. **Server-Guarded Optimistic Concurrency Control (OCC)**: While the server has zero knowledge of plaintext content, it enforces optimistic locking on ciphertext metadata: clients supply `baseMtime` (the timestamp of the version an edit was branched from, or `null` for a new tiddler). If the server already holds an update newer than `baseMtime`, the server rejects the overwrite, returns the conflicting title hash in `conflicts`, and streams the canonical server version to the client for non-destructive local resolution.
+In an offline-first system where devices operate disconnected for hours or days, concurrent updates to the same document are inevitable. TiddlyPWA implements a **deterministic 3-way field-level auto-merge engine** paired with **hard escalation rules** and an **inline visual diff resolver** that prevents silent overwrites and eliminates unnecessary manual conflict resolution.
 
 ---
 
-## 2. Optimistic Concurrency Control (OCC) & The Conflict Matrix
+## 1. Conflict Detection & Auto-Merge Philosophy
 
-When a client synchronizes, changes are evaluated against the server's state using `baseMtime`. If a conflict occurs (or if `ourtid` exists concurrently in `localChangesByHash`), the engine evaluates the **4-Way Conflict Matrix**:
+1. **Zero Silent Data Loss**: Disjoint concurrent edits merge automatically; colliding edits and delete-vs-edit races never discard user data and always escalate to a dedicated conflict tiddler.
+2. **Deterministic 3-Way Auto-Merge**: When a common ancestor (`base`) snapshot is available, `merge_engine.js` merges disjoint field changes, set-merges `tags` (preserving `[[bracketed tags]]`), and merges non-overlapping line edits in plain/wikitext/markdown `text` without interrupting the user.
+3. **False Conflict Suppression**: If two devices make identical edits (or save without changing semantic content), the engine detects payload equality (including binary `_canonical_uri` blob SHA-256 digests) and suppresses false conflict warnings.
+4. **Server-Guarded Optimistic Concurrency Control (OCC)**: While the server has zero knowledge of plaintext content, it enforces optimistic locking on ciphertext metadata: clients supply `baseMtime` (the timestamp of the version an edit was branched from, or `null` for a new tiddler). If the server already holds an update newer than `baseMtime`, the server rejects the overwrite, returns the conflicting title hash in `conflicts`, and streams the canonical server version to the client for local 3-way merge or non-destructive escalation.
+
+---
+
+## 2. Deterministic 3-Way Merge Engine (`merge_engine.js`)
+
+The pure, zero-dependency TiddlyWiki library module [`plugins/tiddlypwa/merge_engine.js`](../../plugins/tiddlypwa/merge_engine.js) (`$:/plugins/mblackman/tiddlypwa/merge_engine.js`) implements deterministic reconciliation via `mergeTiddler(base, local, remote)` and `computeLineDiff(localText, remoteText, baseText?)`.
 
 ```mermaid
 flowchart TD
-    ConflictDetected["Conflict Detected for thash\n(Server reports conflict or local & remote changes overlap)"]
-
-    ConflictDetected --> MatrixCheck{Check Change Types}
-
-    MatrixCheck -->|Both Edited| DecryptBoth[Decrypt Local & Remote Tiddlers]
-    DecryptBoth --> EqCheck{tiddlersAreEqual?}
-    EqCheck -->|Yes| Suppress[Suppress False Conflict\nApply Server Version to IDB]
-    EqCheck -->|No| CompareTimes{isServerConflict OR remote >= local?}
-    CompareTimes -->|Server Canonical| RemoteWins[Remote/Canonical Applied to IDB\nSave Local Copy as Conflict Tiddler]
-    CompareTimes -->|Local Newer & Accepted| LocalWins[Local Remains Canonical\nSave Remote Copy as Conflict Tiddler]
-
-    MatrixCheck -->|Local Edit vs Remote Delete| LEditRDel{isServerConflict OR remote > local?}
-    LEditRDel -->|Yes: Remote Delete Canonical| DelWins1[Apply Delete to IDB\nSave Local Edit as Conflict Tiddler]
-    LEditRDel -->|No: Local Edit Newer| LocalResurrect[Local Edit Wins\nResurrects Tiddler]
-
-    MatrixCheck -->|Local Delete vs Remote Edit| LDelREdit{isServerConflict OR remote > local?}
-    LDelREdit -->|Yes: Remote Edit Canonical| RemoteResurrect[Remote Edit Wins\nResurrects Tiddler in IDB]
-    LDelREdit -->|No: Local Delete Newer| DelWins2[Delete Wins in IDB\nSave Remote Edit as Conflict Tiddler]
-
-    MatrixCheck -->|Both Deleted| BothDel[Idempotent No-Op\nRetain Deletion in IDB]
+    Detect["OCC Conflict or Concurrent Local/Remote Edit"] --> Decrypt["Phase 1: Decrypt base, local, remote outside IDB txn"]
+    Decrypt --> DeleteCheck{"Both null?"}
+    DeleteCheck -->|Yes| BothDel["Clean: idempotent tombstone\nkind: merged, mergedFields: null"]
+    DeleteCheck -->|No| DeleteVsEdit{"Exactly one side null?"}
+    DeleteVsEdit -->|Yes| EscDel["Escalate: delete-conflict\nNever silently delete edited version"]
+    DeleteVsEdit -->|No| BinaryCheck{"isBinaryOrStructuredTiddler\non base, local, or remote?"}
+    BinaryCheck -->|Yes| BinEq{"Semantically equal?"}
+    BinEq -->|Yes| CleanBin["Clean: suppress false conflict"]
+    BinEq -->|No| EscBin["Escalate: binary-conflict\nNo line or field auto-merge"]
+    BinaryCheck -->|No| BaseCheck{"base snapshot available?"}
+    BaseCheck -->|No| TwoWay["Conservative 2-Way Fallback\nIdentical fields merge; differing fields escalate"]
+    BaseCheck -->|Yes| ThreeWay["3-Way Field-Level Merge\nDisjoint fields + tags set-merge + non-overlapping text hunks"]
+    ThreeWay --> ResultCheck{"Any field or text collision?"}
+    ResultCheck -->|No| AutoMerge["Clean Auto-Merge\nApply mergedFields, queue sync,\nincrement TiddlyPWAAutoMergeCount"]
+    ResultCheck -->|Yes| EscField["Escalate: field-conflict\nPersist conflict tiddler + structured payload"]
+    TwoWay --> ResultCheck
 ```
 
-### Detailed Scenario Specifications
+### Merge Rules
 
-| Scenario                     | Local State | Remote State | Timestamp Precedence          | Canonical Outcome             | Conflict Copy Generated              |
-| :--------------------------- | :---------- | :----------- | :---------------------------- | :---------------------------- | :----------------------------------- |
-| **Edit vs Edit (Identical)** | Modified    | Modified     | Any                           | Remote applied                | **None** (False conflict suppressed) |
-| **Edit vs Edit (Divergent)** | Modified    | Modified     | `local.mtime > remote.mtime`  | Local remains active          | **Remote** saved as conflict tiddler |
-| **Edit vs Edit (Divergent)** | Modified    | Modified     | `remote.mtime >= local.mtime` | Remote applied                | **Local** saved as conflict tiddler  |
-| **Edit vs Delete**           | Modified    | Deleted      | `remote.mtime > local.mtime`  | Deleted from active wiki      | **Local** saved as conflict tiddler  |
-| **Edit vs Delete**           | Modified    | Deleted      | `local.mtime >= remote.mtime` | Local edit wins (resurrects)  | **None**                             |
-| **Delete vs Edit**           | Deleted     | Modified     | `remote.mtime > local.mtime`  | Remote edit wins (resurrects) | **None**                             |
-| **Delete vs Edit**           | Deleted     | Modified     | `local.mtime >= remote.mtime` | Deleted from active wiki      | **Remote** saved as conflict tiddler |
-| **Delete vs Delete**         | Deleted     | Deleted      | Any                           | Deleted                       | **None** (Idempotent tombstone)      |
+1. **Disjoint Field Auto-Merge**:
+   - Each field is compared against `base`. If only `local` modified field `X` and only `remote` modified field `Y`, both changes are accepted into `mergedFields` and recorded in `autoMergedFields`.
+2. **3-Way `tags` Set-Merge (`parseTitleList` / `stringifyTitleList`)**:
+   - Tags are parsed with TiddlyWiki title-list semantics so multi-word tags such as `[[Multi Word Tag]]` remain intact and are never split on internal spaces.
+   - The merged tag set is computed deterministically as:
+     ```text
+     mergedTags = (baseTags - removedByLocal - removedByRemote) U addedByLocal U addedByRemote
+     ```
+   - `stringifyTitleList` re-quotes any tag containing whitespace or brackets with `[[...]]`.
+3. **3-Way Non-Overlapping Line Merge (`text`)**:
+   - For plain text, wikitext, and markdown tiddlers, `computeLineDiff` computes line hunks relative to `base.text`.
+   - Strictly non-overlapping edits (for example, Device A edits line 2 while Device B edits line 20) auto-merge cleanly into `textMerge.text` with `textMerge.status === 'clean'`.
+   - Overlapping or adjacent conflicting hunks escalate with `textMerge.status === 'conflict'` and structured `DiffHunk[]` entries (`type: 'context' | 'local' | 'remote' | 'conflict' | 'added' | 'removed'`) for the visual diff UI.
+4. **Volatile `modified` / `modifier` Handling**:
+   - Differences in `modified` or `modifier` alone never trigger a conflict when all semantic fields merge cleanly.
+   - On a clean merge, the engine selects the latest `modified` timestamp and its corresponding `modifier`.
+5. **Conservative 2-Way Fallback (`base == null`)**:
+   - If no `base` ancestor exists (for example, two devices independently created the same title while offline, or a legacy record predates ancestor tracking), `mergeTiddler` performs a conservative 2-way comparison.
+   - Identical semantic fields merge cleanly; any differing semantic field escalates to `field-conflict` (while still computing `textMerge` hunks if `text` differs so the UI can render a diff).
+6. **Silent Auto-Merge Telemetry**:
+   - When `mergeTiddler` returns `status: 'clean'`, `main.js` applies `mergedFields` to IndexedDB and the TiddlyWiki store, queues a sync to replicate the converged result, increments `$:/status/TiddlyPWAAutoMergeCount`, and records the title in `$:/status/TiddlyPWALastAutoMerge`. No conflict tiddler is created and `banner-conflict.tid` is not shown.
 
 ---
 
-## 3. False Conflict Suppression (`tiddlersAreEqual`)
+## 3. Hard Escalation Rules
 
-To avoid spamming users with unnecessary conflict prompts when saving identical changes from multiple tabs or devices, `PWAStorage.tiddlersAreEqual()` compares decoded payloads while ignoring volatile timestamps and revision fields, and comparing binary blob tiddlers by their tracked SHA-256 digests (`blobRegistry`):
+Certain conflict classes are never auto-merged:
+
+| Conflict Class                              | Trigger Condition                                                                                                                                                                                                                                                            | Merge Engine Output                                                                                                                               | User Resolution Path                                                                                                                           |
+| :------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Delete vs Edit**                          | `local === null` XOR `remote === null`                                                                                                                                                                                                                                       | `status: 'conflict'`, `kind: 'delete-conflict'`, `deleteSide: 'local' \| 'remote'`, `conflictingFields: ['*']`                                    | Escalates with edited version preserved; user chooses **Keep Edited** or **Confirm Delete**. Never silently deletes an edited tiddler.         |
+| **Binary / Structured MIME**                | `isBinaryOrStructuredTiddler(fields)` is true on `base`, `local`, or `remote` (`image/*`, `audio/*`, `video/*`, `application/pdf`, `application/json`, `application/x-tiddler-dictionary`, `application/octet-stream`, `encoding === 'base64'`, or `_canonical_uri` present) | If semantically identical (ignoring `modified`/`modifier`/`revision`), returns `clean`; otherwise `status: 'conflict'`, `kind: 'binary-conflict'` | Never line-merged or field-auto-merged; user chooses **Keep Local** or **Keep Remote**.                                                        |
+| **Overlapping Text / Same-Field Collision** | Both `local` and `remote` modify the same non-tag field to different values, or edit overlapping/adjacent lines of `text`                                                                                                                                                    | `status: 'conflict'`, `kind: 'field-conflict'`, `conflictingFields` populated, `textMerge.hunks` populated                                        | User inspects inline diff, picks field values or edits merged text, and clicks **Save Merged Resolution**, **Keep Local**, or **Keep Remote**. |
+| **Delete vs Delete**                        | `local === null && remote === null`                                                                                                                                                                                                                                          | `status: 'clean'`, `kind: 'merged'`, `mergedFields: null`                                                                                         | Idempotent tombstone; no conflict raised.                                                                                                      |
+
+---
+
+## 4. IndexedDB Ancestor (`base`) Snapshot Lifecycle
+
+To enable accurate 3-way merges without bloating local browser storage, `main.js` maintains an encrypted `base` ancestor snapshot per diverged tiddler in IndexedDB:
+
+1. **Lazy Capture on Local Divergence**:
+   - Clean, synced tiddlers do not duplicate their payload into a `base` snapshot.
+   - Only when a local edit or local deletion diverges from the last-synced state does `main.js` preserve the encrypted last-synced snapshot (for example, `baseEnc` on the IndexedDB `tiddlers` record) alongside the dirty local ciphertext.
+   - If the user makes multiple edits while offline before syncing, the original last-synced `base` snapshot is preserved intact rather than overwritten by intermediate drafts.
+2. **Immediate Pruning (Zero Unbounded Growth)**:
+   - As soon as a dirty tiddler cleanly syncs (`successes`), cleanly auto-merges and syncs, or finishes conflict resolution (`resolveConflict`), its stored `base` snapshot is immediately cleared/pruned.
+3. **Encrypted at Rest**:
+   - Ancestor snapshots remain encrypted with the same AES-GCM key material as active tiddlers; plaintext is never persisted to IndexedDB.
+
+---
+
+## 5. False Conflict Suppression (`tiddlersAreEqual`)
+
+To avoid unnecessary conflict prompts when saving identical changes from multiple tabs or devices, `PWAStorage.tiddlersAreEqual()` compares decoded payloads while ignoring volatile timestamps and revision fields, and comparing binary blob tiddlers by their tracked SHA-256 digests (`blobRegistry`):
 
 ```javascript
 tiddlersAreEqual(a, b, { checkDraftTitle = false } = {}) {
@@ -72,11 +107,11 @@ tiddlersAreEqual(a, b, { checkDraftTitle = false } = {}) {
 }
 ```
 
-If the payload fields and body match, the sync engine treats the collision as redundant and transparently accepts the server state. Open drafts are also checked against incoming remote updates so remote edits arriving while a user is mid-draft produce a preserved conflict copy rather than silently overwriting the draft.
+Open drafts are also checked against incoming remote updates so remote edits arriving while a user is mid-draft produce a preserved conflict copy rather than silently overwriting the draft.
 
 ---
 
-## 4. Tombstone Pruning, Reset & Bundled Plugin Safety
+## 6. Tombstone Pruning, Reset & Bundled Plugin Safety
 
 1. **90-Day Tombstone Pruning & `tombstoneReset`**:
    - During daily maintenance (`server/scheduler.ts`), the server prunes deleted tombstones older than 90 days and advances the wiki's `tombstone_horizon`.
@@ -88,9 +123,9 @@ If the payload fields and body match, the sync engine treats the collision as re
 
 ---
 
-## 5. Conflict Tiddler Data Model
+## 7. Conflict Tiddler Metadata Contract
 
-When a superseded version is preserved, it is created as a first-class tiddler with standardized metadata:
+When `mergeTiddler` returns `status: 'conflict'`, the superseded or escalated version is persisted as a first-class conflict tiddler with standardized metadata.
 
 ### Naming Convention
 
@@ -110,42 +145,61 @@ If multiple conflicts arise for the same title within the same second, an increm
 - **`tiddlypwa-conflict-of`**: Plaintext title of the canonical tiddler this conflict relates to.
 - **`tiddlypwa-conflict-source`**: Origin of the preserved version (`local` or `remote`).
 - **`tiddlypwa-conflict-date`**: ISO 8601 timestamp of when the conflicted edit was authored.
+- **`tiddlypwa-conflict-kind`**: Structured conflict category (`field-conflict`, `binary-conflict`, or `delete-conflict`).
+- **`tiddlypwa-conflict-delete-side`**: Set to `local` or `remote` when `tiddlypwa-conflict-kind` is `delete-conflict` (empty otherwise).
+- **`tiddlypwa-conflict-fields`**: Space/bracket-formatted TiddlyWiki title list of `result.conflictingFields`.
+- **`tiddlypwa-conflict-payload`**: JSON-serialized structured payload used by the inline resolver widget:
+  ```json
+  {
+  	"kind": "field-conflict",
+  	"conflictingFields": ["text"],
+  	"autoMergedFields": ["tags"],
+  	"deleteSide": null,
+  	"base": { "title": "Example", "text": "..." },
+  	"local": { "title": "Example", "text": "..." },
+  	"remote": { "title": "Example", "text": "..." }
+  }
+  ```
 
 ---
 
-## 6. User Interface & Resolution Workflow
+## 8. Inline Visual Diff & Field-Picker Resolver UX (`diff_widget.js`)
 
-### 1. Alert Notification
+### 1. Warning Banner & Auto-Merge Status
 
-Upon completing a sync that produced conflict copies, the client updates the conflict counter and ensures the conflict banner is visible:
+- Escalated conflicts update `$:/status/TiddlyPWAConflictsCount` and display the top-of-page warning banner [`plugins/tiddlypwa/banner-conflict.tid`](../../plugins/tiddlypwa/banner-conflict.tid) (`.tiddlypwa-banner-warning`) with a `Review Conflicts` (`tiddlypwa-open-conflicts`) button.
+- Clean 3-way auto-merges never trigger the warning banner; they increment `$:/status/TiddlyPWAAutoMergeCount`, which is shown as a subtle status line in the Conflicts panel when greater than 0.
 
-- Tiddler: `$:/plugins/mblackman/tiddlypwa/banner-conflict`
-- Status Counter: Updates `$:/status/TiddlyPWAConflictsCount`
+### 2. Conflict Resolver Widget (`$tiddlypwa-conflict-resolver`)
 
-### 2. Persistent Warning Banner
+[`plugins/tiddlypwa/config-conflicts.tid`](../../plugins/tiddlypwa/config-conflicts.tid) (under **ControlPanel -> Storage and Sync -> Conflicts**) mounts `<$tiddlypwa-conflict-resolver conflictTitle=<<currentTiddler>>/>` implemented by [`plugins/tiddlypwa/diff_widget.js`](../../plugins/tiddlypwa/diff_widget.js). Each conflict renders inside `.tiddlypwa-conflict-card[data-conflict-kind="<kind>"]` with a badge (`.tiddlypwa-conflict-badge`):
 
-A top-of-page warning banner is injected via `$:/tags/PageTemplate`:
+- **`field-conflict` (`Field Conflict`)**:
+  - Renders a color-coded inline unified line diff inside `.tiddlypwa-diff-view` (`.tiddlypwa-diff-line-context`, `.tiddlypwa-diff-line-local`, `.tiddlypwa-diff-line-remote`, `.tiddlypwa-diff-line-conflict`) with a desktop side-by-side toggle (`.tiddlypwa-diff-mode-toggle`, hidden/stacked below `720px` for mobile ergonomics).
+  - Renders per-field Local/Remote pickers (`.tiddlypwa-field-picker-row[data-field="<name>"]`) for non-text conflicting fields (`tags`, custom fields, etc.).
+  - Provides an editable `textarea.tiddlypwa-merged-text` pre-populated with best-effort merged text so the user can combine edits and click **Save Merged Resolution** (`button.tiddlypwa-btn-save-merged`).
+  - Always provides fast **Keep Local** and **Keep Remote** buttons.
+- **`binary-conflict` (`Binary Conflict`)**:
+  - Displays metadata and previews of the local vs remote binary/structured tiddler without attempting line diffs.
+  - Provides fast **Keep Local** and **Keep Remote** buttons.
+- **`delete-conflict` (`Delete vs Edit`)**:
+  - Explains which side deleted and which side edited, previews the edited content, and provides **Keep Edited** and **Confirm Delete** actions.
+- **Legacy Fallback**:
+  - Conflict tiddlers created before structured payloads existed gracefully fall back to side-by-side text comparison and legacy `keep-conflict` / `discard-conflict` actions.
 
-- Rendered by: [`plugins/tiddlypwa/banner-conflict.tid`](../../plugins/tiddlypwa/banner-conflict.tid)
-- Provides a direct action button: `Review Conflicts` (navigates to Control Panel).
+### 3. Resolution Message Actions (`tiddlypwa-resolve-conflict`)
 
-### 3. Conflict Resolution Control Panel
+The widget dispatches `tiddlypwa-resolve-conflict` with `{ conflictTitle, action, mergedFields? }`, handled in `main.js`:
 
-Located under **ControlPanel -> Storage and Sync -> Conflicts** ([`plugins/tiddlypwa/config-conflicts.tid`](../../plugins/tiddlypwa/config-conflicts.tid)):
-
-For each conflicted tiddler, the user can inspect both copies side by side and choose one of two actions:
-
-1. **"Keep This Version"**:
-   - Overwrites the original canonical tiddler with the text and tags from the conflict copy.
-   - Cleanses conflict fields (`tiddlypwa-conflict-of`, `tiddlypwa-conflict-source`, `tiddlypwa-conflict-date`).
-   - Removes `$:/tags/TiddlyPWA/Conflict`.
-   - Automatically deletes the conflict tiddler.
-2. **"Discard Conflict Copy"**:
-   - Deletes the conflict tiddler, accepting the current canonical version.
+- **`apply-merged`**: Parses `mergedFields` JSON, strips all `tiddlypwa-conflict-*` fields and `$:/tags/TiddlyPWA/Conflict`, writes the resolved tiddler to `origTitle`, deletes the conflict tiddler, and prunes the `base` ancestor.
+- **`keep-local` / `keep-remote`**: Applies the `local` or `remote` snapshot from `tiddlypwa-conflict-payload`, strips conflict metadata, deletes the conflict tiddler, and prunes `base`.
+- **`keep-edited`**: Restores the live edited tiddler to `origTitle`, strips conflict metadata, deletes the conflict tiddler, and prunes `base`.
+- **`confirm-delete`**: Deletes `origTitle` (if present), deletes the conflict tiddler, and prunes `base`.
+- **`keep-conflict` / `discard-conflict`**: Legacy actions retained for backward compatibility with older conflict copies.
 
 ---
 
-## 7. IndexedDB Transaction Decoupling
+## 9. IndexedDB Transaction Decoupling
 
 ### The Asynchronous Transaction Problem
 
@@ -154,13 +208,13 @@ Because WebCrypto operations (`crypto.subtle.decrypt`, `crypto.subtle.encrypt`) 
 
 ### The Solution Architecture
 
-TiddlyPWA enforces strict decoupling:
+TiddlyPWA enforces strict 3-phase decoupling across both ancestor tracking and 3-way merge resolution:
 
-1. **Phase 1: In-Memory Decryption & Resolution**
-   - Read dirty local records and incoming server records into memory.
-   - Perform all `crypto.subtle.decrypt` calls asynchronously outside of any IDB transaction.
-   - Run `tiddlersAreEqual` and construct `idbWrites` and `conflictTiddlersToAdd` arrays in memory.
+1. **Phase 1: In-Memory Decryption & 3-Way Merge**
+   - Read dirty local records (including any encrypted `base` ancestor snapshot) and incoming server records into memory.
+   - Perform all `crypto.subtle.decrypt` calls for `base`, `local`, and `remote` asynchronously outside of any IDB transaction.
+   - Run `mergeTiddler(base, local, remote)` and `tiddlersAreEqual`, encrypt any auto-merged payloads, and construct `idbWrites` and `conflictTiddlersToAdd` arrays in memory.
 2. **Phase 2: Synchronous Batch Commit**
-   - Open a single `readwrite` transaction on the `tiddlers` store and apply all `store.put(...)` writes synchronously in one turn before awaiting `txn.oncomplete`.
+   - Open a single `readwrite` transaction on the `tiddlers` store and apply all `store.put(...)` writes (including `base` snapshot updates and pruning) synchronously in one turn before awaiting `txn.oncomplete`.
 3. **Phase 3: Runtime Notification**
-   - Add conflict copies into the TiddlyWiki runtime store (`this.wiki.addTiddler(...)`), which automatically initiates background encryption and server replication for the newly generated conflict copies.
+   - Apply auto-merged tiddlers or add conflict copies into the TiddlyWiki runtime store (`this.wiki.addTiddler(...)`), which updates status tiddlers and initiates background encryption and server replication.
