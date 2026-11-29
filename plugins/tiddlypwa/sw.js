@@ -279,6 +279,152 @@ async function readPushState(key) {
 	}
 }
 
+const BADGE_STATE_KEY = 'badgeState';
+let swBadgeState = {
+	unreadPushCount: 0,
+	conflictCount: 0,
+	unsyncedCount: 0,
+	enabled: true,
+	includeUnsynced: false,
+	badgeCount: 0,
+};
+
+/**
+ * Coerces a candidate badge counter into a non-negative integer.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeBadgeCount(value) {
+	if (value === undefined || value === null || value === '') return 0;
+	const num = typeof value === 'number' ? value : Number(value);
+	if (!Number.isFinite(num) || num <= 0) return 0;
+	return Math.floor(num);
+}
+
+/**
+ * Applies a badge count via `self.navigator.setAppBadge` / `clearAppBadge` when supported.
+ * Never throws if the platform does not support or rejects badging.
+ * @param {number} count
+ * @param {boolean} enabled
+ * @returns {Promise<void>}
+ */
+async function applySwAppBadge(count, enabled) {
+	const nav = self.navigator;
+	if (!nav || typeof nav.setAppBadge !== 'function') return;
+	// Chromium's headless shell exposes WorkerNavigator.setAppBadge without registering
+	// blink.mojom.BadgeService for service worker scopes, which terminates the renderer process.
+	if (typeof nav.userAgent === 'string' && nav.userAgent.includes('HeadlessChrome')) return;
+	const effective = enabled ? normalizeBadgeCount(count) : 0;
+	try {
+		if (effective > 0) {
+			await nav.setAppBadge(effective);
+		} else if (typeof nav.clearAppBadge === 'function') {
+			await nav.clearAppBadge();
+		} else {
+			await nav.setAppBadge(0);
+		}
+	} catch (_e) {
+		// Ignore platform badging rejections (e.g. iOS without standalone / permission)
+	}
+}
+
+/**
+ * Computes the next Service Worker badge state from a previous state and patch.
+ * @param {typeof swBadgeState} prev
+ * @param {{
+ *   incrementUnreadPush?: number,
+ *   decrementUnreadPush?: number,
+ *   clearUnreadPush?: boolean,
+ *   conflictCount?: number,
+ *   unsyncedCount?: number,
+ *   enabled?: boolean,
+ *   includeUnsynced?: boolean,
+ * }} patch
+ * @returns {typeof swBadgeState}
+ */
+function computeNextSwBadgeState(prev, patch) {
+	let unreadPushCount = normalizeBadgeCount(prev.unreadPushCount);
+	if (patch.clearUnreadPush) {
+		unreadPushCount = 0;
+	} else {
+		if (patch.incrementUnreadPush) {
+			unreadPushCount += normalizeBadgeCount(patch.incrementUnreadPush);
+		}
+		if (patch.decrementUnreadPush) {
+			unreadPushCount = Math.max(0, unreadPushCount - normalizeBadgeCount(patch.decrementUnreadPush));
+		}
+	}
+
+	const conflictCount = patch.conflictCount !== undefined
+		? normalizeBadgeCount(patch.conflictCount)
+		: normalizeBadgeCount(prev.conflictCount);
+	const unsyncedCount = patch.unsyncedCount !== undefined
+		? normalizeBadgeCount(patch.unsyncedCount)
+		: normalizeBadgeCount(prev.unsyncedCount);
+	const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled !== false;
+	const includeUnsynced = patch.includeUnsynced !== undefined
+		? Boolean(patch.includeUnsynced)
+		: Boolean(prev.includeUnsynced);
+
+	const badgeCount = enabled ? (conflictCount + unreadPushCount + (includeUnsynced ? unsyncedCount : 0)) : 0;
+
+	return {
+		unreadPushCount,
+		conflictCount,
+		unsyncedCount,
+		enabled,
+		includeUnsynced,
+		badgeCount,
+	};
+}
+
+/**
+ * Atomically updates persisted Service Worker badge state in a single readwrite IDB transaction
+ * and refreshes the OS app icon badge.
+ * @param {{
+ *   incrementUnreadPush?: number,
+ *   decrementUnreadPush?: number,
+ *   clearUnreadPush?: boolean,
+ *   conflictCount?: number,
+ *   unsyncedCount?: number,
+ *   enabled?: boolean,
+ *   includeUnsynced?: boolean,
+ *   skipApply?: boolean,
+ * }} patch
+ * @returns {Promise<typeof swBadgeState>}
+ */
+async function updateSwBadgeState(patch) {
+	let next = computeNextSwBadgeState(swBadgeState, patch);
+	try {
+		const db = await openPushDb();
+		try {
+			await new Promise((resolve, reject) => {
+				const txn = db.transaction('state', 'readwrite');
+				const store = txn.objectStore('state');
+				const getReq = store.get(BADGE_STATE_KEY);
+				getReq.onsuccess = () => {
+					const stored = getReq.result && typeof getReq.result === 'object'
+						? { ...swBadgeState, ...getReq.result }
+						: swBadgeState;
+					next = computeNextSwBadgeState(stored, patch);
+					store.put(next, BADGE_STATE_KEY);
+				};
+				txn.oncomplete = () => resolve();
+				txn.onerror = () => reject(txn.error);
+			});
+		} finally {
+			db.close();
+		}
+	} catch (_e) {
+		// Fall back to in-memory state when IndexedDB is unavailable
+	}
+	swBadgeState = next;
+	if (!patch.skipApply) {
+		await applySwAppBadge(next.badgeCount, next.enabled);
+	}
+	return next;
+}
+
 /**
  * Appends a notification click event to the bounded IndexedDB pendingClicks queue.
  * @param {PendingPushClick} clickEvent - Click event metadata to persist.
@@ -436,8 +582,343 @@ async function fromCache(evt) {
 	}
 }
 
+const CAPTURE_STORE_NAME = 'items';
+const CAPTURE_DB_VERSION = 1;
+const MAX_CAPTURE_ITEMS = 50;
+const MAX_CAPTURE_TOTAL_BYTES = 100 * 1024 * 1024;
+const MAX_CAPTURE_FILE_BYTES = 40 * 1024 * 1024;
+
+/**
+ * Computes the scope-isolated IndexedDB database name for capture staging.
+ * @returns {string}
+ */
+function getCaptureDbName() {
+	return `tiddlypwa-capture:${SCOPE_PATH}`;
+}
+
+/**
+ * Opens the scope-isolated `tiddlypwa-capture:<scopePathname>` IndexedDB database.
+ * @returns {Promise<IDBDatabase>}
+ */
+function openCaptureDb() {
+	return new Promise((resolve, reject) => {
+		const req = indexedDB.open(getCaptureDbName(), CAPTURE_DB_VERSION);
+		req.onupgradeneeded = (evt) => {
+			const db = evt.target.result;
+			if (!db.objectStoreNames.contains(CAPTURE_STORE_NAME)) {
+				db.createObjectStore(CAPTURE_STORE_NAME, { keyPath: 'id' });
+			}
+		};
+		req.onsuccess = (evt) => resolve(evt.target.result);
+		req.onerror = (evt) => reject(evt.target.error);
+	});
+}
+
+/**
+ * Estimates total byte size of a staged capture record.
+ * @param {Record<string, unknown>} record
+ * @returns {number}
+ */
+function estimateSwCaptureBytes(record) {
+	if (!record || typeof record !== 'object') return 0;
+	if (record.encrypted && record.ct) {
+		let total = record.ct.byteLength + (record.iv ? record.iv.byteLength : 0);
+		if (Array.isArray(record.encFiles)) {
+			for (const ef of record.encFiles) {
+				total += (ef.ct ? ef.ct.byteLength : 0) + (ef.iv ? ef.iv.byteLength : 0);
+			}
+		}
+		return total;
+	}
+	let total = new TextEncoder().encode(
+		JSON.stringify({
+			id: record.id || '',
+			source: record.source || '',
+			title: record.title || '',
+			text: record.text || '',
+			url: record.url || '',
+			tags: record.tags || [],
+			fields: record.fields || {},
+		}),
+	).byteLength;
+	if (Array.isArray(record.files)) {
+		for (const f of record.files) {
+			if (f && typeof f.size === 'number') total += f.size;
+			else if (f && f.blob && typeof f.blob.size === 'number') total += f.blob.size;
+		}
+	}
+	return total;
+}
+
+/**
+ * Reads the stored non-extractable pushKey from `tiddlypwa-push:<scopePathname>`, if available.
+ * @returns {Promise<CryptoKey | null>}
+ */
+async function readOptionalPushKey() {
+	try {
+		const record = await readPushState('pushKey');
+		const key = record?.key || record;
+		return key && typeof key === 'object' ? key : null;
+	} catch (_e) {
+		return null;
+	}
+}
+
+/**
+ * Stages a capture item in `tiddlypwa-capture:<scopePathname>`, delegating to
+ * `self.TiddlyPWACaptureStore` when loaded or using the inline IDB implementation.
+ * Optionally encrypts at rest when `pushKey` is available.
+ * @param {Record<string, unknown>} item
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function stageSwCaptureItem(item) {
+	const pushKey = await readOptionalPushKey();
+	const shared = self.TiddlyPWACaptureStore;
+	if (shared && typeof shared.stageCaptureItem === 'function') {
+		return await shared.stageCaptureItem(item, {
+			scopePathname: SCOPE_PATH,
+			pushKey,
+			maxItems: MAX_CAPTURE_ITEMS,
+			maxTotalBytes: MAX_CAPTURE_TOTAL_BYTES,
+			maxFileBytes: MAX_CAPTURE_FILE_BYTES,
+		});
+	}
+
+	const files = Array.isArray(item.files) ? item.files : [];
+	for (const f of files) {
+		const size = typeof f.size === 'number' ? f.size : (f.blob ? f.blob.size : 0);
+		if (size > MAX_CAPTURE_FILE_BYTES) {
+			const err = new Error(`File "${f.name || 'attachment'}" exceeds 40 MiB limit`);
+			err.code = 'ECAPTURE_FILE_TOO_LARGE';
+			throw err;
+		}
+	}
+
+	const id = item.id ||
+		((typeof crypto.randomUUID === 'function')
+			? crypto.randomUUID()
+			: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+	const createdAt = typeof item.createdAt === 'number' ? item.createdAt : Date.now();
+
+	let toStore = {
+		id,
+		source: item.source || 'share-target',
+		createdAt,
+		status: 'pending',
+		...(item.title !== undefined ? { title: item.title } : {}),
+		...(item.text !== undefined ? { text: item.text } : {}),
+		...(item.url !== undefined ? { url: item.url } : {}),
+		...(Array.isArray(item.tags) ? { tags: item.tags } : {}),
+		...(files.length > 0 ? { files } : {}),
+	};
+
+	if (pushKey && typeof crypto !== 'undefined' && crypto.subtle) {
+		const fileMeta = [];
+		const encFiles = [];
+		for (const f of files) {
+			const rawBytes = f.data instanceof Uint8Array
+				? f.data
+				: (f.blob && typeof f.blob.arrayBuffer === 'function'
+					? new Uint8Array(await f.blob.arrayBuffer())
+					: new Uint8Array(0));
+			const fileIv = crypto.getRandomValues(new Uint8Array(12));
+			const fileCt = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: fileIv }, pushKey, rawBytes));
+			fileMeta.push({ name: f.name, type: f.type, size: rawBytes.byteLength });
+			encFiles.push({ iv: fileIv, ct: fileCt, size: rawBytes.byteLength });
+		}
+		const iv = crypto.getRandomValues(new Uint8Array(12));
+		const plainBytes = new TextEncoder().encode(
+			JSON.stringify({
+				title: toStore.title,
+				text: toStore.text,
+				url: toStore.url,
+				tags: toStore.tags,
+				fileMeta: fileMeta.length > 0 ? fileMeta : undefined,
+			}),
+		);
+		const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, pushKey, plainBytes));
+		toStore = {
+			id,
+			source: toStore.source,
+			createdAt,
+			status: 'pending',
+			encrypted: true,
+			iv,
+			ct,
+			...(encFiles.length > 0 ? { encFiles } : {}),
+		};
+	}
+
+	const itemBytes = estimateSwCaptureBytes(toStore);
+	toStore.byteSize = itemBytes;
+	if (itemBytes > MAX_CAPTURE_TOTAL_BYTES) {
+		const err = new Error('Capture item exceeds 100 MiB queue capacity');
+		err.code = 'ECAPTURE_MAX_BYTES';
+		throw err;
+	}
+
+	const db = await openCaptureDb();
+	try {
+		const existing = await new Promise((resolve, reject) => {
+			const txn = db.transaction(CAPTURE_STORE_NAME, 'readonly');
+			const req = txn.objectStore(CAPTURE_STORE_NAME).getAll();
+			req.onsuccess = (evt) => resolve(Array.isArray(evt.target.result) ? evt.target.result : []);
+			req.onerror = (evt) => reject(evt.target.error);
+		});
+		const others = existing.filter((r) => r && r.id !== id);
+		if (others.length + 1 > MAX_CAPTURE_ITEMS) {
+			const err = new Error(`Capture queue full (max ${MAX_CAPTURE_ITEMS} items)`);
+			err.code = 'ECAPTURE_MAX_ITEMS';
+			throw err;
+		}
+		const existingBytes = others.reduce(
+			(sum, r) => sum + (typeof r.byteSize === 'number' ? r.byteSize : estimateSwCaptureBytes(r)),
+			0,
+		);
+		if (existingBytes + itemBytes > MAX_CAPTURE_TOTAL_BYTES) {
+			const err = new Error('Capture queue exceeds 100 MiB total cap');
+			err.code = 'ECAPTURE_MAX_BYTES';
+			throw err;
+		}
+		await new Promise((resolve, reject) => {
+			const txn = db.transaction(CAPTURE_STORE_NAME, 'readwrite');
+			txn.objectStore(CAPTURE_STORE_NAME).put(toStore);
+			txn.oncomplete = () => resolve();
+			txn.onerror = () => reject(txn.error);
+		});
+	} finally {
+		db.close();
+	}
+	return toStore;
+}
+
+/**
+ * Handles `POST <SCOPE_PATH>share-target` locally by staging multipart form data
+ * into `tiddlypwa-capture:<scopePathname>` and returning a `303 See Other` redirect.
+ * Never forwards shared payloads to the sync server.
+ * @param {FetchEvent} evt
+ * @returns {Promise<Response>}
+ */
+async function handleShareTargetPost(evt) {
+	const scopeHref = self.registration ? self.registration.scope : new URL('.', self.location.href).href;
+	try {
+		const formData = await evt.request.formData();
+		const title = formData.get('title');
+		const text = formData.get('text');
+		const sharedUrl = formData.get('url');
+
+		const rawMedia = formData.getAll('media');
+		const rawFiles = rawMedia.length > 0 ? rawMedia : formData.getAll('files');
+		const files = [];
+		for (const entry of rawFiles) {
+			if (!entry || typeof entry === 'string' || typeof entry.arrayBuffer !== 'function') continue;
+			const size = typeof entry.size === 'number' ? entry.size : 0;
+			if (size > MAX_CAPTURE_FILE_BYTES) {
+				const err = new Error(`Shared file "${entry.name || 'attachment'}" exceeds 40 MiB limit`);
+				err.code = 'ECAPTURE_FILE_TOO_LARGE';
+				throw err;
+			}
+			const buf = await entry.arrayBuffer();
+			const bytes = new Uint8Array(buf);
+			const mime = (typeof entry.type === 'string' && entry.type) ? entry.type : 'application/octet-stream';
+			files.push({
+				name: (typeof entry.name === 'string' && entry.name) ? entry.name : 'attachment',
+				type: mime,
+				size: bytes.byteLength,
+				blob: typeof Blob !== 'undefined' ? new Blob([bytes], { type: mime }) : undefined,
+				data: bytes,
+			});
+		}
+
+		const staged = await stageSwCaptureItem({
+			source: 'share-target',
+			title: typeof title === 'string' ? title : '',
+			text: typeof text === 'string' ? text : '',
+			url: typeof sharedUrl === 'string' ? sharedUrl : '',
+			files,
+		});
+
+		try {
+			const windowClients = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+			for (const client of windowClients) {
+				if (client.url && client.url.startsWith(scopeHref)) {
+					client.postMessage({
+						op: 'capture-staged',
+						captureId: staged.id,
+						source: 'share-target',
+					});
+				}
+			}
+		} catch (_e) {
+			// Best-effort live notification
+		}
+
+		const redirectUrl = new URL(
+			`app.html?share-target=2&captureId=${encodeURIComponent(String(staged.id))}`,
+			scopeHref,
+		).href;
+		return Response.redirect(redirectUrl, 303);
+	} catch (err) {
+		const code = (err && typeof err === 'object' && 'code' in err && typeof err.code === 'string')
+			? err.code
+			: 'ECAPTURE_STAGE_FAILED';
+		const errorUrl = new URL(
+			`app.html?share-target=2&captureError=${encodeURIComponent(code)}`,
+			scopeHref,
+		).href;
+		return Response.redirect(errorUrl, 303);
+	}
+}
+
+/**
+ * Serves `GET <SCOPE_PATH>manifest.webmanifest` from CacheStorage (populated via `update-manifest`
+ * message), falling back to the generic zero-knowledge network manifest.
+ * @param {FetchEvent} evt
+ * @returns {Promise<Response>}
+ */
+async function handleManifestFetch(evt) {
+	const keyReq = cacheKeyFor(evt.request);
+	const cache = await caches.open(CACHE);
+	const cached = await cache.match(keyReq);
+	if (cached) {
+		return cached;
+	}
+	const resp = await fetch(keyReq, { cache: 'no-cache', credentials: 'same-origin' });
+	if (resp.ok) {
+		await cache.put(keyReq, resp.clone());
+	}
+	return resp;
+}
+
+/**
+ * Stores a locally generated personalized Web App Manifest JSON in CacheStorage
+ * for `GET <SCOPE_PATH>manifest.webmanifest`.
+ * @param {string | Record<string, unknown>} manifestPayload
+ * @returns {Promise<void>}
+ */
+async function updateCachedManifest(manifestPayload) {
+	const jsonStr = typeof manifestPayload === 'string'
+		? manifestPayload
+		: (manifestPayload && typeof manifestPayload === 'object' ? JSON.stringify(manifestPayload) : '');
+	if (!jsonStr) return;
+	const scopeHref = self.registration ? self.registration.scope : new URL('.', self.location.href).href;
+	const manifestUrl = new URL('manifest.webmanifest', scopeHref).href;
+	const keyReq = cacheKeyFor(manifestUrl);
+	const cache = await caches.open(CACHE);
+	const response = new Response(jsonStr, {
+		status: 200,
+		headers: {
+			'content-type': 'application/manifest+json; charset=utf-8',
+			'cache-control': 'no-cache',
+			'x-tiddlypwa-manifest': 'local',
+		},
+	});
+	await cache.put(keyReq, response);
+}
+
 self.addEventListener('message', (evt) =>
 	evt.waitUntil(async function () {
+		if (!evt.data || typeof evt.data !== 'object') return;
 		if (evt.data.op === 'update') {
 			const cache = await caches.open(CACHE);
 			for (const req of await cache.keys()) {
@@ -445,6 +926,17 @@ self.addEventListener('message', (evt) =>
 					await fromNetCaching(req, await cache.match(req));
 				}
 			}
+		} else if (evt.data.op === 'sync-badge') {
+			await updateSwBadgeState({
+				conflictCount: evt.data.conflictCount,
+				unsyncedCount: evt.data.unsyncedCount,
+				enabled: evt.data.enabled,
+				includeUnsynced: evt.data.includeUnsynced,
+				clearUnreadPush: Boolean(evt.data.clearUnreadPush),
+				skipApply: Boolean(evt.data.appliedByClient),
+			});
+		} else if (evt.data.op === 'update-manifest') {
+			await updateCachedManifest(evt.data.manifestJson !== undefined ? evt.data.manifestJson : evt.data.manifest);
 		}
 	}()));
 
@@ -452,11 +944,31 @@ self.addEventListener('fetch', (evt) => {
 	const url = new URL(evt.request.url);
 	const accept = evt.request.headers?.get?.('accept') || '';
 	if (
+		evt.request.method === 'POST' &&
+		url.origin === location.origin &&
+		url.pathname === SCOPE_PATH + 'share-target'
+	) {
+		evt.respondWith(handleShareTargetPost(evt));
+		return;
+	}
+	if (
+		evt.request.method === 'GET' &&
+		url.origin === location.origin &&
+		url.pathname === SCOPE_PATH + 'manifest.webmanifest'
+	) {
+		evt.respondWith(handleManifestFetch(evt));
+		return;
+	}
+	if (
 		evt.request.method === 'GET' &&
 		url.origin === location.origin &&
 		!url.pathname.endsWith('/tid.dly') &&
 		!url.pathname.endsWith('/bootstrap.json') &&
 		!url.pathname.endsWith('/api/events') &&
+		!url.pathname.startsWith('/s/') &&
+		!url.pathname.includes('/s/') &&
+		!url.pathname.startsWith('/api/shares/') &&
+		!url.pathname.includes('/api/shares/') &&
 		!accept.includes('text/event-stream')
 	) {
 		evt.respondWith(fromCache(evt));
@@ -506,6 +1018,7 @@ self.addEventListener('push', (evt) => {
 
 		const notifOptions = buildSwNotificationOptions(notif);
 		await self.registration.showNotification(String(notif.title), notifOptions);
+		await updateSwBadgeState({ incrementUnreadPush: 1 });
 	}());
 });
 
@@ -514,6 +1027,9 @@ self.addEventListener('notificationclick', (evt) => {
 	evt.waitUntil(async function () {
 		const action = evt.action || 'default';
 		const data = evt.notification.data && typeof evt.notification.data === 'object' ? evt.notification.data : {};
+		if (!data.snoozed) {
+			await updateSwBadgeState({ decrementUnreadPush: 1 });
+		}
 		const resolved = resolveSwNotificationClick({ action, data });
 
 		// Dismiss closes cleanly without opening or focusing any client window

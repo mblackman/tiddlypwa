@@ -65,7 +65,12 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 	assertEquals(manifest.id, 'https://wiki.example.com/half123/app.html');
 	assertEquals(manifest.start_url, 'https://wiki.example.com/half123/app.html');
 	assertEquals(manifest.scope, 'https://wiki.example.com/half123/');
-	assertEquals(manifest.share_target.action, 'https://wiki.example.com/half123/app.html?share-target=1');
+	assertEquals(manifest.share_target.action, './share-target');
+	assertEquals(manifest.share_target.method, 'POST');
+	assertEquals(manifest.share_target.enctype, 'multipart/form-data');
+	assert(Array.isArray(manifest.shortcuts) && manifest.shortcuts.length >= 3);
+	assert(Array.isArray(manifest.file_handlers) && manifest.file_handlers.length >= 1);
+	assert(manifest.launch_handler && Array.isArray(manifest.launch_handler.client_mode));
 });
 
 Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap.json, strips ?token=, and drops OPTIONS', async () => {
@@ -177,4 +182,235 @@ Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap
 	assertEquals(swSource.includes("'favicon.ico'"), false);
 	assert(mainSource.includes('getScopedCacheName'));
 	assert(mainSource.includes('history.replaceState'));
+});
+
+Deno.test('Wave 2: sw.js tracks unreadPush badge count across push, notificationclick, and sync-badge messages', async () => {
+	interface SwTestEvent {
+		waitUntil?: (p: Promise<unknown>) => void;
+		data?: unknown;
+		action?: string;
+		notification?: {
+			close: () => void;
+			title?: string;
+			body?: string;
+			tag?: string;
+			data?: Record<string, unknown>;
+		};
+	}
+	const listeners = new Map<string, (evt: SwTestEvent) => void>();
+	const badgeCalls: Array<{ op: 'set' | 'clear'; value?: number }> = [];
+	const idbState = new Map<string, unknown>();
+
+	const fakeIndexedDB = {
+		open: () => {
+			const req: {
+				result?: unknown;
+				onupgradeneeded?: (evt: { target: { result: unknown } }) => void;
+				onsuccess?: (evt: { target: { result: unknown } }) => void;
+				onerror?: (evt: { target: { error: unknown } }) => void;
+			} = {};
+			queueMicrotask(() => {
+				const db = {
+					objectStoreNames: { contains: () => true },
+					createObjectStore: () => {},
+					close: () => {},
+					transaction: (_name: string, _mode?: string) => {
+						const txn: {
+							oncomplete?: () => void;
+							onerror?: () => void;
+							objectStore: () => {
+								get: (k: string) => Record<string, unknown>;
+								put: (v: unknown, k: string) => void;
+							};
+						} = {
+							objectStore: () => ({
+								get: (k: string) => {
+									const getReq: { result?: unknown; onsuccess?: (e: { target: { result: unknown } }) => void } = {};
+									queueMicrotask(() => {
+										getReq.result = idbState.get(k);
+										getReq.onsuccess?.({ target: { result: getReq.result } });
+									});
+									return getReq;
+								},
+								put: (v: unknown, k: string) => {
+									idbState.set(k, v);
+									queueMicrotask(() => txn.oncomplete?.());
+								},
+							}),
+						};
+						return txn;
+					},
+				};
+				req.result = db;
+				req.onsuccess?.({ target: { result: db } });
+			});
+			return req;
+		},
+	};
+
+	const selfMock = {
+		registration: {
+			scope: 'https://wiki.example.com/badge-wiki/',
+			showNotification: () => Promise.resolve(),
+		},
+		location: new URL('https://wiki.example.com/badge-wiki/sw.js'),
+		navigator: {
+			setAppBadge: (count?: number) => {
+				badgeCalls.push({ op: 'set', value: count });
+				return Promise.resolve();
+			},
+			clearAppBadge: () => {
+				badgeCalls.push({ op: 'clear' });
+				return Promise.resolve();
+			},
+		},
+		clients: {
+			claim: () => Promise.resolve(),
+			openWindow: () => Promise.resolve(),
+			matchAll: () => Promise.resolve([]),
+		},
+		addEventListener: (type: string, fn: (evt: SwTestEvent) => void) => listeners.set(type, fn),
+	};
+
+	new Function('self', 'location', 'caches', 'fetch', 'indexedDB', 'clients', swSource)(
+		selfMock,
+		selfMock.location,
+		{ open: () => Promise.resolve({}), keys: () => Promise.resolve([]), delete: () => Promise.resolve(true) },
+		() => Promise.resolve(new Response('ok')),
+		fakeIndexedDB,
+		selfMock.clients,
+	);
+
+	// 1. Incoming push increments unreadPush -> badge = 1
+	let p: Promise<unknown> = Promise.resolve();
+	listeners.get('push')?.({
+		data: { json: () => ({ mode: 'plain', notification: { title: 'Reminder 1', body: 'Check task' } }) },
+		waitUntil: (promise) => (p = promise),
+	});
+	await p;
+	assertEquals(badgeCalls.at(-1), { op: 'set', value: 1 });
+
+	// 2. Second push increments unreadPush -> badge = 2
+	listeners.get('push')?.({
+		data: { json: () => ({ mode: 'plain', notification: { title: 'Reminder 2', body: 'Check task 2' } }) },
+		waitUntil: (promise) => (p = promise),
+	});
+	await p;
+	assertEquals(badgeCalls.at(-1), { op: 'set', value: 2 });
+
+	// 3. Notification click (dismiss) decrements unreadPush -> badge = 1
+	listeners.get('notificationclick')?.({
+		action: 'dismiss',
+		notification: { close: () => {}, data: { clickAction: 'dismiss' } },
+		waitUntil: (promise) => (p = promise),
+	});
+	await p;
+	assertEquals(badgeCalls.at(-1), { op: 'set', value: 1 });
+
+	// 4. sync-badge message adds 2 conflicts and clears unreadPush -> badge = 2
+	listeners.get('message')?.({
+		data: {
+			op: 'sync-badge',
+			conflictCount: 2,
+			unsyncedCount: 5,
+			enabled: true,
+			includeUnsynced: false,
+			clearUnreadPush: true,
+		},
+		waitUntil: (promise) => (p = promise),
+	});
+	await p;
+	assertEquals(badgeCalls.at(-1), { op: 'set', value: 2 });
+
+	// 5. sync-badge with 0 conflicts clears badge
+	listeners.get('message')?.({
+		data: {
+			op: 'sync-badge',
+			conflictCount: 0,
+			unsyncedCount: 0,
+			enabled: true,
+			includeUnsynced: false,
+			clearUnreadPush: true,
+		},
+		waitUntil: (promise) => (p = promise),
+	});
+	await p;
+	assertEquals(badgeCalls.at(-1), { op: 'clear' });
+});
+
+Deno.test('Wave 2: ArgonWorker lifecycle (prewarm, hashOnce immediate terminate, disposePrewarmed) and main.js keepalive/draft guards', async () => {
+	const argonSource = Deno.readTextFileSync('./plugins/tiddlypwa/argon2ian.js');
+	const workers: Array<{ terminated: boolean; postMessage: (msg: unknown[]) => void }> = [];
+
+	class MockWorker {
+		terminated = false;
+		onmessage: ((evt: { data: unknown }) => void) | null = null;
+		private readyListeners: Array<(evt: { data: unknown }) => void> = [];
+		constructor(_url: string, _opts?: unknown) {
+			workers.push(this);
+			queueMicrotask(() => {
+				for (const fn of this.readyListeners) fn({ data: 'r' });
+			});
+		}
+		addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+			if (type === 'message') this.readyListeners.push(fn);
+		}
+		postMessage(msg: unknown[]) {
+			const [id] = msg;
+			queueMicrotask(() => {
+				if (!this.terminated) {
+					this.onmessage?.({ data: [id, true, new Uint8Array([1, 2, 3, 4])] });
+				}
+			});
+		}
+		terminate() {
+			this.terminated = true;
+		}
+	}
+
+	const mockUrl = {
+		createObjectURL: () => 'blob:mock-argon',
+		revokeObjectURL: () => {},
+	};
+	const mod: { exports: { ArgonWorker?: Record<string, unknown> } } = { exports: {} };
+	new Function('$tw', 'Worker', 'URL', 'Blob', 'module', argonSource)(
+		{ browser: true },
+		MockWorker,
+		mockUrl,
+		Blob,
+		mod,
+	);
+	const ArgonWorker = mod.exports.ArgonWorker as {
+		prewarm: () => { terminated: boolean };
+		hasPrewarmed: () => boolean;
+		disposePrewarmed: () => void;
+		hashOnce: (pw: Uint8Array, salt: Uint8Array, opts?: Record<string, unknown>) => Promise<Uint8Array>;
+	};
+
+	const pre = ArgonWorker.prewarm();
+	assertEquals(ArgonWorker.hasPrewarmed(), true);
+	assertEquals(workers.length, 1);
+
+	const out = await ArgonWorker.hashOnce(new Uint8Array([1]), new Uint8Array([2]), { m: 1024, t: 1 });
+	assertEquals(Array.from(out), [1, 2, 3, 4]);
+	// Reused the prewarmed worker and immediately terminated it in finally
+	assertEquals(workers.length, 1);
+	assertEquals(pre.terminated, true);
+	assertEquals(workers[0].terminated, true);
+	assertEquals(ArgonWorker.hasPrewarmed(), false);
+
+	// disposePrewarmed terminates an unused prewarmed worker
+	const pre2 = ArgonWorker.prewarm();
+	assertEquals(ArgonWorker.hasPrewarmed(), true);
+	ArgonWorker.disposePrewarmed();
+	assertEquals(pre2.terminated, true);
+	assertEquals(ArgonWorker.hasPrewarmed(), false);
+
+	// Verify main.js wires ArgonWorker.hashOnce, keepalive < 60 KiB guard, mobile draft preservation, wake lock, and badging
+	assert(mainSource.includes('AW.hashOnce('));
+	assert(mainSource.includes('KEEPALIVE_MAX_BYTES = 60 * 1024'));
+	assert(mainSource.includes('keepalive: true'));
+	assert(mainSource.includes('markPreserveDraftsIfOpen'));
+	assert(mainSource.includes('syncWakeLockPin'));
+	assert(mainSource.includes('syncAppBadge'));
 });

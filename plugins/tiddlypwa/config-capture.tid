@@ -1,0 +1,66 @@
+title: $:/plugins/mblackman/tiddlypwa/config-capture
+tags: $:/tags/ControlPanel/TiddlyPWA
+caption: Capture & Share
+
+\define tv-wikilinks() no
+
+<h3>Capture &amp; Share Target Routing</h3>
+
+<p class="tiddlypwa-text-muted">
+	Configure how OS Share Sheet items, pre-boot locked scratchpad notes, and clipped URLs are routed into your wiki after unlock. All captures are staged locally in your browser's IndexedDB and encrypted with AES-GCM before syncing.
+</p>
+
+<table class="tc-table-no-border tc-max-width tc-first-col-min-width">
+	<tbody>
+		<tr>
+			<td>Routing mode</td>
+			<td>
+				<$select tiddler="$:/config/TiddlyPWA/Capture/Mode" default="inbox-tiddler">
+					<option value="inbox-tiddler">Create new Inbox tiddler</option>
+					<option value="append-journal">Append to Today's Journal</option>
+				</$select>
+			</td>
+		</tr>
+		<tr>
+			<td>Default tags</td>
+			<td>
+				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/DefaultTags" tag="input" default="Inbox Shared" placeholder="Inbox Shared"/>
+			</td>
+		</tr>
+		<tr>
+			<td>Inbox title template</td>
+			<td>
+				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/TitleTemplate" tag="input" default="Shared/YYYY-0MM-0DD 0hh:0mm:0ss" placeholder="Shared/YYYY-0MM-0DD 0hh:0mm:0ss"/>
+				<div class="tiddlypwa-text-muted"><em>Used when a shared or captured item has no title. Supports TiddlyWiki date format tokens.</em></div>
+			</td>
+		</tr>
+		<tr>
+			<td>Journal title format</td>
+			<td>
+				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/JournalFormat" tag="input" placeholder="Defaults to $:/config/NewJournal/Title"/>
+				<div class="tiddlypwa-text-muted"><em>Leave blank to reuse <code>$:/config/NewJournal/Title</code> (fallback: <code>YYYY-0MM-0DD</code>).</em></div>
+			</td>
+		</tr>
+	</tbody>
+</table>
+
+<hr class="tiddlypwa-divider"/>
+
+<h3>Pre-Boot Locked Scratchpad</h3>
+
+<p>
+	<$checkbox tiddler="$:/config/TiddlyPWA/Capture/AllowLockedCapture" field="text" checked="yes" unchecked="no" default="yes">
+		Allow quick capture on the lock screen before unlocking the vault
+	</$checkbox>
+</p>
+<p class="tiddlypwa-text-muted">
+	<em>When enabled, you can jot quick notes on the unlock screen in under 300ms. Notes are queued locally (encrypted at rest when Push Key is available) and imported automatically on unlock. Disable on shared devices.</em>
+</p>
+
+<hr class="tiddlypwa-divider"/>
+
+<h3>Staging Limits</h3>
+
+<p class="tiddlypwa-text-muted">
+	Local staging queue enforces a maximum of <strong>50 items</strong>, <strong>100 MiB total</strong>, and <strong>40 MiB per shared file</strong>. Binary attachments (&ge; 64 KiB) are stored as lazy encrypted blobs (<code>_is_skinny</code>) to keep startup fast.
+</p>
