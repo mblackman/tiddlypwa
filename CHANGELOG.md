@@ -2,7 +2,7 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-11-28
 
 ### Upgrade Notes (Breaking-Free from v0.5.x / v0.6.x)
 
