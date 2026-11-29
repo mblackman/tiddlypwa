@@ -4,7 +4,7 @@ title: $:/plugins/mblackman/tiddlypwa/notifications
 
 !!! Developing Push Notifications in Your Wiki
 
-TiddlyPWA provides three tiers for authoring Web Push notifications in your wiki or plugins, plus actionable notification buttons and a visual rule builder. Enable push on your device first under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications''.
+TiddlyPWA provides three tiers for authoring Web Push notifications in your wiki or plugins, plus actionable notification buttons and a visual rule builder. Enable push on your device first under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Notifications & App''.
 
 ---
 
@@ -75,7 +75,7 @@ export async function evaluate(items, host) {
 }
 ```
 
-Manage registered watchers under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications'' using ''Sync & Refresh Watchers'' and ''Run Now'', or trigger a watcher manually with `<$action-sendmessage $message="tm-pwa-run-watcher" watcher-id="my.hn.rss"/>`.
+Manage registered watchers under ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Notifications & App'' (under ''Advanced: Server Watchers & Developer Guide'') using ''Sync & Refresh Watchers'' and ''Run Now'', or trigger a watcher manually with `<$action-sendmessage $message="tm-pwa-run-watcher" watcher-id="my.hn.rss"/>`.
 
 ---
 
@@ -85,7 +85,7 @@ Schedule client-encrypted notifications automatically from tiddler date fields.
 
 ''Visual Notification Rule Builder & Live Dry-Run Preview:''
 
-Open ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Push Notifications'' to use the built-in ''Notification Rule Builder'':
+Open ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Notifications & App'' to use the built-in ''Notification Rule Builder'':
 
 * Create, edit, enable/disable, or delete `$:/tags/NotificationRule` tiddlers (saved by default under `$:/config/TiddlyPWA/NotificationRules/`).
 * Watch the ''Live Dry-Run Preview (Next 5 Triggers)'' update as you type, showing the matched tiddler count, rendered notification titles/bodies, upcoming trigger timestamps, and any filter or date validation warnings.

@@ -24,7 +24,7 @@ interface ExportedTiddler {
 	[key: string]: unknown;
 }
 
-async function openControlPanelPasswordProtectionTab(page: Page): Promise<void> {
+async function openControlPanelSecurityTab(page: Page): Promise<void> {
 	await page.evaluate(() => {
 		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
@@ -36,9 +36,9 @@ async function openControlPanelPasswordProtectionTab(page: Page): Promise<void> 
 	await expect(storageAndSyncTab).toBeVisible();
 	await storageAndSyncTab.click();
 
-	const passwordTab = cpFrame.getByRole('tab', { name: 'Password Protection', exact: true });
-	await expect(passwordTab).toBeVisible();
-	await passwordTab.click();
+	const securityTab = cpFrame.getByRole('tab', { name: 'Security & Lock', exact: true });
+	await expect(securityTab).toBeVisible();
+	await securityTab.click();
 }
 
 async function runDenoCommand(
@@ -92,9 +92,12 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		});
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// 2. Rotate passphrase via ControlPanel -> Storage and Sync -> Password Protection
-		await openControlPanelPasswordProtectionTab(page);
+		// 2. Rotate passphrase via ControlPanel -> Storage and Sync -> Security & Lock
+		await openControlPanelSecurityTab(page);
 		const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
+
+		const passphraseDetails = cpFrame.getByTestId('security-passphrase-details');
+		await passphraseDetails.locator('> summary').click();
 
 		const currentPassInput = cpFrame.locator('[data-testid="rotate-current-passphrase"] input');
 		const newPassInput = cpFrame.locator('[data-testid="rotate-new-passphrase"] input');
@@ -107,6 +110,10 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		await confirmPassInput.fill(newPassphrase);
 		await rotateBtn.click();
 
+		const advancedDetails = cpFrame.getByTestId('security-advanced-details');
+		if (!(await advancedDetails.evaluate((el) => (el as HTMLDetailsElement).open))) {
+			await advancedDetails.locator('> summary').click();
+		}
 		await expect(cpFrame.getByTestId('crypto-encryption-version')).toContainText('v2', {
 			timeout: 30_000,
 		});

@@ -5,7 +5,7 @@ TiddlyPWA supports ''Web Push Notifications'' and a three-tier extension system 
 
 !! Enabling Push on Your Device
 
-# Open `$:/ControlPanel` → ''TiddlyPWA'' → ''Push Notifications''.
+# Open `$:/ControlPanel` → ''Storage and Sync'' → ''Notifications & App''.
 # Click ''Enable Push Notifications'' and grant browser permission.
 # Use ''Send Test Notification'' to verify delivery.
 

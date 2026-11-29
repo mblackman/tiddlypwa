@@ -7,8 +7,8 @@ caption: Storage and Sync
 </$reveal>
 
 <$reveal type="nomatch" state="$:/status/TiddlyPWADocsMode" text="yes">
-These settings let you configure [[TiddlyPWA|$:/plugins/mblackman/tiddlypwa]].
+<div class="tiddlypwa-settings-intro">Configure sync, connected devices, lock and passkeys, notifications, capture routing, and browser storage for [[TiddlyPWA|$:/plugins/mblackman/tiddlypwa]].</div>
 
 <$macrocall $name="tabs" tabsList="[all[tiddlers+shadows]tag[$:/tags/ControlPanel/TiddlyPWA]!has[draft.of]]"
-default="$:/plugins/mblackman/tiddlypwa/config-storage" explicitState="$:/state/tab--84302341"/>
+default="$:/plugins/mblackman/tiddlypwa/config-sync" explicitState="$:/state/tab--84302341"/>
 </$reveal>

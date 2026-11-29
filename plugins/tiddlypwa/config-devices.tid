@@ -1,132 +1,135 @@
 title: $:/plugins/mblackman/tiddlypwa/config-devices
 tags: $:/tags/ControlPanel/TiddlyPWA
+list-after: $:/plugins/mblackman/tiddlypwa/config-sync
 caption: Devices
 
 \define tv-wikilinks() no
 
-<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0">
-<p>You do not have a sync server configured yet. Configure a sync server in the ''Synchronization'' tab first to manage paired devices.</p>
-</$reveal>
+<div class="tiddlypwa-settings-panel">
 
-<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-
-<h3>Paired Devices &amp; Remote Revocation</h3>
-
-<p class="tiddlypwa-text-muted">
-	Manage devices paired with this wiki. Device names are end-to-end encrypted before leaving your browser so the sync server never sees device labels.
-</p>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesNotice" text="">
+<div class="tiddlypwa-settings-stack">
+<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesNotice" text="" tag="div">
 <p class="tiddlypwa-callout-info" data-testid="devices-notice">{{$:/status/TiddlyPWADevicesNotice}}</p>
 </$reveal>
-
-<$reveal type="match" state="$:/status/TiddlyPWADevicesOffline" text="yes">
+<$reveal type="match" state="$:/status/TiddlyPWADevicesOffline" text="yes" tag="div">
 <p class="tiddlypwa-callout-warning" data-testid="devices-offline-warning">
-	You are currently offline. Showing the last cached device list; an online connection is required to rename, revoke, or change device policy.
+You are currently offline. Showing the last cached device list; reconnect to rename, revoke, or update device access policy.
 </p>
 </$reveal>
-
-<div data-testid="current-device-card" style="margin: 1em 0;">
-	<h4>This Device</h4>
-	<p>
-		<strong>Name:</strong> <span data-testid="current-device-name">{{$:/status/TiddlyPWADeviceName}}</span>
-		<br>
-		<strong>Device ID:</strong> <code data-testid="current-device-id">{{$:/status/TiddlyPWADeviceId}}</code>
-	</p>
-	<p>
-		<label>Rename this device:<br>
-			<span data-testid="device-rename-input">
-				<$edit-text tiddler="$:/temp/TiddlyPWADeviceRenameInput" tag="input" type="text" placeholder="e.g. Work MacBook or Personal Phone" />
-			</span>
-		</label>
-		<$button message="tiddlypwa-device-rename" param={{$:/status/TiddlyPWADeviceId}} data-testid="device-rename-btn">Save Name</$button>
-		<$button message="tiddlypwa-devices-refresh" data-testid="devices-refresh-btn">Refresh List</$button>
-	</p>
+<$transclude tiddler="$:/plugins/mblackman/tiddlypwa/config-pair" mode="inline"/>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<div class="tiddlypwa-settings-stack">
+<div class="tiddlypwa-card" data-testid="current-device-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">This Device</h3>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info" data-testid="current-device-name">{{$:/status/TiddlyPWADeviceName}}</span>
+</div>
+<p class="tiddlypwa-card-desc">Give this browser a friendly name so you can recognize it in your device list. Names are encrypted before leaving your browser.</p>
+<div class="tiddlypwa-kv-row">
+<span class="tiddlypwa-kv-label">Device ID:</span>
+<code data-testid="current-device-id">{{$:/status/TiddlyPWADeviceId}}</code>
+</div>
+<div class="tiddlypwa-inline-form">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Rename this device</span>
+<span data-testid="device-rename-input">
+<$edit-text tiddler="$:/temp/TiddlyPWADeviceRenameInput" tag="input" type="text" placeholder="e.g. Work MacBook or Personal Phone" class="tiddlypwa-input" />
+</span>
+</label>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-device-rename" param={{$:/status/TiddlyPWADeviceId}} class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="device-rename-btn">Save Name</$button>
+<$button message="tiddlypwa-devices-refresh" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="devices-refresh-btn">Refresh List</$button>
+</div>
+</div>
+</div>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Connected Devices</h3>
+</div>
+<p class="tiddlypwa-card-desc">Review devices that have synced with this wiki and revoke access immediately if a device is lost or replaced.</p>
+<div class="tiddlypwa-item-list">
+<$list filter="[all[tiddlers]tag[$:/temp/TiddlyPWADeviceItem]sort[device-revoked]!sort[device-last-seen]]" emptyMessage="""<p class="tiddlypwa-text-muted" data-testid="devices-empty">No paired devices loaded yet. Click <strong>Refresh List</strong> above to fetch connected devices from your sync server.</p>""">
+<div class="tiddlypwa-device-row" data-testid="device-row">
+<div class="tiddlypwa-device-row-top">
+<div class="tiddlypwa-device-row-title-wrap">
+<strong data-testid="device-row-name"><$view field="device-name"><$view field="device-id"/></$view></strong>
+<$reveal type="match" state="!!device-is-current" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info" data-testid="device-current-badge">This Device</span>
+</$reveal>
+<$reveal type="match" state="!!device-revoked" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-danger" data-testid="device-revoked-badge">Revoked</span>
+</$reveal>
+<$reveal type="nomatch" state="!!device-revoked" text="yes">
+<$reveal type="match" state="!!device-online" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok" data-testid="device-online-badge">Online</span>
+</$reveal>
+<$reveal type="nomatch" state="!!device-online" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted" data-testid="device-offline-badge">Offline</span>
+</$reveal>
+</$reveal>
+</div>
+<div class="tiddlypwa-device-row-actions">
+<$reveal type="nomatch" state="!!device-revoked" text="yes">
+<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesOffline" text="yes">
+<$button set="$:/temp/TiddlyPWADeviceRevokeConfirm" setTo={{!!device-id}} class="tiddlypwa-btn tiddlypwa-btn-danger" data-testid="device-revoke-open-btn">
+Revoke Access
+</$button>
+</$reveal>
+</$reveal>
+</div>
+</div>
+<div class="tiddlypwa-item-meta">
+ID: <code><$view field="device-id"/></code>
+<$reveal type="nomatch" state="!!device-platform" text="">
+<span> | Platform: <$view field="device-platform"/></span>
+</$reveal>
+<span> | Last seen: <span class="tiddlypwa-tabular-nums"><$view field="device-last-seen"/></span></span>
+<$reveal type="match" state="!!device-has-push" text="yes">
+<span> | Push notifications active</span>
+</$reveal>
+</div>
+<$reveal type="match" state="$:/temp/TiddlyPWADeviceRevokeConfirm" text={{!!device-id}} tag="div">
+<div class="tiddlypwa-callout-warning tiddlypwa-device-confirm" data-testid="device-revoke-confirm">
+<p><strong>Revoke access for <$view field="device-name"><$view field="device-id"/></$view>?</strong></p>
+<ol class="tiddlypwa-compact-list">
+<li><strong>Immediate server block:</strong> Closes active connections, removes push subscriptions, and blocks future syncing from this device without affecting other devices.</li>
+<li><strong>If the device was lost while unlocked:</strong> Remove its passkey and change your master passphrase in the <em>Security &amp; Lock</em> tab.</li>
+</ol>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-device-revoke" param={{!!device-id}} class="tiddlypwa-btn tiddlypwa-btn-danger" data-testid="device-revoke-confirm-btn">
+<$action-deletetiddler $tiddler="$:/temp/TiddlyPWADeviceRevokeConfirm"/>
+Confirm Revoke
+</$button>
+<$button set="$:/temp/TiddlyPWADeviceRevokeConfirm" setTo="" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="device-revoke-cancel-btn">Cancel</$button>
+</div>
+</div>
+</$reveal>
+</div>
+</$list>
+</div>
+</div>
+<details class="tiddlypwa-details" data-testid="devices-advanced-policy">
+<summary>Advanced: Device Access Policy</summary>
+<div class="tiddlypwa-details-body">
+<div class="tiddlypwa-kv-row">
+<span class="tiddlypwa-kv-label">Require registered devices:</span>
+<strong data-testid="require-device-auth-status">{{$:/status/TiddlyPWARequireDeviceAuth}}</strong>
+</div>
+<p class="tiddlypwa-text-muted">
+When enabled, the sync server only accepts requests from registered devices in the list above. Keep this off until all of your browsers and mobile devices are updated and paired.
+</p>
+<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesOffline" text="yes" tag="div">
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-device-toggle-require-auth" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="toggle-require-device-auth-btn">
+<$reveal type="match" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Disable Strict Device Policy</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Require Registered Devices</$reveal>
+</$button>
+</div>
+</$reveal>
+</div>
+</details>
+</div>
+</$reveal>
 </div>
 
-<hr class="tiddlypwa-divider">
-
-<h4>Registered Devices</h4>
-
-<$list filter="[all[tiddlers]tag[$:/temp/TiddlyPWADeviceItem]sort[device-revoked]!sort[device-last-seen]]" emptyMessage="""<p class="tiddlypwa-text-muted" data-testid="devices-empty">No paired devices loaded yet. Click <strong>Refresh List</strong> to fetch registered devices from your sync server.</p>""">
-	<div class="tiddlypwa-device-row" data-testid="device-row" style="border: 1px solid currentColor; border-radius: 6px; padding: 0.75em; margin-bottom: 0.75em; opacity: 0.95;">
-		<div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5em; flex-wrap: wrap;">
-			<div>
-				<strong data-testid="device-row-name"><$view field="device-name"><$view field="device-id"/></$view></strong>
-				<$reveal type="match" state="!!device-is-current" text="yes">
-					<span class="tiddlypwa-badge" data-testid="device-current-badge"> (This Device)</span>
-				</$reveal>
-				<$reveal type="match" state="!!device-revoked" text="yes">
-					<span class="tiddlypwa-text-danger" data-testid="device-revoked-badge"> [Revoked]</span>
-				</$reveal>
-				<$reveal type="nomatch" state="!!device-revoked" text="yes">
-					<$reveal type="match" state="!!device-online" text="yes">
-						<span data-testid="device-online-badge"> [Online]</span>
-					</$reveal>
-					<$reveal type="nomatch" state="!!device-online" text="yes">
-						<span class="tiddlypwa-text-muted" data-testid="device-offline-badge"> [Offline]</span>
-					</$reveal>
-				</$reveal>
-			</div>
-			<div>
-				<$reveal type="nomatch" state="!!device-revoked" text="yes">
-					<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesOffline" text="yes">
-						<$button set="$:/temp/TiddlyPWADeviceRevokeConfirm" setTo={{!!device-id}} data-testid="device-revoke-open-btn">
-							Revoke Access
-						</$button>
-					</$reveal>
-				</$reveal>
-			</div>
-		</div>
-		<p class="tiddlypwa-text-muted" style="margin: 0.35em 0 0 0; font-size: 0.9em;">
-			ID: <code><$view field="device-id"/></code>
-			<$reveal type="nomatch" state="!!device-platform" text="">
-				| Platform: <$view field="device-platform"/>
-			</$reveal>
-			| Last seen: <$view field="device-last-seen"/>
-			<$reveal type="match" state="!!device-has-push" text="yes">
-				| Web Push linked
-			</$reveal>
-		</p>
-		<$reveal type="match" state="$:/temp/TiddlyPWADeviceRevokeConfirm" text={{!!device-id}}>
-			<div class="tiddlypwa-callout-warning" data-testid="device-revoke-confirm" style="margin-top: 0.75em;">
-				<p><strong>Revoke device access for <$view field="device-name"><$view field="device-id"/></$view>?</strong></p>
-				<ol style="margin: 0.5em 0; padding-left: 1.25em;">
-					<li><strong>Immediate server revocation:</strong> Immediately closes active SSE sync streams, deletes linked Web Push subscriptions, and blocks all future sync requests with <code>EDEVICEREVOKED</code> without affecting other devices.</li>
-					<li><strong>Optional follow-up (if device was lost while unlocked):</strong> Prune that device's passkey slot and rotate your master passphrase in the <em>Password Protection</em> tab.</li>
-				</ol>
-				<p style="margin-bottom: 0;">
-					<$button message="tiddlypwa-device-revoke" param={{!!device-id}} class="tc-btn-big" data-testid="device-revoke-confirm-btn">
-						<$action-deletetiddler $tiddler="$:/temp/TiddlyPWADeviceRevokeConfirm"/>
-						Confirm Revoke
-					</$button>
-					<$button set="$:/temp/TiddlyPWADeviceRevokeConfirm" setTo="" data-testid="device-revoke-cancel-btn">Cancel</$button>
-				</p>
-			</div>
-		</$reveal>
-	</div>
-</$list>
-
-<hr class="tiddlypwa-divider">
-
-<h4>Device Authentication Policy</h4>
-
-<p>
-	Require Registered Devices:
-	<strong data-testid="require-device-auth-status">{{$:/status/TiddlyPWARequireDeviceAuth}}</strong>
-</p>
-
-<p class="tiddlypwa-text-muted">
-	When enabled, the sync server rejects legacy clients that do not present a registered device credential (<code>EDEVICEREVOKED</code>). Keep this off while upgrading older v0.5/v0.6 browsers, then enable it once all your devices are paired.
-</p>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesOffline" text="yes">
-	<p>
-		<$button message="tiddlypwa-device-toggle-require-auth" class="tc-btn-big tc-btn-primary" data-testid="toggle-require-device-auth-btn">
-			<$reveal type="match" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Disable Require Registered Devices</$reveal>
-			<$reveal type="nomatch" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Enable Require Registered Devices</$reveal>
-		</$button>
-	</p>
-</$reveal>
-
-</$reveal>
+</div>

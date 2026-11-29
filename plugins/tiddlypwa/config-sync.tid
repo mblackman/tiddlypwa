@@ -1,61 +1,102 @@
 title: $:/plugins/mblackman/tiddlypwa/config-sync
 tags: $:/tags/ControlPanel/TiddlyPWA
-caption: Synchronization
+caption: Sync
 
 \define tv-wikilinks() no
 
-<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0">
-<p>You do not have sync servers configured. Add one below!</p>
-</$reveal>
-<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
+<div class="tiddlypwa-settings-panel">
 
-{{$:/plugins/mblackman/tiddlypwa/sync-status}}
-
-<p>
-	<$checkbox tiddler="$:/config/TiddlyPWA/RealtimeSync" field="text" checked="yes" unchecked="no" default="yes">
-		Enable real-time sync notifications (SSE)
-	</$checkbox>
-</p>
-
-This device/browser syncs wiki contents with the following servers:
-
-<table class="tc-table-no-border tc-max-width">
-<thead>
-    <tr>
-        <td>Server</td>
-        <td>Last synced change</td>
-        <td></td>
-    </tr>
-</thead>
-<$list filter="[tag[$:/temp/TiddlyPWAServer]]">
-    <tr>
-        <td>
-            {{!!url}}<br>
-            <details>
-                <summary>token</summary>
-                <code>{{!!token}}</code>
-            </details>
-        </td>
-        <td style="width:35%">{{!!lastSync}}</td>
-        <td style="width:1%">
-            <$button>
-                <$action-sendmessage $message="tiddlypwa-delete-sync-server" key={{!!key}} />
-                Delete
-            </$button>
-        </td>
-    </tr>
+<div class="tiddlypwa-settings-stack">
+<$list filter="[tag[$:/tags/TiddlyPWA/Conflict]limit[1]]" variable="hasConflicts">
+<$transclude tiddler="$:/plugins/mblackman/tiddlypwa/config-conflicts" mode="inline"/>
 </$list>
-</table>
-
-<p style="margin-top: 1em;">
-	<$button set="$:/state/tab--84302341" setTo="$:/plugins/mblackman/tiddlypwa/config-pair" class="tc-btn-primary">
-		📱 Pair New Mobile Device (QR Code)
-	</$button>
-</p>
-
+<$list filter="[tag[$:/tags/TiddlyPWA/Conflict]count[]match[0]] :filter[{$:/status/TiddlyPWAAutoMergeCount}compare:number:gt[0]]" variable="hasOnlyAutoMerges">
+<div class="tiddlypwa-callout-info">
+Auto-merged cleanly this session: <strong><$text text={{$:/status/TiddlyPWAAutoMergeCount}}/></strong>
+<$list filter="[{$:/status/TiddlyPWALastAutoMerge}!is[blank]]" variable="lastMerged">
+(latest: <code><$text text={{$:/status/TiddlyPWALastAutoMerge}}/></code>)
+</$list>
+</div>
+</$list>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Sync Status</h3>
+</div>
+<p class="tiddlypwa-card-desc">Changes save locally first and sync automatically whenever your device is online.</p>
+<$transclude tiddler="$:/plugins/mblackman/tiddlypwa/sync-status" mode="inline"/>
+<div class="tiddlypwa-toggle-list">
+<label class="tiddlypwa-toggle-row">
+<$checkbox tiddler="$:/config/TiddlyPWA/RealtimeSync" field="text" checked="yes" unchecked="no" default="yes">
+Sync changes automatically in real time
+</$checkbox>
+</label>
+<div class="tiddlypwa-field-hint">Keeps open tabs and paired devices updated as soon as changes are saved.</div>
+</div>
+</div>
 </$reveal>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Sync Servers</h3>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info">{{$:/status/TiddlyPWAServerCount}} connected</span>
+</$reveal>
+</div>
+<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<p class="tiddlypwa-callout-info">No sync server connected yet. Add a server below to back up your encrypted wiki and sync across devices.</p>
+</$reveal>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<p class="tiddlypwa-card-desc">Encrypted tiddlers sync with the servers listed below.</p>
+<div class="tiddlypwa-item-list">
+<$list filter="[tag[$:/temp/TiddlyPWAServer]]">
+<div class="tiddlypwa-item-row">
+<div class="tiddlypwa-item-main">
+<div class="tiddlypwa-item-title">{{!!url}}</div>
+<div class="tiddlypwa-item-meta">Last synced: <span class="tiddlypwa-tabular-nums">{{!!lastSync}}</span></div>
+<details class="tiddlypwa-details-inline">
+<summary>Show sync token</summary>
+<code class="tiddlypwa-code-inline">{{!!token}}</code>
+</details>
+</div>
+<div class="tiddlypwa-item-actions">
+<$button class="tiddlypwa-btn tiddlypwa-btn-danger">
+<$action-sendmessage $message="tiddlypwa-delete-sync-server" key={{!!key}} />
+Delete
+</$button>
+</div>
+</div>
+</$list>
+</div>
+<div class="tiddlypwa-actions-row">
+<$button set="$:/state/tab--84302341" setTo="$:/plugins/mblackman/tiddlypwa/config-devices" class="tiddlypwa-btn tiddlypwa-btn-primary">
+Pair Another Device
+</$button>
+</div>
+</$reveal>
+<div class="tiddlypwa-subsection">
+<h4 class="tiddlypwa-subsection-title">Add Sync Server</h4>
+<div class="tiddlypwa-field-grid">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Server URL</span>
+<span data-testid="sync-server-url-input">
+<$edit-text id="tpwa-endpoint-url" tiddler="$:/temp/TiddlyPWAServerURL" tag="input" default="https://" class="tiddlypwa-input" />
+</span>
+</label>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Sync Token</span>
+<span data-testid="sync-server-token-input">
+<$edit-text tiddler="$:/temp/TiddlyPWAServerToken" tag="input" default="" placeholder="Paste wiki sync token" class="tiddlypwa-input" />
+</span>
+</label>
+</div>
+<div class="tiddlypwa-actions-row">
+<$button class="tiddlypwa-btn tiddlypwa-btn-secondary">
+<$action-sendmessage $message="tiddlypwa-add-sync-server" url={{$:/temp/TiddlyPWAServerURL}} token={{$:/temp/TiddlyPWAServerToken}} />
+Add Server
+</$button>
+</div>
+</div>
+</div>
+</div>
 
-|tc-table-no-border tc-max-width tc-first-col-min-width|k
-| URL|<$edit-text id="tpwa-endpoint-url" tiddler="$:/temp/TiddlyPWAServerURL" tag="input" default="https://" /> |
-| Token|<$edit-text tiddler="$:/temp/TiddlyPWAServerToken" tag="input" default="" /> |
-| |<$button><$action-sendmessage $message="tiddlypwa-add-sync-server" url={{$:/temp/TiddlyPWAServerURL}} token={{$:/temp/TiddlyPWAServerToken}} />Add</$button> |
+</div>

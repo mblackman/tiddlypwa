@@ -1,39 +1,63 @@
 title: $:/plugins/mblackman/tiddlypwa/config-storage
 tags: $:/tags/ControlPanel/TiddlyPWA
-caption: Browser Storage
+list-after: $:/plugins/mblackman/tiddlypwa/config-capture
+caption: Storage & Trash
 
 \define tv-wikilinks() no
 
+<div class="tiddlypwa-settings-panel">
+
+<div class="tiddlypwa-settings-stack">
+<div class="tiddlypwa-card">
 <$tiddlypwa-storage-stats/>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Persistent Storage</h3>
-
-<$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="unavail">
-<p class="tiddlypwa-text-muted">Persistent storage support is unavailable in this browser.</p>
-</$reveal>
+</div>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Persistent Storage</h3>
 <$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="yes">
-<p class="tiddlypwa-callout-success">Persistent storage support has been <strong>enabled</strong>.</p>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok">Enabled</span>
 </$reveal>
-<$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="no">
-<p>
-	Persistent storage support has not yet been enabled.
-	It's a good idea to <$button message="tiddlypwa-enable-persistence">enable it</$button>
-	to make sure the local wiki data would never get automatically purged.
-</p>
-<p class="tiddlypwa-text-muted">
-	Warning: in some browsers (such as Chromium-based ones) there is no permission prompt and
-	this is managed automatically, so the button by itself won't do anything.
-	Bookmarking the page or installing it as an app should help.
+<$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="unavail">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Unavailable</span>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAStoragePersisted" text="yes">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAStoragePersisted" text="unavail">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-warn">Not enabled</span>
+</$reveal>
+</$reveal>
+</div>
+<$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="unavail" tag="div">
+<p class="tiddlypwa-text-muted">Persistent storage is unavailable in this browser. Make sure a sync server or regular exports back up your wiki.</p>
+</$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWAStoragePersisted" text="yes" tag="div">
+<p class="tiddlypwa-callout-success">Persistent storage is enabled, so the browser will not automatically evict your local wiki data.</p>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAStoragePersisted" text="yes" tag="div">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAStoragePersisted" text="unavail" tag="div">
+<p class="tiddlypwa-card-desc">Ask your browser to keep local wiki data permanently so it is never cleared automatically when disk space runs low.</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-enable-persistence" class="tiddlypwa-btn tiddlypwa-btn-primary">Enable Persistent Storage</$button>
+</div>
+<p class="tiddlypwa-field-hint">
+In Chromium-based browsers this is often granted automatically once you bookmark the page or install it as an app.
 </p>
 </$reveal>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Danger Zone</h3>
-
+</$reveal>
+</div>
+<div class="tiddlypwa-card">
+<$transclude tiddler="$:/plugins/mblackman/tiddlypwa/config-trash" mode="inline"/>
+</div>
+<details class="tiddlypwa-details tiddlypwa-details-danger" data-testid="storage-danger-zone">
+<summary>Danger Zone: Clear Local Storage</summary>
+<div class="tiddlypwa-details-body">
 <p class="tiddlypwa-callout-danger">
-	You can <$button message="tiddlypwa-drop-db" class="tiddlypwa-btn-danger tiddlypwa-storage-danger-btn">clear storage</$button> if you want to destroy
-	the local copy of this wiki's data, resetting this wiki instance. This won't touch sync servers.
+Clearing local storage permanently deletes this browser's local copy of your wiki and resets this device. Sync servers and other paired devices are not touched.
 </p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-drop-db" class="tiddlypwa-btn tiddlypwa-btn-danger tiddlypwa-storage-danger-btn">Clear Local Storage</$button>
+</div>
+</div>
+</details>
+</div>
+
+</div>

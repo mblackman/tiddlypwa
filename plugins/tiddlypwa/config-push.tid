@@ -1,156 +1,156 @@
 title: $:/plugins/mblackman/tiddlypwa/config-push
 tags: $:/tags/ControlPanel/TiddlyPWA
-caption: Push Notifications
+list-after: $:/plugins/mblackman/tiddlypwa/config-crypto
+caption: Notifications & App
 
 \define tv-wikilinks() no
 
-<h3>Web Push Notifications</h3>
+<div class="tiddlypwa-settings-panel">
 
-<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0">
-<p class="tiddlypwa-callout-info" data-testid="push-sync-server-notice">
-	No sync server is configured yet. Configure a sync server in the ''Synchronization'' tab to enable remote Web Push delivery. You can still author notification rules, preview upcoming triggers, and inspect local push diagnostics below.
-</p>
-</$reveal>
-
+<div class="tiddlypwa-settings-stack">
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Push Notifications</h3>
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWAPushSupported" text="yes">
-<p class="tiddlypwa-text-muted">
-	<em>Web Push notifications (Service Worker + PushManager) are not supported in this browser environment or require HTTPS/installed PWA mode.</em>
-</p>
-</$reveal>
-
 <$reveal type="match" state="$:/status/TiddlyPWAPushSupported" text="yes">
-
 <$reveal type="match" state="$:/status/TiddlyPWAPushSubscribed" text="yes">
-<p class="tiddlypwa-callout-success">
-	<strong>Push Notifications are enabled on this device.</strong> Background alerts from watchers, scheduled notification rules, and timers will wake this device even when the app is closed.
-</p>
-<p>
-	<$button message="tiddlypwa-test-push" class="tc-btn-primary">Send Test Notification</$button>
-	<$button message="tiddlypwa-disable-push">Disable Push Notifications</$button>
-</p>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok">Enabled</span>
 </$reveal>
-
 <$reveal type="nomatch" state="$:/status/TiddlyPWAPushSubscribed" text="yes">
-<p>Receive background push notifications from your TiddlyPWA server for plugin watchers, due-date rules, and timers - even when the browser or mobile PWA is closed.</p>
-<$reveal type="match" state="$:/status/TiddlyPWAPushPermission" text="denied">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Not enabled</span>
+</$reveal>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAPushSupported" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Unavailable</span>
+</$reveal>
+</$reveal>
+</div>
+<p class="tiddlypwa-card-desc">Receive reminders and background alerts on this device even when the browser or app is closed.</p>
+<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<p class="tiddlypwa-callout-info" data-testid="push-sync-server-notice">
+Connect a sync server in the <strong>Sync</strong> tab to enable background Web Push delivery. You can still build reminder rules and preview upcoming triggers below.
+</p>
+</$reveal>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAPushSupported" text="yes" tag="div">
+<p class="tiddlypwa-text-muted">Background push notifications require HTTPS or an installed PWA in a supported browser.</p>
+</$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWAPushSupported" text="yes" tag="div">
+<$reveal type="match" state="$:/status/TiddlyPWAPushSubscribed" text="yes" tag="div">
+<p class="tiddlypwa-callout-success">
+<strong>Push Notifications are active on this device.</strong> Scheduled reminders, timers, and server watchers will wake this device when triggered.
+</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-test-push" class="tiddlypwa-btn tiddlypwa-btn-primary">Send Test Notification</$button>
+<$button message="tiddlypwa-disable-push" class="tiddlypwa-btn tiddlypwa-btn-secondary">Disable Push Notifications</$button>
+</div>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAPushSubscribed" text="yes" tag="div">
+<$reveal type="match" state="$:/status/TiddlyPWAPushPermission" text="denied" tag="div">
 <p class="tiddlypwa-callout-danger">
-	Notification permission is currently blocked for this site in your browser settings. Please allow notifications in your browser's site permissions and try again.
+Notification permission is blocked for this site. Allow notifications in your browser site permissions and try again.
 </p>
 </$reveal>
-<p>
-	<$button message="tiddlypwa-enable-push" class="tc-btn-big tc-btn-primary">Enable Push Notifications</$button>
-</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-enable-push" class="tiddlypwa-btn tiddlypwa-btn-primary">Enable Push Notifications</$button>
+</div>
 </$reveal>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWAPushResult" text="">
-<p class="tiddlypwa-text-muted">
-	{{$:/status/TiddlyPWAPushResult}}
-</p>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAPushResult" text="" tag="div">
+<p class="tiddlypwa-text-muted tiddlypwa-feedback-line">{{$:/status/TiddlyPWAPushResult}}</p>
 </$reveal>
-
 </$reveal>
-
 </$reveal>
-
-<hr class="tiddlypwa-divider"/>
-
-<h3>App Icon Badge</h3>
-
-<p class="tiddlypwa-text-muted">
-	Display a numeric badge on the installed home-screen or dock icon for unresolved sync conflicts and unread push notifications.
-</p>
-
-<$reveal type="match" state="$:/status/TiddlyPWABadgeSupported" text="no">
+</div>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">App Behavior</h3>
+</div>
+<div class="tiddlypwa-subsection">
+<h4 class="tiddlypwa-subsection-title">App Icon Badge</h4>
+<p class="tiddlypwa-text-muted">Show a count on your home screen or dock icon for unresolved conflicts and unread reminders.</p>
+<$reveal type="match" state="$:/status/TiddlyPWABadgeSupported" text="no" tag="div">
 <p class="tiddlypwa-text-muted" data-testid="badge-unsupported-notice">
-	<em>The App Badging API is not supported in this browser; in-app conflict and sync indicators remain active.</em>
+This browser does not support app icon badges; in-app indicators remain active.
 </p>
 </$reveal>
-
 <div class="tiddlypwa-security-toggles">
-	<span data-testid="badge-enabled-toggle">
-		<$checkbox tiddler="$:/config/TiddlyPWA/BadgeEnabled" field="text" checked="yes" unchecked="no" default="yes">
-			Enable App Icon Badge (conflicts &amp; unread push notifications)
-		</$checkbox>
-	</span>
-	<span data-testid="badge-include-unsynced-toggle">
-		<$checkbox tiddler="$:/config/TiddlyPWA/BadgeIncludeUnsynced" field="text" checked="yes" unchecked="no" default="no">
-			Include unsynced offline edits in badge count
-		</$checkbox>
-	</span>
+<span data-testid="badge-enabled-toggle">
+<$checkbox tiddler="$:/config/TiddlyPWA/BadgeEnabled" field="text" checked="yes" unchecked="no" default="yes">
+Show app icon badge for conflicts and unread notifications
+</$checkbox>
+</span>
+<span data-testid="badge-include-unsynced-toggle">
+<$checkbox tiddler="$:/config/TiddlyPWA/BadgeIncludeUnsynced" field="text" checked="yes" unchecked="no" default="no">
+Include unsynced offline edits in badge count
+</$checkbox>
+</span>
 </div>
-
-<p class="tiddlypwa-text-muted" data-testid="badge-platform-note">
-	On iOS and iPadOS 16.4+, badges require adding this wiki to the Home Screen and allowing Notifications. On Android, launchers derive notification dots from active OS notifications.
+<p class="tiddlypwa-field-hint" data-testid="badge-platform-note">
+On iOS and iPadOS 16.4+, badges require adding this wiki to your Home Screen and allowing Notifications.
 </p>
-
-<hr class="tiddlypwa-divider"/>
-
-<h3>Screen Wake Lock</h3>
-
-<p class="tiddlypwa-text-muted">
-	Prevents the screen from sleeping during bulk syncs, single-file exports, and QR pairing. You can also pin the screen awake manually below.
-</p>
-
+</div>
+<div class="tiddlypwa-subsection">
+<div class="tiddlypwa-card-header">
+<h4 class="tiddlypwa-subsection-title">Keep Screen Awake</h4>
+<span data-testid="wake-lock-status">
+<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="active">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok">Active</span>
+</$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Unsupported</span>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="active">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Inactive</span>
+</$reveal>
+</$reveal>
+</span>
+</div>
+<p class="tiddlypwa-text-muted">Automatically keeps your screen awake during large syncs, exports, and QR pairing, or pin it awake below.</p>
 <div class="tiddlypwa-security-toggles">
-	<span data-testid="wake-lock-pin-toggle">
-		<$checkbox tiddler="$:/state/TiddlyPWA/WakeLockPinned" field="text" checked="yes" unchecked="no" default="no">
-			Keep Screen Awake (useful for recipes, checklists, or hands-free reading)
-		</$checkbox>
-	</span>
+<span data-testid="wake-lock-pin-toggle">
+<$checkbox tiddler="$:/state/TiddlyPWA/WakeLockPinned" field="text" checked="yes" unchecked="no" default="no">
+Keep screen awake while this tab is visible (great for checklists or recipes)
+</$checkbox>
+</span>
 </div>
-
-<p class="tiddlypwa-text-muted" data-testid="wake-lock-status">
-	Screen Wake Lock status:
-	<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="active">
-		<strong>Active</strong> (screen will stay awake while this tab is visible)
-	</$reveal>
-	<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
-		<em>Unsupported in this browser</em>
-	</$reveal>
-	<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="active">
-		<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
-			<strong>Inactive</strong>
-		</$reveal>
-	</$reveal>
-</p>
-
-<hr class="tiddlypwa-divider"/>
-
+</div>
+</div>
 <$tiddlypwa-push-rules/>
-
-<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-
-<hr class="tiddlypwa-divider"/>
-
-<h3>Server Watchers (<code>module-type: pwa-watcher</code>)</h3>
+<details class="tiddlypwa-details" data-testid="push-advanced-watchers">
+<summary>Advanced: Server Watchers &amp; Developer Guide</summary>
+<div class="tiddlypwa-details-body">
 <p class="tiddlypwa-text-muted">
-	See <$button class="tc-btn-invisible tc-tiddlylink"><$action-navigate $to="$:/plugins/mblackman/tiddlypwa/notifications"/>Push Notification Developer Guide</$button> for instructions on authoring watchers, due-date rules (<code>$:/tags/NotificationRule</code>), and timer messages (<code>tm-pwa-schedule-notification</code>).
+Learn how to write background watchers, due-date rules, and one-off timer notifications.
 </p>
-<p>
-	<$button message="tiddlypwa-refresh-watchers">Sync &amp; Refresh Watchers</$button>
-</p>
-
-<$list filter="[tag[$:/temp/TiddlyPWAWatcher]sort[watcher-id]]" emptyMessage="<p><em>No server watchers registered yet.</em></p>">
+<div class="tiddlypwa-actions-row">
+<$button class="tiddlypwa-btn tiddlypwa-btn-secondary"><$action-navigate $to="$:/plugins/mblackman/tiddlypwa/notifications"/>Open Push Notification Developer Guide</$button>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
+<$button message="tiddlypwa-refresh-watchers" class="tiddlypwa-btn tiddlypwa-btn-secondary">Sync &amp; Refresh Watchers</$button>
+</$reveal>
+</div>
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
+<div class="tiddlypwa-item-list">
+<$list filter="[tag[$:/temp/TiddlyPWAWatcher]sort[watcher-id]]" emptyMessage="""<p class="tiddlypwa-text-muted">No server watchers registered yet.</p>""">
 <div class="tiddlypwa-watcher-card">
-	<div class="tiddlypwa-watcher-head">
-		<strong><$view field="watcher-id"/></strong>
-		<span>
-			<$button message="tiddlypwa-run-watcher" param={{!!watcher-id}}>Run Now</$button>
-		</span>
-	</div>
-	<div class="tiddlypwa-watcher-meta">
-		Schedule: <code><$view field="schedule-cron"/></code> (<$view field="timezone"/>) |
-		Allowed hosts: <code><$view field="allowed-hosts"/></code> |
-		Last run: <$view field="last-run"/>
-	</div>
-	<$reveal type="nomatch" state="!!last-error" text="">
-	<div class="tiddlypwa-text-danger" style="margin-top: 4px;">
-		Error: <$view field="last-error"/>
-	</div>
-	</$reveal>
+<div class="tiddlypwa-watcher-head">
+<strong><$view field="watcher-id"/></strong>
+<$button message="tiddlypwa-run-watcher" param={{!!watcher-id}} class="tiddlypwa-btn tiddlypwa-btn-secondary">Run Now</$button>
+</div>
+<div class="tiddlypwa-watcher-meta">
+Schedule: <code><$view field="schedule-cron"/></code> (<$view field="timezone"/>) |
+Allowed hosts: <code><$view field="allowed-hosts"/></code> |
+Last run: <span class="tiddlypwa-tabular-nums"><$view field="last-run"/></span>
+</div>
+<$reveal type="nomatch" state="!!last-error" text="" tag="div">
+<div class="tiddlypwa-text-danger">Error: <$view field="last-error"/></div>
+</$reveal>
 </div>
 </$list>
-
+</div>
 </$reveal>
+</div>
+</details>
+</div>
+
+</div>

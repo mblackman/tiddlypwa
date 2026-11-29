@@ -145,7 +145,7 @@ async function openControlPanelBrowserStorage(page: Page): Promise<void> {
 	await expect(storageAndSyncTab).toBeVisible();
 	await storageAndSyncTab.click();
 
-	const browserStorageTab = cpFrame.getByRole('tab', { name: 'Browser Storage', exact: true });
+	const browserStorageTab = cpFrame.getByRole('tab', { name: 'Storage & Trash', exact: true });
 	await expect(browserStorageTab).toBeVisible();
 	await browserStorageTab.click();
 }

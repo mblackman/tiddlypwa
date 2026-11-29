@@ -1,296 +1,278 @@
 title: $:/plugins/mblackman/tiddlypwa/config-crypto
 tags: $:/tags/ControlPanel/TiddlyPWA
-caption: Password Protection
+list-after: $:/plugins/mblackman/tiddlypwa/config-devices
+caption: Security & Lock
 
 \define tv-wikilinks() no
 
-<h3>Encryption Format &amp; Key Management</h3>
+<div class="tiddlypwa-settings-panel">
 
-<p>
-	Encryption format:
-	<strong data-testid="crypto-encryption-version">{{$:/status/TiddlyPWAEncryptionVersion}}</strong>
-	<$reveal type="match" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
-		(Wrapped-key envelope v2 - passphrase rotation &amp; recovery key supported)
-	</$reveal>
-	<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
-		(Legacy v1 - rotating your passphrase or generating a recovery key upgrades seamlessly to v2 without re-encrypting tiddlers)
-	</$reveal>
-</p>
-
-<p>
-	Recovery key configured:
-	<strong data-testid="crypto-recovery-status">{{$:/status/TiddlyPWARecoveryKeyConfigured}}</strong>
-</p>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWACryptoNotice" text="">
+<div class="tiddlypwa-settings-stack">
+<$reveal type="nomatch" state="$:/status/TiddlyPWACryptoNotice" text="" tag="div">
 <p class="tiddlypwa-callout-info" data-testid="crypto-notice">{{$:/status/TiddlyPWACryptoNotice}}</p>
 </$reveal>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Rotate Master Passphrase</h3>
-
-<p class="tiddlypwa-text-muted">
-	Change your master passphrase without re-encrypting your wiki data. Your server receives only the new opaque wrapped-key envelope.
-</p>
-
-<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no">
-<p class="tiddlypwa-callout-warning">
-	To rotate your passphrase or generate a recovery key, click <strong>Forget it</strong> below and unlock once with your master password.
-</p>
-</$reveal>
-
-<div>
-	<p>
-		<label>Current passphrase:<br>
-			<span data-testid="rotate-current-passphrase">
-				<$edit-text tiddler="$:/temp/TiddlyPWACurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" />
-			</span>
-		</label>
-	</p>
-	<p>
-		<label>New passphrase:<br>
-			<span data-testid="rotate-new-passphrase">
-				<$edit-text tiddler="$:/temp/TiddlyPWANewPassphrase" tag="input" type="password" placeholder="New passphrase" autocomplete="new-password" />
-			</span>
-		</label>
-	</p>
-	<p>
-		<label>Confirm new passphrase:<br>
-			<span data-testid="rotate-confirm-passphrase">
-				<$edit-text tiddler="$:/temp/TiddlyPWAConfirmPassphrase" tag="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password" />
-			</span>
-		</label>
-	</p>
-	<p>
-		<$button message="tiddlypwa-rotate-passphrase" class="tc-btn-big tc-btn-primary" data-testid="rotate-passphrase-btn">Rotate Passphrase</$button>
-	</p>
+<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
+<div class="tiddlypwa-callout-warning tiddlypwa-status-callout" data-testid="autolock-remembered-warning">
+<div class="tiddlypwa-status-callout-row">
+<div><strong>Legacy "Remember Password" is active.</strong> Your unlock key is saved unencrypted in this browser, which disables Auto-Lock. Click <strong>Forget it</strong> to use Passkey Unlock or session-only lock instead.</div>
+<$button message="tiddlypwa-forget" class="tiddlypwa-btn tiddlypwa-btn-secondary">Forget it</$button>
 </div>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Recovery Key</h3>
-
-<p class="tiddlypwa-text-muted">
-	A recovery key lets you unlock your wiki if you forget your master passphrase. Generating a new recovery key replaces any previous recovery key.
-</p>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
-<p>
-	<label>Current passphrase (required to upgrade v1 to v2):<br>
-		<span data-testid="recovery-current-passphrase">
-			<$edit-text tiddler="$:/temp/TiddlyPWARecoveryCurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" />
-		</span>
-	</label>
-</p>
+</div>
 </$reveal>
-
-<p>
-	<$button message="tiddlypwa-generate-recovery-key" class="tc-btn-big tc-btn-primary" data-testid="generate-recovery-key-btn">
-		<$reveal type="match" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Rotate Recovery Key</$reveal>
-		<$reveal type="nomatch" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Generate Recovery Key</$reveal>
-	</$button>
-</p>
-
-<$reveal type="nomatch" state="$:/temp/TiddlyPWARecoveryKeyDisplay" text="">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">
+<div class="tiddlypwa-callout-info">
+<strong>Finish setting up account recovery:</strong> Expand <strong>Passphrase &amp; Recovery Key</strong> below to generate an offline recovery key and enable synced passkeys across devices.
+</div>
+</$reveal>
+<$reveal type="nomatch" state="$:/temp/TiddlyPWARecoveryKeyDisplay" text="" tag="div">
 <div class="tiddlypwa-callout-warning" data-testid="recovery-key-kit">
-	<p><strong>Save this Recovery Key now!</strong> It will only be shown once and cannot be retrieved from the server.</p>
-	<p><code data-testid="recovery-key-value" style="font-size: 1.05em; word-break: break-all; user-select: all;">{{$:/temp/TiddlyPWARecoveryKeyDisplay}}</code></p>
-	<p>
-		<$button message="tiddlypwa-dismiss-recovery-key" data-testid="dismiss-recovery-key-btn">Dismiss / I have saved my key</$button>
-	</p>
+<p><strong>Save this Recovery Key now.</strong> It is shown only once and cannot be retrieved from your sync server.</p>
+<p class="tiddlypwa-code-block" data-testid="recovery-key-value" style="user-select: all;">{{$:/temp/TiddlyPWARecoveryKeyDisplay}}</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-dismiss-recovery-key" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="dismiss-recovery-key-btn">I Have Saved My Key</$button>
+</div>
 </div>
 </$reveal>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Auto-Lock &amp; Privacy Veil</h3>
-
-<p class="tiddlypwa-text-muted">
-	Automatically lock this wiki after inactivity or when switching apps, and obscure wiki content in the OS app switcher.
-</p>
-
-<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
-<p class="tiddlypwa-callout-warning" data-testid="autolock-remembered-warning">
-	<strong>Auto-lock is incompatible with Legacy "Remember Password".</strong> Click <strong>Forget it</strong> below and use Biometric / Passkey Unlock or session-only mode so locking requires re-authentication.
-</p>
-</$reveal>
-
-<div class="tiddlypwa-security-grid">
-	<div class="tiddlypwa-security-field">
-		<label for="tpwa-autolock-idle">Auto-lock after inactivity:</label>
-		<span data-testid="autolock-idle-select">
-			<$select tiddler="$:/config/TiddlyPWA/AutoLockIdleMinutes" default="0">
-				<option value="0">Off</option>
-				<option value="1">1 minute</option>
-				<option value="5">5 minutes</option>
-				<option value="15">15 minutes</option>
-				<option value="30">30 minutes</option>
-				<option value="60">1 hour</option>
-			</$select>
-		</span>
-	</div>
-	<div class="tiddlypwa-security-field">
-		<label for="tpwa-autolock-bg">Auto-lock when backgrounded:</label>
-		<span data-testid="autolock-background-select">
-			<$select tiddler="$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds" default="off">
-				<option value="off">Off</option>
-				<option value="0">Immediately</option>
-				<option value="30">After 30 seconds</option>
-				<option value="60">After 1 minute</option>
-				<option value="300">After 5 minutes</option>
-			</$select>
-		</span>
-	</div>
-</div>
-
-<div class="tiddlypwa-security-toggles">
-	<span data-testid="privacy-veil-toggle">
-		<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilEnabled" field="text" checked="yes" unchecked="no" default="no">
-			Enable Privacy Veil (obscure wiki in iOS/Android/OS app switcher)
-		</$checkbox>
-	</span>
-	<span data-testid="privacy-veil-blur-toggle">
-		<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilOnBlur" field="text" checked="yes" unchecked="no" default="no">
-			Also apply Privacy Veil when window loses focus (desktop)
-		</$checkbox>
-	</span>
-</div>
-
-<div class="tiddlypwa-security-actions">
-	<$button message="tiddlypwa-lock-now" class="tc-btn-big tc-btn-primary" data-testid="lock-now-btn">Lock Now</$button>
-</div>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWALockNotice" text="">
-<p class="tiddlypwa-text-muted" data-testid="lock-notice">{{$:/status/TiddlyPWALockNotice}}</p>
-</$reveal>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Passkey &amp; Biometric Unlock (Touch ID / Face ID / FIDO2)</h3>
-
-<$reveal type="match" state="$:/status/TiddlyPWABiometricAvailable" text="yes">
-
-<$reveal type="match" state="$:/status/TiddlyPWABiometricPrfSupported" text="no">
-<p class="tiddlypwa-callout-warning" data-testid="biometric-prf-unsupported">
-	This browser does not support the WebAuthn PRF extension required for passkey vault encryption. Use your master passphrase or a browser with WebAuthn PRF support (Safari 18+, Chrome 116+, Edge).
-</p>
-</$reveal>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricPrfSupported" text="no">
-
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Passkey &amp; Biometric Unlock</h3>
 <$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
-<p class="tiddlypwa-callout-success" data-testid="biometric-active-banner">
-	<strong>Biometric / Passkey Unlock is active on this device.</strong> You can unlock this wiki instantly with Touch ID, Face ID, Windows Hello, or a registered passkey.
-</p>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok">Active</span>
 </$reveal>
-
 <$reveal type="nomatch" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
-<p>Unlock your wiki instantly without typing your master passphrase every time. Your master key is wrapped using WebAuthn PRF hardware biometrics or a synced passkey.</p>
+<$reveal type="match" state="$:/status/TiddlyPWABiometricAvailable" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Not set up</span>
 </$reveal>
-
-<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no">
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricAvailable" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Unavailable</span>
+</$reveal>
+</$reveal>
+</div>
+<p class="tiddlypwa-card-desc">Unlock your wiki quickly with Touch ID, Face ID, Windows Hello, or a passkey instead of typing your passphrase.</p>
+<$reveal type="match" state="$:/status/TiddlyPWABiometricAvailable" text="yes" tag="div">
+<$reveal type="match" state="$:/status/TiddlyPWABiometricPrfSupported" text="no" tag="div">
+<p class="tiddlypwa-callout-warning" data-testid="biometric-prf-unsupported">
+This browser does not support passkey encryption yet. Use your master passphrase here, or open this wiki in Safari 18+, Chrome 116+, or Edge.
+</p>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricPrfSupported" text="no" tag="div">
+<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes" tag="div">
+<p class="tiddlypwa-callout-success" data-testid="biometric-active-banner">
+<strong>Passkey unlock is active on this device.</strong> You can unlock immediately with Touch ID, Face ID, Windows Hello, or your registered passkey.
+</p>
+</$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no" tag="div">
 <p class="tiddlypwa-callout-warning">
-	To add a passkey or enable Biometric Unlock, click <strong>Forget it</strong> below and unlock once with your master password.
+To add a passkey, click <strong>Forget it</strong> above and unlock once with your master passphrase.
 </p>
 </$reveal>
-
-<$reveal type="match" state="$:/status/TiddlyPWABiometricPendingStep2" text="yes">
+<$reveal type="match" state="$:/status/TiddlyPWABiometricPendingStep2" text="yes" tag="div">
 <div class="tiddlypwa-callout-info" data-testid="biometric-step2-callout">
-	<p><strong>One more tap required:</strong> Your authenticator created the passkey and needs a second verification tap to derive the encryption key.</p>
-	<p>
-		<$button message="tiddlypwa-confirm-biometrics-step2" class="tc-btn-big tc-btn-primary" data-testid="biometric-step2-btn">Tap Again to Finish Activation</$button>
-	</p>
+<p><strong>One more tap required:</strong> Your authenticator created the passkey and needs a second verification tap to finish setup.</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-confirm-biometrics-step2" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="biometric-step2-btn">Tap Again to Finish</$button>
+</div>
 </div>
 </$reveal>
-
 <div class="tiddlypwa-prf-enroll-row">
-	<div class="tiddlypwa-security-field">
-		<label>Passkey / Device Label (optional, encrypted):</label>
-		<span data-testid="prf-slot-label-input">
-			<$edit-text tiddler="$:/temp/TiddlyPWAPrfSlotLabel" tag="input" type="text" placeholder="e.g. MacBook Touch ID or iCloud Passkey" />
-		</span>
-	</div>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Passkey or device label (optional)</span>
+<span data-testid="prf-slot-label-input">
+<$edit-text tiddler="$:/temp/TiddlyPWAPrfSlotLabel" tag="input" type="text" placeholder="e.g. MacBook Touch ID or iCloud Passkey" class="tiddlypwa-input" />
+</span>
+</label>
 </div>
-
-<$reveal type="match" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
-<p data-testid="prf-slot-synced-toggle">
-	<$checkbox tiddler="$:/temp/TiddlyPWAPrfSlotSynced" field="text" checked="yes" unchecked="no" default="no">
-		Sync this passkey slot in encrypted key envelope (allows unlocking across your Apple / Google passkey devices; max 8 slots)
-	</$checkbox>
-</p>
+<$reveal type="match" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">
+<div class="tiddlypwa-toggle-list" data-testid="prf-slot-synced-toggle">
+<$checkbox tiddler="$:/temp/TiddlyPWAPrfSlotSynced" field="text" checked="yes" unchecked="no" default="no">
+Sync this passkey across your Apple or Google passkey devices (up to 8 passkeys)
+</$checkbox>
+</div>
 </$reveal>
-
 <div class="tiddlypwa-security-actions">
-	<$button message="tiddlypwa-enable-biometrics" class="tc-btn-big tc-btn-primary" data-testid="enable-biometrics-btn">
-		<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Add Passkey / Biometric Slot</$reveal>
-		<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Enable Touch ID / Face ID Unlock</$reveal>
-	</$button>
-	<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
-		<$button message="tiddlypwa-disable-biometrics" data-testid="disable-biometrics-btn">Disable Local Biometric Unlock</$button>
-	</$reveal>
-</div>
-
-<div class="tiddlypwa-prf-slot-list" data-testid="prf-slot-list">
-	<$list filter="[tag[$:/temp/TiddlyPWAPrfSlot]sort[created-at]]">
-		<div class="tiddlypwa-prf-slot-card" data-testid="prf-slot-card">
-			<div class="tiddlypwa-prf-slot-info">
-				<div class="tiddlypwa-prf-slot-head">
-					<span class="tiddlypwa-prf-slot-label">{{!!label}}</span>
-					<$reveal type="match" state="!!synced" text="yes">
-						<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-synced">Synced Passkey</span>
-					</$reveal>
-					<$reveal type="nomatch" state="!!synced" text="yes">
-						<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-local">Device-Only</span>
-					</$reveal>
-				</div>
-				<div class="tiddlypwa-prf-slot-meta">
-					Added: {{!!created-display}}
-				</div>
-			</div>
-			<div>
-				<$button data-testid="remove-prf-slot-btn">
-					<$action-sendmessage $message="tiddlypwa-remove-prf-slot" slotId={{!!slot-id}} />
-					Remove
-				</$button>
-			</div>
-		</div>
-	</$list>
-</div>
-
+<$button message="tiddlypwa-enable-biometrics" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="enable-biometrics-btn">
+<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Add Passkey</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Enable Passkey Unlock</$reveal>
+</$button>
+<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
+<$button message="tiddlypwa-disable-biometrics" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="disable-biometrics-btn">Disable Local Biometric Unlock</$button>
 </$reveal>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricNotice" text="">
+</div>
+<div class="tiddlypwa-prf-slot-list" data-testid="prf-slot-list">
+<$list filter="[tag[$:/temp/TiddlyPWAPrfSlot]sort[created-at]]">
+<div class="tiddlypwa-prf-slot-card" data-testid="prf-slot-card">
+<div class="tiddlypwa-prf-slot-info">
+<div class="tiddlypwa-prf-slot-head">
+<span class="tiddlypwa-prf-slot-label">{{!!label}}</span>
+<$reveal type="match" state="!!synced" text="yes">
+<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-synced">Synced Passkey</span>
+</$reveal>
+<$reveal type="nomatch" state="!!synced" text="yes">
+<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-local">Device-Only</span>
+</$reveal>
+</div>
+<div class="tiddlypwa-prf-slot-meta tiddlypwa-tabular-nums">Added: {{!!created-display}}</div>
+</div>
+<div>
+<$button class="tiddlypwa-btn tiddlypwa-btn-danger" data-testid="remove-prf-slot-btn">
+<$action-sendmessage $message="tiddlypwa-remove-prf-slot" slotId={{!!slot-id}} />
+Remove
+</$button>
+</div>
+</div>
+</$list>
+</div>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricNotice" text="" tag="div">
 <p class="tiddlypwa-text-muted" data-testid="biometric-notice">{{$:/status/TiddlyPWABiometricNotice}}</p>
 </$reveal>
-
 </$reveal>
-
-<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricAvailable" text="yes">
-<p class="tiddlypwa-text-muted">
-	<em>Biometric platform authentication (WebAuthn) is not supported in this browser environment or requires HTTPS/localhost.</em>
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricAvailable" text="yes" tag="div">
+<p class="tiddlypwa-text-muted">Passkey and biometric unlock require HTTPS (or localhost) in a supported browser.</p>
+</$reveal>
+</div>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Auto-Lock &amp; Privacy Screen</h3>
+<$button message="tiddlypwa-lock-now" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="lock-now-btn">Lock Now</$button>
+</div>
+<p class="tiddlypwa-card-desc">Lock your wiki automatically when you step away, and obscure your notes in app switchers.</p>
+<div class="tiddlypwa-security-grid">
+<label class="tiddlypwa-security-field">
+<span class="tiddlypwa-field-label">Auto-lock after inactivity</span>
+<span data-testid="autolock-idle-select">
+<$select tiddler="$:/config/TiddlyPWA/AutoLockIdleMinutes" default="0" class="tiddlypwa-select">
+<option value="0">Off</option>
+<option value="1">1 minute</option>
+<option value="5">5 minutes</option>
+<option value="15">15 minutes</option>
+<option value="30">30 minutes</option>
+<option value="60">1 hour</option>
+</$select>
+</span>
+</label>
+<label class="tiddlypwa-security-field">
+<span class="tiddlypwa-field-label">Auto-lock when switching apps</span>
+<span data-testid="autolock-background-select">
+<$select tiddler="$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds" default="off" class="tiddlypwa-select">
+<option value="off">Off</option>
+<option value="0">Immediately</option>
+<option value="30">After 30 seconds</option>
+<option value="60">After 1 minute</option>
+<option value="300">After 5 minutes</option>
+</$select>
+</span>
+</label>
+</div>
+<div class="tiddlypwa-security-toggles">
+<span data-testid="privacy-veil-toggle">
+<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilEnabled" field="text" checked="yes" unchecked="no" default="no">
+Hide wiki contents in mobile and OS app switchers
+</$checkbox>
+</span>
+<span data-testid="privacy-veil-blur-toggle">
+<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilOnBlur" field="text" checked="yes" unchecked="no" default="no">
+Also hide contents when this desktop window loses focus
+</$checkbox>
+</span>
+</div>
+<$reveal type="nomatch" state="$:/status/TiddlyPWALockNotice" text="" tag="div">
+<p class="tiddlypwa-text-muted" data-testid="lock-notice">{{$:/status/TiddlyPWALockNotice}}</p>
+</$reveal>
+</div>
+<details class="tiddlypwa-details" data-testid="security-passphrase-details">
+<summary>Passphrase &amp; Recovery Key</summary>
+<div class="tiddlypwa-details-body">
+<div class="tiddlypwa-subsection">
+<h4 class="tiddlypwa-subsection-title">Change Master Passphrase</h4>
+<p class="tiddlypwa-text-muted">Update your master passphrase anytime without re-encrypting your notes.</p>
+<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no" tag="div">
+<p class="tiddlypwa-callout-warning">
+To change your passphrase or create a recovery key, click <strong>Forget it</strong> above and unlock once with your master passphrase.
 </p>
 </$reveal>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Legacy Browser Key Storage</h3>
-
-The password (or technically, the encryption key derived from it) is currently
-<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
-''remembered'' on this device. <$button message="tiddlypwa-forget">Forget it</$button>?
+<div class="tiddlypwa-field-stack">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Current passphrase</span>
+<span data-testid="rotate-current-passphrase">
+<$edit-text tiddler="$:/temp/TiddlyPWACurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" class="tiddlypwa-input" />
+</span>
+</label>
+<div class="tiddlypwa-field-grid">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">New passphrase</span>
+<span data-testid="rotate-new-passphrase">
+<$edit-text tiddler="$:/temp/TiddlyPWANewPassphrase" tag="input" type="password" placeholder="New passphrase" autocomplete="new-password" class="tiddlypwa-input" />
+</span>
+</label>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Confirm new passphrase</span>
+<span data-testid="rotate-confirm-passphrase">
+<$edit-text tiddler="$:/temp/TiddlyPWAConfirmPassphrase" tag="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password" class="tiddlypwa-input" />
+</span>
+</label>
+</div>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-rotate-passphrase" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="rotate-passphrase-btn">Change Passphrase</$button>
+</div>
+</div>
+</div>
+<div class="tiddlypwa-subsection">
+<div class="tiddlypwa-card-header">
+<h4 class="tiddlypwa-subsection-title">Recovery Key</h4>
+<span data-testid="crypto-recovery-status">
+<$reveal type="match" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok">Configured</span>
 </$reveal>
-<$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes">
-''not remembered'' on this device. <$button message="tiddlypwa-remember">Remember it</$button>?
+<$reveal type="nomatch" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted">Not configured</span>
 </$reveal>
+</span>
+</div>
+<p class="tiddlypwa-text-muted">Create an offline backup key to regain access if you ever forget your master passphrase. Generating a new key replaces any previous one.</p>
+<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Current passphrase (needed once to enable recovery)</span>
+<span data-testid="recovery-current-passphrase">
+<$edit-text tiddler="$:/temp/TiddlyPWARecoveryCurrentPassphrase" tag="input" type="password" placeholder="Current passphrase" autocomplete="current-password" class="tiddlypwa-input" />
+</span>
+</label>
+</$reveal>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-generate-recovery-key" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="generate-recovery-key-btn">
+<$reveal type="match" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Rotate Recovery Key</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWARecoveryKeyConfigured" text="yes">Generate Recovery Key</$reveal>
+</$button>
+</div>
+</div>
+</div>
+</details>
+<details class="tiddlypwa-details" data-testid="security-advanced-details">
+<summary>Advanced &amp; Legacy Settings</summary>
+<div class="tiddlypwa-details-body">
+<div class="tiddlypwa-subsection">
+<h4 class="tiddlypwa-subsection-title">Legacy Browser Password Storage</h4>
+<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
+<p class="tiddlypwa-text-muted">The unlock key is currently saved in this browser. Use the <strong>Forget it</strong> button in the banner at the top of this tab to require unlocking again.</p>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
+<p class="tiddlypwa-text-muted">Not remembered on this device. Keeping it off is recommended - saving the unlock key in browser storage skips Auto-Lock and leaves your notes readable to anyone with access to this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Remember it</$button>
+</div>
+</$reveal>
+</div>
+<div class="tiddlypwa-subsection">
+<h4 class="tiddlypwa-subsection-title">Encryption Format &amp; Wiki Salt</h4>
+<div class="tiddlypwa-kv-row">
+<span class="tiddlypwa-kv-label">Encryption format:</span>
+<strong data-testid="crypto-encryption-version">{{$:/status/TiddlyPWAEncryptionVersion}}</strong>
+</div>
+<p class="tiddlypwa-text-muted">Unique salt value used when deriving your key (copied automatically during device pairing).</p>
+<div class="tiddlypwa-code-block">{{$:/status/TiddlyPWASalt}}</div>
+</div>
+</div>
+</details>
+</div>
 
-<p class="tiddlypwa-text-muted">
-(Warning: remembering the password stores unencrypted keys in browser storage, leaving the contents of this wiki unprotected against anyone with physical access to this browser profile or origin <code>{{$:/status/TiddlyPWAOrigin}}</code>. Biometric Unlock is recommended instead.)
-</p>
-
-<hr class="tiddlypwa-divider">
-
-<h3>Wiki Salt</h3>
-
-The salt value for this wiki is: <code>{{$:/status/TiddlyPWASalt}}</code><br>
-<span class="tiddlypwa-text-muted">(Pre-configured automatically during QR device pairing, or used for manual cross-wiki synchronization setup).</span>
+</div>

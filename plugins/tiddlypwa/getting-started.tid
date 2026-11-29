@@ -40,7 +40,7 @@ You have remembered the password on this device/browser. <$button message="tiddl
 If you do not want to type the password here every time, you can <$button message="tiddlypwa-remember">remember it</$button>, but be warned:
 this would leave the contents of this wiki unprotected on this device/browser, and it would be possible to access them from any web page hosted on this
 [[origin|https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy]] (<code>{{$:/status/TiddlyPWAOrigin}}</code>).
-For stronger security on supported devices, enable ''Biometric Unlock (Touch ID / Face ID)'' in ''Password Protection'' instead.
+For stronger security on supported devices, enable ''Passkey & Biometric Unlock'' in ''Security & Lock'' instead.
 </$reveal>
 
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
@@ -72,23 +72,23 @@ All TiddlyPWA settings live under ''$:/ControlPanel'' -> ''Storage and Sync'':
 <$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
 <$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-crypto"/>
 <$action-navigate $to="$:/ControlPanel"/>
-Password Protection
+Security &amp; Lock
 </$button>
-to generate a one-time Recovery Key kit (copy or print it and store it offline) so you can click ''Use Recovery Key'' on the unlock screen if you ever forget your master passphrase. You can also rotate your master passphrase here without re-encrypting your wiki (legacy v1 wikis upgrade seamlessly to v2 wrapped-key envelopes).
+to generate a one-time Recovery Key kit (copy or print it and store it offline) so you can click ''Use Recovery Key'' on the unlock screen if you ever forget your master passphrase. You can also change your master passphrase here without re-encrypting your wiki.
 * ''Real-time sync & multi-tab coordination'': In
 <$button class="tc-btn-invisible tc-tiddlylink">
 <$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
 <$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-sync"/>
 <$action-navigate $to="$:/ControlPanel"/>
-Synchronization
+Sync
 </$button>,
-keep ''Enable real-time sync notifications (SSE)'' checked for instant cross-device updates. If you open this wiki in multiple browser tabs, one tab automatically acts as the sync leader while follower tabs stay updated in real time.
+keep ''Sync changes automatically in real time'' checked for instant cross-device updates. If you open this wiki in multiple browser tabs, one tab automatically acts as the sync leader while follower tabs stay updated in real time.
 * ''Automatic 3-way merge & conflict resolution'': Concurrent edits to different fields or non-overlapping text lines merge automatically on sync. If overlapping changes conflict, click ''Review Conflicts'' in the warning banner or open
 <$button class="tc-btn-invisible tc-tiddlylink">
 <$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
-<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-conflicts"/>
+<$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-sync"/>
 <$action-navigate $to="$:/ControlPanel"/>
-Conflicts
+Sync
 </$button>
 to inspect Unified / Side-by-Side diffs, pick conflicting fields, edit the merged text, and save.
 * ''Storage telemetry & lazy binary attachments'': Open
@@ -96,15 +96,15 @@ to inspect Unified / Side-by-Side diffs, pick conflicting fields, edit the merge
 <$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
 <$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-storage"/>
 <$action-navigate $to="$:/ControlPanel"/>
-Browser Storage
+Storage &amp; Trash
 </$button>
-to check browser quota usage, inspect your Top 10 Largest Tiddlers, configure lazy binary blob hydration (keeps attachments above the KiB threshold on disk until opened), or clear the in-memory blob cache.
+to check browser quota usage, inspect your Top 10 Largest Tiddlers, configure lazy binary blob hydration (keeps attachments above the KiB threshold on disk until opened), restore soft-deleted items from Trash, or clear the in-memory blob cache.
 * ''Actionable Web Push & due-date rules'': Open
 <$button class="tc-btn-invisible tc-tiddlylink">
 <$action-setfield $tiddler="$:/state/tab-1749438307" text="$:/plugins/mblackman/tiddlypwa/config"/>
 <$action-setfield $tiddler="$:/state/tab--84302341" text="$:/plugins/mblackman/tiddlypwa/config-push"/>
 <$action-navigate $to="$:/ControlPanel"/>
-Push Notifications
+Notifications &amp; App
 </$button>
 to enable background alerts with Open, Snooze, and Dismiss actions, build `$:/tags/NotificationRule` reminders visually with a live dry-run preview, and check Push Diagnostics.
 

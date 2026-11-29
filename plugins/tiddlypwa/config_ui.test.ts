@@ -1,0 +1,145 @@
+import { assert, assertEquals } from '@std/assert';
+
+function readPluginFile(name: string): string {
+	return Deno.readTextFileSync(`./plugins/tiddlypwa/${name}`);
+}
+
+Deno.test('Control Panel settings expose 6 consolidated tabs in deterministic order', () => {
+	const expectedTabs = [
+		{ file: 'config-sync.tid', caption: 'Sync', after: null },
+		{ file: 'config-devices.tid', caption: 'Devices', after: '$:/plugins/mblackman/tiddlypwa/config-sync' },
+		{
+			file: 'config-crypto.tid',
+			caption: 'Security & Lock',
+			after: '$:/plugins/mblackman/tiddlypwa/config-devices',
+		},
+		{
+			file: 'config-push.tid',
+			caption: 'Notifications & App',
+			after: '$:/plugins/mblackman/tiddlypwa/config-crypto',
+		},
+		{
+			file: 'config-capture.tid',
+			caption: 'Capture & Share',
+			after: '$:/plugins/mblackman/tiddlypwa/config-push',
+		},
+		{
+			file: 'config-storage.tid',
+			caption: 'Storage & Trash',
+			after: '$:/plugins/mblackman/tiddlypwa/config-capture',
+		},
+	];
+
+	for (const tab of expectedTabs) {
+		const src = readPluginFile(tab.file);
+		assert(
+			src.includes('tags: $:/tags/ControlPanel/TiddlyPWA'),
+			`${tab.file} must be tagged $:/tags/ControlPanel/TiddlyPWA`,
+		);
+		assert(src.includes(`caption: ${tab.caption}`), `${tab.file} must have caption: ${tab.caption}`);
+		if (tab.after) {
+			assert(src.includes(`list-after: ${tab.after}`), `${tab.file} must chain list-after: ${tab.after}`);
+		}
+		assertEquals(src.includes('\u2014'), false, `${tab.file} must not contain em-dashes`);
+	}
+
+	const consolidatedSubTemplates = ['config-pair.tid', 'config-conflicts.tid', 'config-trash.tid'];
+	for (const sub of consolidatedSubTemplates) {
+		const src = readPluginFile(sub);
+		assertEquals(
+			src.includes('$:/tags/ControlPanel/TiddlyPWA'),
+			false,
+			`${sub} must not render as a top-level Control Panel sub-tab`,
+		);
+		assertEquals(src.includes('\u2014'), false, `${sub} must not contain em-dashes`);
+	}
+
+	const configRoot = readPluginFile('config.tid');
+	assert(configRoot.includes('default="$:/plugins/mblackman/tiddlypwa/config-sync"'));
+	assert(configRoot.includes('explicitState="$:/state/tab--84302341"'));
+});
+
+Deno.test('Consolidated settings preserve config keys, widget messages, and transclusions', () => {
+	const syncSrc = readPluginFile('config-sync.tid');
+	assert(syncSrc.includes('$:/plugins/mblackman/tiddlypwa/config-conflicts'));
+	assert(syncSrc.includes('$:/plugins/mblackman/tiddlypwa/sync-status'));
+	assert(syncSrc.includes('$:/config/TiddlyPWA/RealtimeSync'));
+	assert(syncSrc.includes('tiddlypwa-add-sync-server'));
+	assert(syncSrc.includes('tiddlypwa-delete-sync-server'));
+
+	const devicesSrc = readPluginFile('config-devices.tid');
+	assert(devicesSrc.includes('$:/plugins/mblackman/tiddlypwa/config-pair'));
+	assert(devicesSrc.includes('tiddlypwa-device-rename'));
+	assert(devicesSrc.includes('tiddlypwa-devices-refresh'));
+	assert(devicesSrc.includes('tiddlypwa-device-revoke'));
+	assert(devicesSrc.includes('tiddlypwa-device-toggle-require-auth'));
+
+	const cryptoSrc = readPluginFile('config-crypto.tid');
+	for (
+		const key of [
+			'$:/config/TiddlyPWA/AutoLockIdleMinutes',
+			'$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds',
+			'$:/config/TiddlyPWA/PrivacyVeilEnabled',
+			'$:/config/TiddlyPWA/PrivacyVeilOnBlur',
+			'tiddlypwa-enable-biometrics',
+			'tiddlypwa-confirm-biometrics-step2',
+			'tiddlypwa-disable-biometrics',
+			'tiddlypwa-remove-prf-slot',
+			'tiddlypwa-lock-now',
+			'tiddlypwa-rotate-passphrase',
+			'tiddlypwa-generate-recovery-key',
+			'tiddlypwa-remember',
+			'tiddlypwa-forget',
+		]
+	) {
+		assert(cryptoSrc.includes(key), `config-crypto.tid missing ${key}`);
+	}
+
+	const pushSrc = readPluginFile('config-push.tid');
+	for (
+		const key of [
+			'tiddlypwa-enable-push',
+			'tiddlypwa-test-push',
+			'tiddlypwa-disable-push',
+			'$:/config/TiddlyPWA/BadgeEnabled',
+			'$:/config/TiddlyPWA/BadgeIncludeUnsynced',
+			'$:/state/TiddlyPWA/WakeLockPinned',
+			'<$tiddlypwa-push-rules/>',
+			'tiddlypwa-refresh-watchers',
+			'tiddlypwa-run-watcher',
+		]
+	) {
+		assert(pushSrc.includes(key), `config-push.tid missing ${key}`);
+	}
+
+	const captureSrc = readPluginFile('config-capture.tid');
+	for (
+		const key of [
+			'$:/config/TiddlyPWA/Capture/AllowLockedCapture',
+			'$:/config/TiddlyPWA/Capture/Mode',
+			'$:/config/TiddlyPWA/Capture/DefaultTags',
+			'$:/config/TiddlyPWA/Capture/TitleTemplate',
+			'$:/config/TiddlyPWA/Capture/JournalFormat',
+		]
+	) {
+		assert(captureSrc.includes(key), `config-capture.tid missing ${key}`);
+	}
+
+	const storageSrc = readPluginFile('config-storage.tid');
+	for (
+		const key of [
+			'<$tiddlypwa-storage-stats/>',
+			'$:/plugins/mblackman/tiddlypwa/config-trash',
+			'tiddlypwa-enable-persistence',
+			'tiddlypwa-drop-db',
+		]
+	) {
+		assert(storageSrc.includes(key), `config-storage.tid missing ${key}`);
+	}
+
+	const mainSrc = readPluginFile('main.js');
+	assert(
+		mainSrc.includes("text: '$:/plugins/mblackman/tiddlypwa/config-sync'"),
+		'openConflictsView() must select config-sync where conflicts are surfaced',
+	);
+});

@@ -3738,7 +3738,7 @@ Formatted with `deno fmt`.
 			this.wiki.addTiddler({ title: '$:/state/tab-1749438307', text: '$:/plugins/mblackman/tiddlypwa/config' });
 			this.wiki.addTiddler({
 				title: '$:/state/tab--84302341',
-				text: '$:/plugins/mblackman/tiddlypwa/config-conflicts',
+				text: '$:/plugins/mblackman/tiddlypwa/config-sync',
 			});
 			try {
 				const story = new $tw.Story({ wiki: this.wiki });

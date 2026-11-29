@@ -27,7 +27,7 @@ async function openPushNotificationsTab(page: Page): Promise<void> {
 	await expect(storageAndSyncTab).toBeVisible();
 	await storageAndSyncTab.click();
 
-	const pushTab = cpFrame.getByRole('tab', { name: 'Push Notifications', exact: true });
+	const pushTab = cpFrame.getByRole('tab', { name: 'Notifications & App', exact: true });
 	await expect(pushTab).toBeVisible();
 	await pushTab.click();
 }

@@ -105,9 +105,10 @@ test.describe('PWA surfaces & auth flows', () => {
 		});
 		await waitForSyncIdle(page);
 
-		// Enable "Remember it" via ControlPanel -> Storage and Sync -> Password Protection
-		await openControlPanelTiddlyPwaTab(page, 'Password Protection');
+		// Enable "Remember it" via ControlPanel -> Storage and Sync -> Security & Lock
+		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
 		const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
+		await cpFrame.getByTestId('security-advanced-details').locator('> summary').click();
 		const rememberBtn = cpFrame.getByRole('button', { name: 'Remember it', exact: true });
 		await expect(rememberBtn).toBeVisible();
 
@@ -128,9 +129,13 @@ test.describe('PWA surfaces & auth flows', () => {
 		);
 
 		// Forget password -> clears session store so next reload prompts again
-		await openControlPanelTiddlyPwaTab(page, 'Password Protection');
+		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
 		await expect(cpFrame.getByRole('button', { name: 'Forget it', exact: true })).toBeVisible();
 		await cpFrame.getByRole('button', { name: 'Forget it', exact: true }).click();
+		const advDetailsAfterForget = cpFrame.getByTestId('security-advanced-details');
+		if (!(await advDetailsAfterForget.evaluate((el) => (el as HTMLDetailsElement).open))) {
+			await advDetailsAfterForget.locator('> summary').click();
+		}
 		await expect(cpFrame.getByRole('button', { name: 'Remember it', exact: true })).toBeVisible();
 
 		await expect.poll(async () => (await getIndexedDbStats(page)).hasSession).toBe(false);
@@ -185,8 +190,8 @@ test.describe('PWA surfaces & auth flows', () => {
 			});
 			await waitForSyncIdle(pageA);
 
-			// Open Pair Device tab on Device A
-			await openControlPanelTiddlyPwaTab(pageA, 'Pair Device');
+			// Open Devices tab on Device A (contains Pair a New Device)
+			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
 			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
 
 			// Verify QR SVG is rendered inside .tiddlypwa-qr-mat
@@ -255,10 +260,11 @@ test.describe('PWA surfaces & auth flows', () => {
 		await waitForSyncIdle(page);
 
 		// Remember session so subsequent share-target navigations auto-unlock before share-target startup
-		await openControlPanelTiddlyPwaTab(page, 'Password Protection');
+		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
+		const cpShare = page.locator('[data-tiddler-title="$:/ControlPanel"]');
+		await cpShare.getByTestId('security-advanced-details').locator('> summary').click();
 		page.once('dialog', (dialog) => dialog.accept());
-		await page
-			.locator('[data-tiddler-title="$:/ControlPanel"]')
+		await cpShare
 			.getByRole('button', { name: 'Remember it', exact: true })
 			.click();
 		await expect.poll(async () => (await getIndexedDbStats(page)).hasSession).toBe(true);
@@ -494,7 +500,7 @@ test.describe('PWA surfaces & auth flows', () => {
 			await unlockFreshWiki(pageA, wiki, passphrase);
 			await waitForSyncIdle(pageA);
 
-			await openControlPanelTiddlyPwaTab(pageA, 'Pair Device');
+			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
 			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
 			const pairDetails = cpA.locator('details', { hasText: 'View or Copy Pairing Link' });
 			await pairDetails.locator('summary').click();

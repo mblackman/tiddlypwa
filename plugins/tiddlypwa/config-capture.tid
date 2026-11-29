@@ -1,66 +1,69 @@
 title: $:/plugins/mblackman/tiddlypwa/config-capture
 tags: $:/tags/ControlPanel/TiddlyPWA
+list-after: $:/plugins/mblackman/tiddlypwa/config-push
 caption: Capture & Share
 
 \define tv-wikilinks() no
 
-<h3>Capture &amp; Share Target Routing</h3>
+<div class="tiddlypwa-settings-panel">
 
+<div class="tiddlypwa-settings-stack">
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Quick Capture on Lock Screen</h3>
+</div>
+<p class="tiddlypwa-card-desc">Jot quick notes directly on the lock screen. Notes stay encrypted locally and import right after you unlock.</p>
+<div class="tiddlypwa-toggle-list">
+<$checkbox tiddler="$:/config/TiddlyPWA/Capture/AllowLockedCapture" field="text" checked="yes" unchecked="no" default="yes">
+Allow quick capture before unlocking the wiki (disable on shared devices)
+</$checkbox>
+</div>
+</div>
+<div class="tiddlypwa-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Where Shared Items Go</h3>
+</div>
+<p class="tiddlypwa-card-desc">Choose how items from your OS share sheet, web clipper, and lock-screen notes are saved into your wiki.</p>
+<div class="tiddlypwa-field-grid">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Routing mode</span>
+<span data-testid="capture-mode-select">
+<$select tiddler="$:/config/TiddlyPWA/Capture/Mode" default="inbox-tiddler" class="tiddlypwa-select">
+<option value="inbox-tiddler">Create new Inbox tiddler</option>
+<option value="append-journal">Append to Today's Journal</option>
+</$select>
+</span>
+</label>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Default tags</span>
+<span data-testid="capture-default-tags-input">
+<$edit-text tiddler="$:/config/TiddlyPWA/Capture/DefaultTags" tag="input" default="Inbox Shared" placeholder="Inbox Shared" class="tiddlypwa-input" />
+</span>
+</label>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Untitled item title template</span>
+<span data-testid="capture-title-template-input">
+<$edit-text tiddler="$:/config/TiddlyPWA/Capture/TitleTemplate" tag="input" default="Shared/YYYY-0MM-0DD 0hh:0mm:0ss" placeholder="Shared/YYYY-0MM-0DD 0hh:0mm:0ss" class="tiddlypwa-input" />
+</span>
+<span class="tiddlypwa-field-hint">Used when a shared item has no title. Supports TiddlyWiki date tokens.</span>
+</label>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Journal title format</span>
+<span data-testid="capture-journal-format-input">
+<$edit-text tiddler="$:/config/TiddlyPWA/Capture/JournalFormat" tag="input" placeholder="Defaults to $:/config/NewJournal/Title" class="tiddlypwa-input" />
+</span>
+<span class="tiddlypwa-field-hint">Leave blank to reuse <code>$:/config/NewJournal/Title</code>.</span>
+</label>
+</div>
+</div>
+<details class="tiddlypwa-details">
+<summary>Queue &amp; Attachment Limits</summary>
+<div class="tiddlypwa-details-body">
 <p class="tiddlypwa-text-muted">
-	Configure how OS Share Sheet items, pre-boot locked scratchpad notes, and clipped URLs are routed into your wiki after unlock. All captures are staged locally in your browser's IndexedDB and encrypted with AES-GCM before syncing.
+The local capture queue accepts up to <strong>50 items</strong>, <strong>100 MiB total</strong>, and <strong>40 MiB per shared file</strong>. Large attachments (&ge; 64 KiB) are stored as encrypted lazy blobs until opened so startup stays fast.
 </p>
+</div>
+</details>
+</div>
 
-<table class="tc-table-no-border tc-max-width tc-first-col-min-width">
-	<tbody>
-		<tr>
-			<td>Routing mode</td>
-			<td>
-				<$select tiddler="$:/config/TiddlyPWA/Capture/Mode" default="inbox-tiddler">
-					<option value="inbox-tiddler">Create new Inbox tiddler</option>
-					<option value="append-journal">Append to Today's Journal</option>
-				</$select>
-			</td>
-		</tr>
-		<tr>
-			<td>Default tags</td>
-			<td>
-				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/DefaultTags" tag="input" default="Inbox Shared" placeholder="Inbox Shared"/>
-			</td>
-		</tr>
-		<tr>
-			<td>Inbox title template</td>
-			<td>
-				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/TitleTemplate" tag="input" default="Shared/YYYY-0MM-0DD 0hh:0mm:0ss" placeholder="Shared/YYYY-0MM-0DD 0hh:0mm:0ss"/>
-				<div class="tiddlypwa-text-muted"><em>Used when a shared or captured item has no title. Supports TiddlyWiki date format tokens.</em></div>
-			</td>
-		</tr>
-		<tr>
-			<td>Journal title format</td>
-			<td>
-				<$edit-text tiddler="$:/config/TiddlyPWA/Capture/JournalFormat" tag="input" placeholder="Defaults to $:/config/NewJournal/Title"/>
-				<div class="tiddlypwa-text-muted"><em>Leave blank to reuse <code>$:/config/NewJournal/Title</code> (fallback: <code>YYYY-0MM-0DD</code>).</em></div>
-			</td>
-		</tr>
-	</tbody>
-</table>
-
-<hr class="tiddlypwa-divider"/>
-
-<h3>Pre-Boot Locked Scratchpad</h3>
-
-<p>
-	<$checkbox tiddler="$:/config/TiddlyPWA/Capture/AllowLockedCapture" field="text" checked="yes" unchecked="no" default="yes">
-		Allow quick capture on the lock screen before unlocking the vault
-	</$checkbox>
-</p>
-<p class="tiddlypwa-text-muted">
-	<em>When enabled, you can jot quick notes on the unlock screen in under 300ms. Notes are queued locally (encrypted at rest when Push Key is available) and imported automatically on unlock. Disable on shared devices.</em>
-</p>
-
-<hr class="tiddlypwa-divider"/>
-
-<h3>Staging Limits</h3>
-
-<p class="tiddlypwa-text-muted">
-	Local staging queue enforces a maximum of <strong>50 items</strong>, <strong>100 MiB total</strong>, and <strong>40 MiB per shared file</strong>. Binary attachments (&ge; 64 KiB) are stored as lazy encrypted blobs (<code>_is_skinny</code>) to keep startup fast.
-</p>
+</div>

@@ -64,8 +64,8 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 			return status?.text ?? '';
 		}).toBe('2');
 
-		// Open Control Panel -> Storage and Sync -> Trash
-		await openControlPanelTiddlyPwaTab(page, 'Trash');
+		// Open Control Panel -> Storage and Sync -> Storage & Trash
+		await openControlPanelTiddlyPwaTab(page, 'Storage & Trash');
 		const trashRoot = page.locator('[data-testid="trash-widget-root"]');
 		await expect(trashRoot).toBeVisible();
 
@@ -152,8 +152,8 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		const draftBeforeLock = await getTiddler(page, "Draft of 'DraftLockNote'");
 		expect(draftBeforeLock?.text).toBe('Unsaved in-progress draft edits that must survive auto-lock reload!');
 
-		// Open Password Protection tab and click Lock Now
-		await openControlPanelTiddlyPwaTab(page, 'Password Protection');
+		// Open Security & Lock tab and click Lock Now
+		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
 		const lockNowBtn = page.locator('[data-testid="lock-now-btn"]');
 		await expect(lockNowBtn).toBeVisible();
 
