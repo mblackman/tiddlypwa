@@ -2,6 +2,18 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.8.0] - 2026-11-29
+
+### Added
+
+- **Server-Side Plugin Composition (`op: "uploadplugins"`):**
+  - Added `op: "uploadplugins"` (enabled by default via `ALLOW_PLUGIN_UPLOAD=true`; opt out with `ALLOW_PLUGIN_UPLOAD=false`) so users can install, update, and remove TiddlyWiki plugins, themes, languages, JS modules, and parser rules without enabling `ALLOW_CUSTOM_APP_UPLOAD=true`.
+  - Added SQLite `wiki_plugins` table (`user_version = 8` automatic migration) storing Brotli-compressed per-wiki user plugins separately from `server/default_app/`, with unmodified stock tiddlers deduplicated against `default_app/app.html`.
+  - Dynamically composes `app.html` on demand with a bounded 64-entry LRU cache keyed by `(defaultAppEtag, pluginsSha1)` across both `GET /:halftoken/app.html` and `sync` `appEtag`, keeping wikis automatically up to date with future server/core/`sw.js` upgrades while preserving user-installed plugins.
+  - Added Admin UI plugin count/size display and `resetapp`/`resetallapps` cleanup for `wiki_plugins`.
+- **Improved Plugin Upload Error Handling & Compatibility:**
+  - Updated `uploadAppWiki()` in `plugins/tiddlypwa/main.js` to use `op: "uploadplugins"` by default (falling back to `op: "uploadapp"` on `400 EPROTO` from older servers), refresh the Service Worker cache via `{ cache: 'reload' }`, and surface clear `Upload failed:` messages, `logger.alert` notifications, and actionable `EFORBIDDEN`/`ETOOLARGE` hints.
+
 ## [0.7.0] - 2026-11-28
 
 ### Changed
