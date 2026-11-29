@@ -199,7 +199,6 @@ export interface Datastore {
 	runMaintenance(nowMs: number): { prunedPatches: number; prunedFiles: number };
 	listDueScheduledNotifications(nowMs: number): Array<ScheduledNotificationRow>;
 	listScheduledNotifications(token: string): Array<ScheduledNotificationRow>;
-	setWikiRequireDeviceAuth(token: string, requireDeviceAuth: boolean): void;
 	upsertWikiDevice(
 		device: Omit<WikiDeviceRow, 'revoked_at'> & { revoked_at?: number | null },
 		maxDevicesPerWiki?: number,

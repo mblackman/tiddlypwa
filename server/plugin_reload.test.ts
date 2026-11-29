@@ -241,6 +241,25 @@ Deno.test('Plugin Upgrade Flow: unpacking before uploadAppWiki updates shadow ti
 	assertEquals(swjs.includes('UPGRADED_SW_MARKER'), true);
 	assertEquals(apphtml.includes('UPGRADED_SW_MARKER'), true);
 
+	// Register device before uploadapp/sync
+	const deviceId = 'dev_plugin_reload_1';
+	const deviceSecret = 'secret-plugin-reload-0001';
+	const regResp = await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'test',
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
+	assertEquals(regResp.status, 200);
+
 	// Upload to server
 	const uploadResp = await app.handle(
 		new Request('http://example.com/tid.dly', {
@@ -251,6 +270,8 @@ Deno.test('Plugin Upgrade Flow: unpacking before uploadAppWiki updates shadow ti
 				op: 'uploadapp',
 				token,
 				authcode: 'test',
+				deviceId,
+				deviceSecret,
 				browserToken: 'tab1',
 				files: {
 					'app.html': { body: apphtml, ctype: 'text/html;charset=utf-8' },
@@ -286,6 +307,8 @@ Deno.test('Plugin Upgrade Flow: unpacking before uploadAppWiki updates shadow ti
 				op: 'sync',
 				token,
 				authcode: 'test',
+				deviceId,
+				deviceSecret,
 				browserToken: 'tab1',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),

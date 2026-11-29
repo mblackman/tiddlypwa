@@ -509,7 +509,7 @@ export class SQLiteDatastore implements Datastore {
 			const wikiCols = this.query<[number, string]>(sql`PRAGMA table_info(wikis)`).map((r) => r[1]);
 			const addRequireDeviceAuthSql = wikiCols.includes('require_device_auth')
 				? ''
-				: 'ALTER TABLE wikis ADD COLUMN require_device_auth INTEGER NOT NULL DEFAULT 0;';
+				: 'ALTER TABLE wikis ADD COLUMN require_device_auth INTEGER NOT NULL DEFAULT 1;';
 			this.execute(sql`
 				BEGIN IMMEDIATE;
 				${addRequireDeviceAuthSql}
@@ -696,7 +696,7 @@ export class SQLiteDatastore implements Datastore {
 	clearWikiAuth(token: string): void {
 		this.transaction(() => {
 			this.query(
-				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 0 WHERE token = :token`,
+				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 1 WHERE token = :token`,
 				{ token },
 			);
 			this.query(sql`DELETE FROM watcher_modules WHERE token = :token`, { token });
@@ -1261,13 +1261,6 @@ export class SQLiteDatastore implements Datastore {
 				FROM scheduled_notifications WHERE token = :token ORDER BY trigger_at ASC
 			`,
 			{ token },
-		);
-	}
-
-	setWikiRequireDeviceAuth(token: string, requireDeviceAuth: boolean): void {
-		this.query(
-			sql`UPDATE wikis SET require_device_auth = :val WHERE token = :token`,
-			{ token, val: requireDeviceAuth ? 1 : 0 },
 		);
 	}
 

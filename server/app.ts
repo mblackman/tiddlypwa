@@ -820,9 +820,10 @@ export class TiddlyPWASyncApp {
 		wiki: Wiki,
 		data?: Record<string, unknown>,
 		headers?: Headers,
+		options: { allowUnregistered?: boolean } = {},
 	): { ok: true; deviceId?: string } | { ok: false; response: Response } {
 		const { deviceId, deviceSecret } = this.#extractDeviceCredentials(data, headers);
-		const requireDeviceAuth = Boolean(wiki.require_device_auth);
+		const allowUnregistered = Boolean(options.allowUnregistered);
 
 		if (deviceId) {
 			if (!DEVICE_ID_RE.test(deviceId)) {
@@ -833,13 +834,13 @@ export class TiddlyPWASyncApp {
 			}
 			const device = this.db.getWikiDevice(wiki.token, deviceId);
 			if (!device) {
-				if (requireDeviceAuth) {
-					return {
-						ok: false,
-						response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-					};
+				if (allowUnregistered) {
+					return { ok: true, deviceId };
 				}
-				return { ok: true, deviceId };
+				return {
+					ok: false,
+					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+				};
 			}
 			if (device.revoked_at !== null && device.revoked_at !== undefined) {
 				return {
@@ -862,13 +863,13 @@ export class TiddlyPWASyncApp {
 			return { ok: true, deviceId };
 		}
 
-		if (requireDeviceAuth) {
-			return {
-				ok: false,
-				response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-			};
+		if (allowUnregistered) {
+			return { ok: true };
 		}
-		return { ok: true };
+		return {
+			ok: false,
+			response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+		};
 	}
 
 	@getWiki('EAUTH')
@@ -1161,7 +1162,7 @@ export class TiddlyPWASyncApp {
 		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
-		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers, { allowUnregistered: true });
 		if (!devCheck.ok) return devCheck.response;
 		return Response.json({ ok: true, hasAuthcode: Boolean(storedAuthcode) }, {
 			headers: this.corsHeaders(),
@@ -2338,7 +2339,6 @@ export class TiddlyPWASyncApp {
 		const secretHash = hashDeviceSecret(deviceSecret);
 		let authFailed = false;
 		let upsertRes: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
-		let requireDeviceAuth = false;
 
 		this.db.transaction(() => {
 			const freshWiki = this.db.getWiki(token);
@@ -2349,7 +2349,6 @@ export class TiddlyPWASyncApp {
 			if (!freshWiki.authcode) {
 				this.db.bindWikiAuthcodeIfUnset(token, authcode);
 			}
-			requireDeviceAuth = Boolean(freshWiki.require_device_auth);
 			upsertRes = this.db.upsertWikiDevice({
 				token,
 				device_id: deviceId,
@@ -2372,7 +2371,7 @@ export class TiddlyPWASyncApp {
 			return Response.json({ error: 'ELIMIT' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		return Response.json(
-			{ ok: true, deviceId, requireDeviceAuth },
+			{ ok: true, deviceId, requireDeviceAuth: true },
 			{ headers: this.corsHeaders(), status: 200 },
 		);
 	}
@@ -2403,7 +2402,7 @@ export class TiddlyPWASyncApp {
 		return Response.json(
 			{
 				ok: true,
-				requireDeviceAuth: Boolean((wiki as Wiki).require_device_auth),
+				requireDeviceAuth: true,
 				devices,
 			},
 			{ headers: this.corsHeaders(), status: 200 },
@@ -2472,28 +2471,6 @@ export class TiddlyPWASyncApp {
 			},
 			{ headers: this.corsHeaders(), status: 200 },
 		);
-	}
-
-	@getWiki('EAUTH')
-	handleDeviceSetPolicy(data: Record<string, unknown>, headers?: Headers) {
-		const { wiki, token, authcode, requireDeviceAuth } = data;
-		if (typeof token !== 'string' || !isValidAuthcode(authcode) || typeof requireDeviceAuth !== 'boolean') {
-			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
-		}
-		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
-			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
-		}
-		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
-		if (!devCheck.ok) return devCheck.response;
-
-		if (requireDeviceAuth) {
-			const activeDevices = this.db.listWikiDevices(token).filter((d) => d.revoked_at == null);
-			if (activeDevices.length === 0) {
-				return Response.json({ error: 'ENODEVICES' }, { headers: this.corsHeaders(), status: 400 });
-			}
-		}
-		this.db.setWikiRequireDeviceAuth(token, requireDeviceAuth);
-		return Response.json({ ok: true, requireDeviceAuth }, { headers: this.corsHeaders(), status: 200 });
 	}
 
 	@getWiki('EAUTH')
@@ -2569,7 +2546,6 @@ export class TiddlyPWASyncApp {
 			if (data.op === 'device_list') return this.handleDeviceList(data, req.headers);
 			if (data.op === 'device_rename') return this.handleDeviceRename(data, req.headers);
 			if (data.op === 'device_revoke') return this.handleDeviceRevoke(data, req.headers);
-			if (data.op === 'device_set_policy') return this.handleDeviceSetPolicy(data, req.headers);
 			if (data.op === 'share_create' || data.op === 'share_list' || data.op === 'share_revoke') {
 				return this.handleShareRpc(data, req.headers);
 			}

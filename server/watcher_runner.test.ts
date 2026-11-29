@@ -327,6 +327,23 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	const authcode = 'wiki-auth-1';
 	db.createWiki(token, 'Watcher E2E Wiki');
 	db.updateWikiAuthcode(token, authcode);
+	const deviceId = 'dev_watcher_e2e_01';
+	const deviceSecret = 'secret-watcher-e2e-0001';
+	const regResp = await app.handle(
+		new Request('http://localhost/tid.dly', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
+	assertEquals(regResp.status, 200);
 
 	await getOrCreateVapidKeys(db);
 
@@ -436,6 +453,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'sync_watchers',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				watcherPubKey: publicKeyB64Url,
 				watchers: [
 					{
@@ -464,6 +483,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'sync_watchers',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				watcherPubKey: publicKeyB64Url,
 				watchers: [
 					{
@@ -503,6 +524,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'sync_watchers',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				watcherPubKey: otherKp.publicKeyB64Url,
 				watchers: [
 					{
@@ -551,6 +574,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'sync',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [],
@@ -576,6 +601,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'sync',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [],
@@ -597,6 +624,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'run_watcher',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				watcherId,
 			}),
 		}),
@@ -614,6 +643,8 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 				op: 'list_watchers',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 			}),
 		}),
 	);

@@ -13,7 +13,7 @@ caption: Devices
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWADevicesOffline" text="yes" tag="div">
 <p class="tiddlypwa-callout-warning" data-testid="devices-offline-warning">
-You are currently offline. Showing the last cached device list; reconnect to rename, revoke, or update device access policy.
+You are currently offline. Showing the last cached device list; reconnect to rename or revoke devices.
 </p>
 </$reveal>
 <$transclude tiddler="$:/plugins/mblackman/tiddlypwa/config-pair" mode="inline"/>
@@ -108,26 +108,6 @@ Confirm Revoke
 </$list>
 </div>
 </div>
-<details class="tiddlypwa-details" data-testid="devices-advanced-policy">
-<summary>Advanced: Device Access Policy</summary>
-<div class="tiddlypwa-details-body">
-<div class="tiddlypwa-kv-row">
-<span class="tiddlypwa-kv-label">Require registered devices:</span>
-<strong data-testid="require-device-auth-status">{{$:/status/TiddlyPWARequireDeviceAuth}}</strong>
-</div>
-<p class="tiddlypwa-text-muted">
-When enabled, the sync server only accepts requests from registered devices in the list above. Keep this off until all of your browsers and mobile devices are updated and paired.
-</p>
-<$reveal type="nomatch" state="$:/status/TiddlyPWADevicesOffline" text="yes" tag="div">
-<div class="tiddlypwa-actions-row">
-<$button message="tiddlypwa-device-toggle-require-auth" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="toggle-require-device-auth-btn">
-<$reveal type="match" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Disable Strict Device Policy</$reveal>
-<$reveal type="nomatch" state="$:/status/TiddlyPWARequireDeviceAuth" text="yes">Require Registered Devices</$reveal>
-</$button>
-</div>
-</$reveal>
-</div>
-</details>
 </div>
 </$reveal>
 </div>

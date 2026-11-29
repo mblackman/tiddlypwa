@@ -559,6 +559,24 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		assertEquals(bootstrapJson.keyEnvelope, null);
 		assertEquals(bootstrapJson.keyEnvelopeVersion, 0);
 
+		// Register device for migrated wiki before syncing
+		const devId = 'dev_migrated_v041';
+		const devSecret = 'secret-migrated-v041-abcdef';
+		const regResp = await app.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'device_register',
+					token: fx.tokenA,
+					authcode: fx.authcodeA,
+					deviceId: devId,
+					deviceSecret: devSecret,
+				}),
+			}),
+		);
+		assertEquals(regResp.status, 200);
+
 		// 2. Full sync from epoch returns all existing v1 tiddlers, separate-body blobs, and tombstones.
 		const syncReadResp = await app.handle(
 			new Request('http://example.com/tid.dly', {
@@ -568,6 +586,8 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 					op: 'sync',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
+					deviceId: devId,
+					deviceSecret: devSecret,
 					now: new Date().toISOString(),
 					lastSync: new Date(0).toISOString(),
 					clientChanges: [],
@@ -638,6 +658,8 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 					op: 'sync',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
+					deviceId: devId,
+					deviceSecret: devSecret,
 					now: new Date().toISOString(),
 					lastSync: new Date(fx.tiddlerTombstone.mtimeMs).toISOString(),
 					clientChanges: [
@@ -663,6 +685,8 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 					op: 'sync',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
+					deviceId: devId,
+					deviceSecret: devSecret,
 					now: new Date().toISOString(),
 					lastSync: new Date(fx.tiddlerTombstone.mtimeMs).toISOString(),
 					clientChanges: [],

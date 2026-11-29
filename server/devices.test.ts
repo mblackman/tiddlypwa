@@ -39,7 +39,7 @@ function fakeEncMeta(seed: number): { encMetaIv: string; encMetaCt: string } {
 	};
 }
 
-Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and require_device_auth = 0', () => {
+Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and require_device_auth = 1', () => {
 	const dir = Deno.makeTempDirSync();
 	const dbPath = `${dir}/v6_upgrade.db`;
 	try {
@@ -123,7 +123,7 @@ Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and 
 			const wiki = db.getWiki('legacy-wiki-token-1234567890');
 			assertExists(wiki);
 			assertEquals(wiki.note, 'v6 wiki');
-			assertEquals(wiki.require_device_auth, 0);
+			assertEquals(wiki.require_device_auth, 1);
 
 			const tables = db.query<[string]>(
 				"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('wiki_devices', 'shared_tiddlers') ORDER BY name",
@@ -179,7 +179,7 @@ Deno.test('Device RPCs: register, list, rename, zero-knowledge enforcement, and 
 		});
 		assertEquals(reg1.status, 200);
 		assertEquals(reg1.json.ok, true);
-		assertEquals(reg1.json.requireDeviceAuth, false);
+		assertEquals(reg1.json.requireDeviceAuth, true);
 
 		// List devices: returns opaque metadata, never exposes secret hash or raw push endpoint
 		const listRes = await rpc(app, {
@@ -441,7 +441,7 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 	}
 });
 
-Deno.test('require_device_auth backwards compatibility and policy enforcement', async () => {
+Deno.test('Device auth is unconditionally enforced for sync, SSE, and RPCs while allowing onboarding via device_register and verify_auth', async () => {
 	const { db, app } = makeApp();
 	try {
 		const token = 'wiki-device-policy-1234567890123';
@@ -449,8 +449,8 @@ Deno.test('require_device_auth backwards compatibility and policy enforcement', 
 		db.createWiki(token);
 		db.updateWikiAuthcode(token, authcode);
 
-		// Default require_device_auth = 0: legacy client without deviceId works
-		const legacySync1 = await rpc(app, {
+		// Unregistered client without deviceId is rejected on sync with 403 EDEVICEREVOKED
+		const unregSync = await rpc(app, {
 			op: 'sync',
 			token,
 			authcode,
@@ -458,46 +458,44 @@ Deno.test('require_device_auth backwards compatibility and policy enforcement', 
 			lastSync: new Date(0).toISOString(),
 			clientChanges: [],
 		});
-		assertEquals(legacySync1.status, 200);
+		assertEquals(unregSync.status, 403);
+		assertEquals(unregSync.json.error, 'EDEVICEREVOKED');
 
-		// Cannot enable requireDeviceAuth when zero active devices exist
-		const enableEmpty = await rpc(app, {
+		// Legacy device_set_policy op is rejected as unknown (400 EPROTO)
+		const deprecatedPolicyOp = await rpc(app, {
 			op: 'device_set_policy',
 			token,
 			authcode,
-			requireDeviceAuth: true,
+			requireDeviceAuth: false,
 		});
-		assertEquals(enableEmpty.status, 400);
-		assertEquals(enableEmpty.json.error, 'ENODEVICES');
+		assertEquals(deprecatedPolicyOp.status, 400);
+		assertEquals(deprecatedPolicyOp.json.error, 'EPROTO');
 
-		// Register one active device
+		// verify_auth succeeds during initial device onboarding before device_register
+		const onboardingVerify = await rpc(app, {
+			op: 'verify_auth',
+			token,
+			authcode,
+			deviceId: 'dev_onboarding_1',
+			deviceSecret: 'secret-onboarding-1-abcdef',
+		});
+		assertEquals(onboardingVerify.status, 200);
+
+		// Register device
 		const devId = 'dev_primary_0001';
 		const devSecret = 'secret-primary-0001-abcdef';
-		assertEquals(
-			(await rpc(app, {
-				op: 'device_register',
-				token,
-				authcode,
-				deviceId: devId,
-				deviceSecret: devSecret,
-			})).status,
-			200,
-		);
-
-		// Enable requireDeviceAuth
-		const enableOk = await rpc(app, {
-			op: 'device_set_policy',
+		const regRes = await rpc(app, {
+			op: 'device_register',
 			token,
 			authcode,
 			deviceId: devId,
 			deviceSecret: devSecret,
-			requireDeviceAuth: true,
 		});
-		assertEquals(enableOk.status, 200);
-		assertEquals(enableOk.json.requireDeviceAuth, true);
+		assertEquals(regRes.status, 200);
+		assertEquals(regRes.json.requireDeviceAuth, true);
 
-		// Legacy client without deviceId is now rejected with 403 EDEVICEREVOKED
-		const legacySyncBlocked = await rpc(app, {
+		// Client without deviceId is rejected with 403 EDEVICEREVOKED on sync & SSE
+		const missingDevSync = await rpc(app, {
 			op: 'sync',
 			token,
 			authcode,
@@ -505,46 +503,56 @@ Deno.test('require_device_auth backwards compatibility and policy enforcement', 
 			lastSync: new Date(0).toISOString(),
 			clientChanges: [],
 		});
-		assertEquals(legacySyncBlocked.status, 403);
-		assertEquals(legacySyncBlocked.json.error, 'EDEVICEREVOKED');
+		assertEquals(missingDevSync.status, 403);
+		assertEquals(missingDevSync.json.error, 'EDEVICEREVOKED');
 
-		// Unregistered deviceId is also rejected
-		const unknownDevBlocked = await rpc(app, {
-			op: 'verify_auth',
+		const missingDevSse = await app.handle(
+			new Request('http://localhost/api/events', {
+				method: 'GET',
+				headers: {
+					'x-tiddlypwa-token': token,
+					'x-tiddlypwa-authcode': authcode,
+				},
+			}),
+		);
+		assertEquals(missingDevSse.status, 403);
+		assertEquals(((await missingDevSse.json()) as Record<string, unknown>).error, 'EDEVICEREVOKED');
+
+		// Unregistered deviceId is also rejected on sync & device_list
+		const unknownSync = await rpc(app, {
+			op: 'sync',
 			token,
 			authcode,
 			deviceId: 'dev_unknown_9999',
 			deviceSecret: 'secret-unknown-9999-abcdef',
+			now: new Date().toISOString(),
+			lastSync: new Date(0).toISOString(),
+			clientChanges: [],
 		});
-		assertEquals(unknownDevBlocked.status, 403);
-		assertEquals(unknownDevBlocked.json.error, 'EDEVICEREVOKED');
+		assertEquals(unknownSync.status, 403);
+		assertEquals(unknownSync.json.error, 'EDEVICEREVOKED');
 
-		// Registered device succeeds
-		const regOk = await rpc(app, {
+		// Registered device succeeds on sync & verify_auth
+		const regSyncOk = await rpc(app, {
+			op: 'sync',
+			token,
+			authcode,
+			deviceId: devId,
+			deviceSecret: devSecret,
+			now: new Date().toISOString(),
+			lastSync: new Date(0).toISOString(),
+			clientChanges: [],
+		});
+		assertEquals(regSyncOk.status, 200);
+
+		const regVerifyOk = await rpc(app, {
 			op: 'verify_auth',
 			token,
 			authcode,
 			deviceId: devId,
 			deviceSecret: devSecret,
 		});
-		assertEquals(regOk.status, 200);
-
-		// Disable requireDeviceAuth restores legacy access
-		const disableOk = await rpc(app, {
-			op: 'device_set_policy',
-			token,
-			authcode,
-			deviceId: devId,
-			deviceSecret: devSecret,
-			requireDeviceAuth: false,
-		});
-		assertEquals(disableOk.status, 200);
-		const legacySyncRestored = await rpc(app, {
-			op: 'verify_auth',
-			token,
-			authcode,
-		});
-		assertEquals(legacySyncRestored.status, 200);
+		assertEquals(regVerifyOk.status, 200);
 	} finally {
 		app.shutdown();
 		db.close();

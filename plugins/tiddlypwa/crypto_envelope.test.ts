@@ -422,6 +422,25 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	const kek1 = await mockKdf('pass-1', salt1);
 	const env1 = await envMod.createV2Envelope({ dek, kekBytes: kek1, passphraseSalt: salt1 });
 	const authcode = await deriveAuthcodeFromBasebits(dek, token);
+	const deviceId = 'dev_envelope_test_01';
+	const deviceSecret = 'secret-envelope-test-0001';
+
+	// Register device before calling device-authenticated RPCs
+	const regResp = await server.handle(
+		new Request('http://localhost/tid.dly', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
+	assertEquals(regResp.status, 200);
 
 	// Reject malformed envelope (400)
 	const badResp = await server.handle(
@@ -433,6 +452,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'update_key_envelope',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				keyEnvelope: { version: 1 },
 				expectedVersion: 0,
 			}),
@@ -450,6 +471,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'update_key_envelope',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				keyEnvelope: env1,
 				expectedVersion: 0,
 			}),
@@ -478,6 +501,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'get_key_envelope',
 				token,
 				authcode: 'wrong-authcode',
+				deviceId,
+				deviceSecret,
 			}),
 		}),
 	);
@@ -493,6 +518,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'get_key_envelope',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 			}),
 		}),
 	);
@@ -519,6 +546,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'update_key_envelope',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				keyEnvelope: env2,
 				expectedVersion: 0,
 			}),
@@ -540,6 +569,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'update_key_envelope',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				keyEnvelope: env2,
 				expectedVersion: 1,
 			}),
@@ -558,6 +589,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 				op: 'sync',
 				token,
 				authcode,
+				deviceId,
+				deviceSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [],
@@ -934,6 +967,23 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 	const passKek = await mockKdf('pass-prf', passSalt);
 	const authcode = await deriveAuthcodeFromBasebits(dek, token);
 	const rpId = 'localhost';
+	const deviceId = 'dev_prf_envelope_01';
+	const deviceSecret = 'secret-prf-envelope-0001';
+	const regResp = await server.handle(
+		new Request('http://localhost/tid.dly', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
+	assertEquals(regResp.status, 200);
 
 	let envelope = await envMod.createV2Envelope({ dek, kekBytes: passKek, passphraseSalt: passSalt });
 
@@ -973,6 +1023,8 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 					op: 'update_key_envelope',
 					token,
 					authcode,
+					deviceId,
+					deviceSecret,
 					keyEnvelope,
 					expectedVersion,
 				}),

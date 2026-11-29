@@ -52,17 +52,9 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			await waitForServiceWorkerControlled(pageB);
 			expect(await waitForSyncIdle(pageB)).toBe('synced');
 
-			// Wait for both devices to register and establish SSE connections
-			const deviceIdA = await pageA.evaluate(async () => {
-				const srv = await window.$tw.syncadaptor.getPrimarySyncServer();
-				await window.$tw.syncadaptor.ensureDeviceRegistered(srv);
-				return window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId;
-			});
-			const deviceIdB = await pageB.evaluate(async () => {
-				const srv = await window.$tw.syncadaptor.getPrimarySyncServer();
-				await window.$tw.syncadaptor.ensureDeviceRegistered(srv);
-				return window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId;
-			});
+			// Both devices auto-registered during initial sync/SSE without manual enrollment calls
+			const deviceIdA = await pageA.evaluate(() => window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId);
+			const deviceIdB = await pageB.evaluate(() => window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId);
 			expect(deviceIdA).toBeTruthy();
 			expect(deviceIdB).toBeTruthy();
 			expect(deviceIdA).not.toBe(deviceIdB);
@@ -75,6 +67,7 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 			// On Device A, open Control Panel -> Storage and Sync -> Devices and refresh list
 			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
+			await expect(pageA.locator('[data-testid="devices-advanced-policy"]')).toHaveCount(0);
 			await pageA.locator('[data-testid="devices-refresh-btn"]').click();
 
 			const deviceBRow = pageA.locator('[data-testid="device-row"]', { hasText: deviceIdB });

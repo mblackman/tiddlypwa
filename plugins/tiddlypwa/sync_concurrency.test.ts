@@ -615,7 +615,16 @@ Deno.test('P0-4: Multi-server sync tracks serverSyncState per server and sends e
 	const origFetch = globalThis.fetch;
 	globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
-		const body = JSON.parse(String(init?.body)) as SyncRequestBody;
+		const rawBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		if (rawBody.op === 'device_register') {
+			return Promise.resolve(
+				new Response(JSON.stringify({ ok: true, deviceId: rawBody.deviceId, requireDeviceAuth: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				}),
+			);
+		}
+		const body = rawBody as unknown as SyncRequestBody;
 		sentBodies.push({ url, body });
 		// Server 1 has a clock BEHIND the client (localMtimeMs - 5000); Server 2 is ahead (+ 2000)
 		const srvTime = url.includes('s1.') ? localMtimeMs - 5000 : localMtimeMs + 2000;
@@ -778,6 +787,13 @@ Deno.test('Multi-tab sync: withSyncLock serializes overlapping sync() calls acro
 		if (method !== 'POST' || !url.endsWith('/tid.dly')) {
 			return new Response(null, { status: 204 });
 		}
+		const rawBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+		if (rawBody.op === 'device_register') {
+			return new Response(JSON.stringify({ ok: true, deviceId: rawBody.deviceId, requireDeviceAuth: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			});
+		}
 		const headers = (init?.headers ?? {}) as Record<string, string>;
 		const clientId = headers['X-Client-Id'];
 		timeline.push(`${clientId}-start`);
@@ -932,8 +948,8 @@ Deno.test('Security headers: X-Client-Id sent on POST /tid.dly and zero credenti
 
 	try {
 		await adaptor._syncOneUnlocked(server, false);
-		assertEquals(sentHeaders.length, 1);
-		assertEquals(sentHeaders[0]['X-Client-Id'], 'client-sec-99');
+		assertEquals(sentHeaders.length, 2);
+		assert(sentHeaders.every((h) => h['X-Client-Id'] === 'client-sec-99'));
 	} finally {
 		globalThis.fetch = origFetch;
 	}

@@ -62,10 +62,19 @@ export class SimulatedDevice {
 	lastSync: Date = new Date(0);
 	conflictTiddlers: any[] = [];
 	activeDrafts: Map<string, string> = new Map(); // originalTitle -> draftText
+	registeredApps: WeakSet<TiddlyPWASyncApp> = new WeakSet();
 
 	constructor(name: string, clientCrypto: any) {
 		this.name = name;
 		this.crypto = clientCrypto;
+	}
+
+	get deviceId(): string {
+		return `dev_sim_${this.name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+	}
+
+	get deviceSecret(): string {
+		return 'secret-sim-device-0001-abcdef';
 	}
 
 	openDraft(originalTitle: string, draftText: string) {
@@ -170,6 +179,23 @@ export class SimulatedDevice {
 		}
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
+		if (!this.registeredApps.has(app)) {
+			const regResp = await app.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'device_register',
+						token,
+						authcode,
+						deviceId: this.deviceId,
+						deviceSecret: this.deviceSecret,
+					}),
+				}),
+			);
+			assertEquals(regResp.status, 200);
+			this.registeredApps.add(app);
+		}
 		const req = new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
@@ -177,6 +203,8 @@ export class SimulatedDevice {
 				op: 'sync',
 				token,
 				authcode,
+				deviceId: this.deviceId,
+				deviceSecret: this.deviceSecret,
 				now: new Date().toISOString(),
 				lastSync: this.lastSync.toISOString(),
 				clientChanges,
@@ -793,6 +821,21 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 	const devAPayload = await crypto.encrypt({ title: 'SameNote', text: 'Device A version' });
 	const devBPayload = await crypto.encrypt({ title: 'SameNote', text: 'Device B offline version' });
 	const authcode = encodeBase64(await crypto.titleHash(tok));
+	const devId = 'dev_p03_offline';
+	const devSecret = 'secret-p03-offline-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode,
+				deviceId: devId,
+				deviceSecret: devSecret,
+			}),
+		}),
+	);
 
 	// Device A creates offline and syncs first (at older timestamp t1)
 	const t1 = new Date(Date.now() - 10_000).toISOString();
@@ -804,6 +847,8 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 				op: 'sync',
 				token: tok,
 				authcode,
+				deviceId: devId,
+				deviceSecret: devSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [{
@@ -830,6 +875,8 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 				op: 'sync',
 				token: tok,
 				authcode,
+				deviceId: devId,
+				deviceSecret: devSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [{
@@ -890,6 +937,22 @@ Deno.test('P2-6: pruneTombstones deletes expired tombstones and triggers tombsto
 	assertEquals((db as any).getTombstoneHorizon() >= cutoff, true);
 
 	// Client syncing with a non-zero lastSync older than tombstone horizon receives tombstoneReset: true
+	const tombAuth = encodeBase64(await crypto.titleHash(tok));
+	const tombDevId = 'dev_tombstone_p26';
+	const tombDevSecret = 'secret-tombstone-p26-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode: tombAuth,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
+			}),
+		}),
+	);
 	const resp = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -897,7 +960,9 @@ Deno.test('P2-6: pruneTombstones deletes expired tombstones and triggers tombsto
 				tiddlypwa: 1,
 				op: 'sync',
 				token: tok,
-				authcode: encodeBase64(await crypto.titleHash(tok)),
+				authcode: tombAuth,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
 				now: new Date(now).toISOString(),
 				lastSync: new Date(cutoff - 50_000).toISOString(),
 				clientChanges: [],
@@ -955,6 +1020,35 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 	// maxMtime must not regress below the pruned tombstone's mtime
 	assertEquals(db.maxMtime(tokA) >= cutoff - 10_000, true);
 
+	const tombDevId = 'dev_tombstone_iso';
+	const tombDevSecret = 'secret-tombstone-iso-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tokA,
+				authcode: authA,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
+			}),
+		}),
+	);
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tokB,
+				authcode: authB,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
+			}),
+		}),
+	);
+
 	// tokB had 0 pruned tombstones and must NOT get tombstoneReset
 	const respB = await app.handle(
 		new Request('http://example.com/tid.dly', {
@@ -964,6 +1058,8 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 				op: 'sync',
 				token: tokB,
 				authcode: authB,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
 				now: new Date(now).toISOString(),
 				lastSync: new Date(cutoff - 20_000).toISOString(),
 				clientChanges: [],
@@ -982,6 +1078,8 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 				op: 'sync',
 				token: tokA,
 				authcode: authA,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
 				now: new Date(now).toISOString(),
 				lastSync: new Date(cutoff - 10_000).toISOString(),
 				clientChanges: [],
@@ -1002,6 +1100,8 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 				op: 'sync',
 				token: tokA,
 				authcode: authA,
+				deviceId: tombDevId,
+				deviceSecret: tombDevSecret,
 				now: new Date(now).toISOString(),
 				lastSync: serverTime1,
 				clientChanges: [],
@@ -1033,6 +1133,21 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 	db.upsertTiddler(tok, { thash, iv: enc1.iv, ct: enc1.ct, deleted: false, mtime: new Date() }, newerTimeMs);
 
 	// Legacy sync without baseMtime using year 9999 mtime must NOT bypass OCC
+	const occDevId = 'dev_occ_clamp_01';
+	const occDevSecret = 'secret-occ-clamp-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode,
+				deviceId: occDevId,
+				deviceSecret: occDevSecret,
+			}),
+		}),
+	);
 	const encEvil = await crypto.encrypt({ title: 'Note1', text: 'clobber-9999' });
 	const resFuture = await app.handle(
 		new Request('http://example.com/tid.dly', {
@@ -1042,6 +1157,8 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 				op: 'sync',
 				token: tok,
 				authcode,
+				deviceId: occDevId,
+				deviceSecret: occDevSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [{
@@ -1067,6 +1184,8 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 				op: 'sync',
 				token: tok,
 				authcode,
+				deviceId: occDevId,
+				deviceSecret: occDevSecret,
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [{
@@ -1267,11 +1386,20 @@ class ThreeWaySimulatedDevice {
 	conflictCounter = 0;
 	observedDeleteConflicts = 0;
 	observedBinaryConflicts = 0;
+	registeredApps: WeakSet<TiddlyPWASyncApp> = new WeakSet();
 
 	constructor(name: string, clientCrypto: any, mergeEngine: any) {
 		this.name = name;
 		this.crypto = clientCrypto;
 		this.mergeEngine = mergeEngine;
+	}
+
+	get deviceId(): string {
+		return `dev_fuzz_${this.name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+	}
+
+	get deviceSecret(): string {
+		return 'secret-fuzz-device-0001-abcdef';
 	}
 
 	private isCleanlySynced(existing: any): boolean {
@@ -1381,6 +1509,23 @@ class ThreeWaySimulatedDevice {
 		}
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
+		if (!this.registeredApps.has(app)) {
+			const regResp = await app.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'device_register',
+						token,
+						authcode,
+						deviceId: this.deviceId,
+						deviceSecret: this.deviceSecret,
+					}),
+				}),
+			);
+			assertEquals(regResp.status, 200);
+			this.registeredApps.add(app);
+		}
 		const resp = await app.handle(
 			new Request('http://example.com/tid.dly', {
 				method: 'POST',
@@ -1389,6 +1534,8 @@ class ThreeWaySimulatedDevice {
 					op: 'sync',
 					token,
 					authcode,
+					deviceId: this.deviceId,
+					deviceSecret: this.deviceSecret,
 					now: new Date().toISOString(),
 					lastSync: this.lastSync.toISOString(),
 					clientChanges,

@@ -72,7 +72,11 @@ Deno.test('Consolidated settings preserve config keys, widget messages, and tran
 	assert(devicesSrc.includes('tiddlypwa-device-rename'));
 	assert(devicesSrc.includes('tiddlypwa-devices-refresh'));
 	assert(devicesSrc.includes('tiddlypwa-device-revoke'));
-	assert(devicesSrc.includes('tiddlypwa-device-toggle-require-auth'));
+	assertEquals(
+		devicesSrc.includes('tiddlypwa-device-toggle-require-auth'),
+		false,
+		'config-devices.tid must not expose removed device policy toggle',
+	);
 
 	const cryptoSrc = readPluginFile('config-crypto.tid');
 	for (
@@ -94,6 +98,14 @@ Deno.test('Consolidated settings preserve config keys, widget messages, and tran
 	) {
 		assert(cryptoSrc.includes(key), `config-crypto.tid missing ${key}`);
 	}
+	assert(
+		cryptoSrc.includes('<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">'),
+		'config-crypto.tid must hide v1-only options when on v2',
+	);
+	assert(
+		cryptoSrc.includes('data-testid="crypto-v1-details"'),
+		'config-crypto.tid must gate v1 encryption format and salt section',
+	);
 
 	const pushSrc = readPluginFile('config-push.tid');
 	for (

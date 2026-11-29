@@ -85,6 +85,11 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		await waitForServiceWorkerControlled(page);
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
+		// Fresh wikis now initialize on v2 encryption by default and upload the envelope on first sync
+		expect((await getTiddler(page, '$:/status/TiddlyPWAEncryptionVersion'))?.text).toBe('v2');
+		const initialEnvVersion = await page.evaluate(() => window.$tw.syncadaptor.keyEnvelopeVersion);
+		expect(initialEnvVersion).toBeGreaterThanOrEqual(1);
+
 		await putTiddler(page, {
 			title: authoredTitle,
 			text: authoredText,
@@ -95,6 +100,13 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		// 2. Rotate passphrase via ControlPanel -> Storage and Sync -> Security & Lock
 		await openControlPanelSecurityTab(page);
 		const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
+
+		// Verify Advanced section keeps "Remember it" available while hiding v1-only salt/format fields
+		const advancedDetails = cpFrame.getByTestId('security-advanced-details');
+		await advancedDetails.locator('> summary').click();
+		await expect(cpFrame.getByRole('button', { name: 'Remember it' })).toBeVisible();
+		await expect(cpFrame.getByTestId('crypto-v1-details')).toHaveCount(0);
+		await expect(cpFrame.getByTestId('crypto-encryption-version')).toHaveCount(0);
 
 		const passphraseDetails = cpFrame.getByTestId('security-passphrase-details');
 		await passphraseDetails.locator('> summary').click();
@@ -110,14 +122,10 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		await confirmPassInput.fill(newPassphrase);
 		await rotateBtn.click();
 
-		const advancedDetails = cpFrame.getByTestId('security-advanced-details');
-		if (!(await advancedDetails.evaluate((el) => (el as HTMLDetailsElement).open))) {
-			await advancedDetails.locator('> summary').click();
-		}
-		await expect(cpFrame.getByTestId('crypto-encryption-version')).toContainText('v2', {
+		await expect(cpFrame.getByTestId('crypto-notice')).toContainText('Passphrase changed successfully', {
 			timeout: 30_000,
 		});
-		await expect(cpFrame.getByTestId('crypto-notice')).toBeVisible();
+		expect((await getTiddler(page, '$:/status/TiddlyPWAEncryptionVersion'))?.text).toBe('v2');
 		await waitForSyncIdle(page);
 
 		// 3. Verify old passphrase fails and new passphrase succeeds on a fresh browser context
@@ -154,11 +162,8 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 			await rotatedCtx.close();
 		}
 
-		// 4. Generate a Recovery Key in config-crypto.tid
-		const recoveryPassInput = cpFrame.locator('[data-testid="recovery-current-passphrase"] input');
-		if (await recoveryPassInput.isVisible()) {
-			await recoveryPassInput.fill(newPassphrase);
-		}
+		// 4. Generate a Recovery Key in config-crypto.tid (no current passphrase prompt needed on v2)
+		await expect(cpFrame.getByTestId('recovery-current-passphrase')).toHaveCount(0);
 		await cpFrame.getByTestId('generate-recovery-key-btn').click();
 
 		const recoveryKit = cpFrame.getByTestId('recovery-key-kit');

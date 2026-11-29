@@ -310,6 +310,12 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 			if (latestReq.headers['x-tiddlypwa-authcode']) {
 				auditHeaders['x-tiddlypwa-authcode'] = latestReq.headers['x-tiddlypwa-authcode'];
 			}
+			if (latestReq.headers['x-tiddlypwa-device-id']) {
+				auditHeaders['x-tiddlypwa-device-id'] = latestReq.headers['x-tiddlypwa-device-id'];
+			}
+			if (latestReq.headers['x-tiddlypwa-device-secret']) {
+				auditHeaders['x-tiddlypwa-device-secret'] = latestReq.headers['x-tiddlypwa-device-secret'];
+			}
 
 			const directResp = await fetch(`${server.baseUrl}/api/events`, {
 				method: 'GET',

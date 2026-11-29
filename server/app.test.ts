@@ -14,6 +14,9 @@ const app = new TiddlyPWASyncApp(
 );
 await app.loadDefaultApp();
 
+const TEST_DEV_ID = 'dev_app_test_01';
+const TEST_DEV_SECRET = 'secret-app-test-0001';
+
 const api = (data: any) =>
 	app.handle(
 		new Request('http://example.com/tid.dly', {
@@ -22,15 +25,28 @@ const api = (data: any) =>
 		}),
 	).then((x) => x.json());
 
+const apiWithDev = (data: any) => api({ deviceId: TEST_DEV_ID, deviceSecret: TEST_DEV_SECRET, ...data });
+
 const _page = (path: string) => app.handle(new Request('http://example.com/' + path));
 
-const createWiki = () => api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
+const createWiki = async (authcode = 'test') => {
+	const token = (await api({ op: 'create', atoken: 'test' }).then((x) => x.token)) as string;
+	await api({
+		op: 'device_register',
+		token,
+		authcode,
+		deviceId: TEST_DEV_ID,
+		deviceSecret: TEST_DEV_SECRET,
+	});
+	return token;
+};
 const deleteWiki = (token: string) => api({ op: 'delete', atoken: 'test', token });
 const resetApp = (token: string) => api({ op: 'resetapp', atoken: 'test', token });
 const _uploadAppFile = (token: string, body: string, extra?: Record<string, unknown>, file = 'app.html') =>
-	api({
+	apiWithDev({
 		op: 'uploadapp',
 		token,
+		authcode: 'test',
 		files: {
 			[file]: {
 				body,
@@ -51,7 +67,7 @@ type tidjson = {
 	baseMtime?: Date;
 };
 const sync = async (token: string, authcode: string, now: Date, lastSync: Date, clientChanges: Array<tidjson>) => {
-	const res = await api({ op: 'sync', token, authcode, now, lastSync, clientChanges });
+	const res = await apiWithDev({ op: 'sync', token, authcode, now, lastSync, clientChanges });
 	delete res.successes;
 	return res;
 };
@@ -60,7 +76,7 @@ Deno.test('basic syncing works', async () => {
 	const tok = await createWiki();
 	const s1date = new Date();
 	// Basic write, with and without an mtime
-	const res = await api({
+	const res = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -114,7 +130,7 @@ Deno.test('basic syncing works', async () => {
 Deno.test('syncing a ton of tiddlers works', async () => {
 	const tok = await createWiki();
 	const s1date = new Date();
-	const writeRes = await api({
+	const writeRes = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -134,7 +150,7 @@ Deno.test('storing large data works', async () => {
 	const tok = await createWiki();
 	const s1date = new Date();
 	const bigdata = Array(5592407).join('A') + '==';
-	const writeRes = await api({
+	const writeRes = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -318,6 +334,8 @@ Deno.test('invalid Date handling in sync rejects cleanly with EPROTO', async () 
 				op: 'sync',
 				token: tok,
 				authcode: 'test',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				now: 'not-a-valid-date',
 				lastSync: new Date(0).toISOString(),
 				clientChanges: [{ thash: 'T3dP', ct: '1111' }],
@@ -391,7 +409,7 @@ Deno.test('concurrent writes with stale baseMtime trigger conflict and stream ca
 	const time2 = new Date(3000);
 
 	// Initial commit: V0 created at time0
-	const initResRaw = await api({
+	const initResRaw = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -404,7 +422,7 @@ Deno.test('concurrent writes with stale baseMtime trigger conflict and stream ca
 	const time0_server = new Date(initResRaw.successes![0].mtime);
 
 	// Device A updates Document to V1
-	const devAResRaw = await api({
+	const devAResRaw = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -433,7 +451,7 @@ Deno.test('concurrent writes with stale baseMtime trigger conflict and stream ca
 
 	// Device B resolves conflict and syncs V3 based on Device A's V1 (baseMtime = time1_server)
 	const time3 = new Date(4000);
-	const devBResolved = await api({
+	const devBResolved = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -569,7 +587,7 @@ Deno.test('wiki asset serving: resetapp reverts custom app back to bundled defau
 });
 
 Deno.test('monitor stream sends periodic keepalive comments and handles cancellation', async () => {
-	const tok = await createWiki();
+	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 	const query = new URLSearchParams({ token: tok, browserToken: 'testbrowser' });
 	// Use a 20ms interval for fast test execution
 	const resp = app.handleMonitor(query, 20);
@@ -599,7 +617,7 @@ Deno.test('wiki asset serving: rejects uploads exceeding limits or malformed inp
 	const tok = await createWiki();
 
 	// Empty files object
-	const emptyRes = await api({ op: 'uploadapp', token: tok, files: {} });
+	const emptyRes = await apiWithDev({ op: 'uploadapp', token: tok, authcode: 'test', files: {} });
 	assertEquals(emptyRes.error, 'EPROTO');
 
 	// Too many files (> 20)
@@ -607,13 +625,14 @@ Deno.test('wiki asset serving: rejects uploads exceeding limits or malformed inp
 	for (let i = 0; i < 21; i++) {
 		tooManyFiles[`file_${i}.txt`] = { body: 'content', ctype: 'text/plain' };
 	}
-	const tooManyRes = await api({ op: 'uploadapp', token: tok, files: tooManyFiles });
+	const tooManyRes = await apiWithDev({ op: 'uploadapp', token: tok, authcode: 'test', files: tooManyFiles });
 	assertEquals(tooManyRes.error, 'EPROTO');
 
 	// Invalid empty filename
-	const emptyNameRes = await api({
+	const emptyNameRes = await apiWithDev({
 		op: 'uploadapp',
 		token: tok,
+		authcode: 'test',
 		files: { '': { body: 'content', ctype: 'text/plain' } },
 	});
 	assertEquals(emptyNameRes.error, 'EPROTO');
@@ -622,7 +641,7 @@ Deno.test('wiki asset serving: rejects uploads exceeding limits or malformed inp
 });
 
 Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', async () => {
-	const tok = await createWiki();
+	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 
 	// Before any authcode is stored on server, verify_auth reports hasAuthcode: false
 	const freshRes = await app.handle(
@@ -634,7 +653,14 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 	assertEquals(freshRes.status, 200);
 	assertEquals(await freshRes.json(), { ok: true, hasAuthcode: false });
 
-	// Bind authcode via sync
+	// Register device and bind authcode via sync
+	await api({
+		op: 'device_register',
+		token: tok,
+		authcode: 'real-authcode',
+		deviceId: TEST_DEV_ID,
+		deviceSecret: TEST_DEV_SECRET,
+	});
 	await sync(tok, 'real-authcode', new Date(), new Date(0), []);
 
 	// Matching authcode succeeds
@@ -666,18 +692,20 @@ Deno.test('Piece 3: uploadapp allowlists app filenames, enforces ctypes, and res
 
 	// Reject arbitrary filenames
 	for (const badName of ['evil.html', '../app.html', 'shell.svg']) {
-		const res = await api({
+		const res = await apiWithDev({
 			op: 'uploadapp',
 			token: tok,
+			authcode: 'test',
 			files: { [badName]: { body: '<svg/>', ctype: 'image/svg+xml' } },
 		});
 		assertEquals(res.error, 'EPROTO');
 	}
 
 	// Enforce canonical content-type even if client passes spoofed ctype
-	const okRes = await api({
+	const okRes = await apiWithDev({
 		op: 'uploadapp',
 		token: tok,
+		authcode: 'test',
 		files: {
 			'app.html': { body: '<!doctype html><html>ok</html>', ctype: 'application/x-evil' },
 			'sw.js': { body: '// sw', ctype: 'text/html' },
@@ -730,13 +758,20 @@ Deno.test('Piece 3: uploadapp allowlists app filenames, enforces ctypes, and res
 });
 
 Deno.test('Piece 3: monitor endpoint supports halftoken + authcode without exposing full token', async () => {
-	const tok = await createWiki();
+	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 	const half = tok.slice(0, Math.floor(tok.length / 2));
 
 	// Before authcode is set on wiki, halftoken monitor is rejected
 	const unauth = app.handleMonitor(new URLSearchParams({ halftoken: half, authcode: 'abc', browserToken: 'b1' }), 20);
 	assertEquals(unauth.status, 401);
 
+	await api({
+		op: 'device_register',
+		token: tok,
+		authcode: 'monitor-secret',
+		deviceId: TEST_DEV_ID,
+		deviceSecret: TEST_DEV_SECRET,
+	});
 	await sync(tok, 'monitor-secret', new Date(), new Date(0), []);
 
 	// Wrong authcode is rejected
@@ -846,9 +881,24 @@ Deno.test('Batch 1 security: default allowCustomAppUpload=false, reauth blocks u
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok2,
+				authcode: 'secret-auth',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
+	await uploadEnabledApp.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
 				op: 'sync',
 				token: tok2,
 				authcode: 'secret-auth',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdA==',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
@@ -917,6 +967,19 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(await emptyAuth.json(), { error: 'EPROTO' });
 
 	// Reject duplicate thash in single sync batch
+	await testApp.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'auth-one',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
 	const dupRes = await testApp.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -925,6 +988,8 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 				op: 'sync',
 				token,
 				authcode: 'auth-one',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDE=',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
@@ -947,6 +1012,8 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 				op: 'sync',
 				token,
 				authcode: 'auth-one',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDE=',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
@@ -974,7 +1041,7 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(bootBefore.state, 'existing');
 	assertEquals(bootBefore.salt, 'c2FsdDE=');
 
-	// Reauth clears authcode, salt, watcher_pubkey, and watcher_modules
+	// Reauth clears authcode, salt, watcher_pubkey, and watcher_modules (and wiki_devices)
 	await testApp.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -989,7 +1056,20 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(bootCleared.state, 'fresh');
 	assertEquals(bootCleared.salt, null);
 
-	// Re-pair with new authcode and new salt
+	// Re-register device and re-pair with new authcode and new salt
+	await testApp.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'auth-two',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
 	await testApp.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -998,6 +1078,8 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 				op: 'sync',
 				token,
 				authcode: 'auth-two',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDI=',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
@@ -1094,9 +1176,24 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'super-secret-authcode',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
+	await listApp.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
 				op: 'sync',
 				token,
 				authcode: 'super-secret-authcode',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdA==',
 				now: new Date().toISOString(),
 				lastSync: new Date(0).toISOString(),
@@ -1133,6 +1230,8 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 				op: 'monitor_ticket',
 				token,
 				authcode: 'super-secret-authcode',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
 				browserToken: 'b1',
 			}),
 		}),
@@ -1206,7 +1305,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	});
 	assertEquals(tooManyChanges.error, 'EPROTO');
 
-	const oversizedThash = await api({
+	const oversizedThash = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -1216,7 +1315,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	});
 	assertEquals(oversizedThash.error, 'EPROTO');
 
-	const oversizedIv = await api({
+	const oversizedIv = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',
@@ -1237,7 +1336,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	});
 	assertEquals(tooManyAck.error, 'EPROTO');
 
-	const oversizedPush = await api({
+	const oversizedPush = await apiWithDev({
 		op: 'push_test',
 		token: tok,
 		authcode: 'test',
@@ -1251,7 +1350,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 		ct: btoa(`body_${i}`),
 		baseMtime: null,
 	}));
-	const writeRes = await api({
+	const writeRes = await apiWithDev({
 		op: 'sync',
 		token: tok,
 		authcode: 'test',

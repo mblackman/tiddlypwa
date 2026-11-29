@@ -168,16 +168,19 @@ Deno.test('App RPC: push_info, push_subscribe, push_test, push_unsubscribe, and 
 		return Promise.resolve(new Response(null, { status: 201 }));
 	};
 
+	const deviceId = 'dev_webpush_rpc_01';
+	const deviceSecret = 'secret-webpush-rpc-0001';
 	const api = (data: Record<string, unknown>) =>
 		app.handle(
 			new Request('http://example.com/tid.dly', {
 				method: 'POST',
-				body: JSON.stringify({ tiddlypwa: 1, ...data }),
+				body: JSON.stringify({ tiddlypwa: 1, deviceId, deviceSecret, ...data }),
 			}),
 		).then((r) => r.json());
 
 	const { token } = await api({ op: 'create', atoken: 'test' });
 	const authcode = 'my-authcode';
+	await api({ op: 'device_register', token, authcode, deviceId, deviceSecret });
 
 	// 1. Subscribe device to push
 	const sub = await createMockBrowserSubscription('https://fcm.googleapis.com/fcm/send/dev1');
@@ -345,6 +348,21 @@ Deno.test('WebPush SSRF: push_subscribe and sendWebPushNotification reject http,
 	const tok = 'wiki-push-ssrf-token-1234567890123456';
 	db.createWiki(tok);
 	db.updateWikiAuthcode(tok, 'valid-auth');
+	const deviceId = 'dev_webpush_ssrf_01';
+	const deviceSecret = 'secret-webpush-ssrf-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode: 'valid-auth',
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
 	const sub = await createMockBrowserSubscription();
 
 	for (
@@ -365,6 +383,8 @@ Deno.test('WebPush SSRF: push_subscribe and sendWebPushNotification reject http,
 					op: 'push_subscribe',
 					token: tok,
 					authcode: 'valid-auth',
+					deviceId,
+					deviceSecret,
 					subscription: { endpoint: badEndpoint, keys: sub.keys },
 				}),
 			}),

@@ -1200,6 +1200,29 @@ export async function runScaleBenchmark(options: {
 		const addr = server.addr;
 		const baseUrl = `http://127.0.0.1:${addr.port}`;
 		const syncUrl = `${baseUrl}/tid.dly`;
+		const benchDeviceId = 'dev_bench_scale_01';
+		const benchDeviceSecret = 'secret-bench-scale-0001';
+		const regResp = await fetch(syncUrl, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: seeded.summary.wikiToken,
+				authcode: seeded.summary.authcode,
+				deviceId: benchDeviceId,
+				deviceSecret: benchDeviceSecret,
+			}),
+		});
+		if (!regResp.ok) {
+			throw new Error(`Benchmark device_register failed with HTTP ${regResp.status}`);
+		}
+		await regResp.body?.cancel();
+		const devHeaders = {
+			'content-type': 'application/json',
+			'x-tiddlypwa-device-id': benchDeviceId,
+			'x-tiddlypwa-device-secret': benchDeviceSecret,
+		};
 
 		let overallPeakRss = Deno.memoryUsage().rss;
 		const trackRss = (rss: number) => {
@@ -1210,7 +1233,7 @@ export async function runScaleBenchmark(options: {
 		const fullStart = performance.now();
 		const fullResp = await fetch(syncUrl, {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
+			headers: devHeaders,
 			body: JSON.stringify({
 				tiddlypwa: 1,
 				op: 'sync',
@@ -1270,7 +1293,7 @@ export async function runScaleBenchmark(options: {
 		const incStart = performance.now();
 		const incResp = await fetch(syncUrl, {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
+			headers: devHeaders,
 			body: JSON.stringify({
 				tiddlypwa: 1,
 				op: 'sync',
@@ -1330,7 +1353,7 @@ export async function runScaleBenchmark(options: {
 		const pushStart = performance.now();
 		const pushResp = await fetch(syncUrl, {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
+			headers: devHeaders,
 			body: pushBody,
 		});
 		const pushStream = await consumeStreamingSyncResponse(pushResp);

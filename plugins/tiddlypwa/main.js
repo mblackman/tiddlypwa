@@ -958,10 +958,6 @@ Formatted with `deno fmt`.
 				);
 			});
 
-			$tw.rootWidget.addEventListener('tiddlypwa-device-toggle-require-auth', () => {
-				this.toggleRequireDeviceAuth().catch((e) => console.warn('Failed to update device auth policy:', e));
-			});
-
 			$tw.rootWidget.addEventListener('tiddlypwa-open-share-dialog', (evt) => {
 				this.openShareDialog(evt?.param || evt?.paramObject?.title).catch((e) =>
 					console.warn('Failed to open share dialog:', e)
@@ -1106,17 +1102,10 @@ Formatted with `deno fmt`.
 					const servers = await adb(this.db.transaction('syncservers').objectStore('syncservers').getAll());
 					const subJson = sub.toJSON();
 					for (const server of servers) {
-						fetch(server.url, {
-							method: 'POST',
-							headers: { 'Content-Type': 'application/json' },
-							body: JSON.stringify({
-								tiddlypwa: 1,
-								op: 'push_subscribe',
-								token: server.token,
-								authcode: await b64enc(await this.titlehash(server.token)),
-								subscription: subJson,
-								uaHint: navigator.userAgent,
-							}),
+						this.rpcToServer(server, {
+							op: 'push_subscribe',
+							subscription: subJson,
+							uaHint: navigator.userAgent,
 						}).catch(() => {});
 					}
 				}
@@ -1161,20 +1150,9 @@ Formatted with `deno fmt`.
 				}
 
 				const primaryServer = servers[0];
-				const infoResp = await fetch(primaryServer.url, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'push_info',
-						token: primaryServer.token,
-						authcode: await b64enc(await this.titlehash(primaryServer.token)),
-					}),
+				const { vapidPublicKey } = await this.rpcToServer(primaryServer, {
+					op: 'push_info',
 				});
-				if (!infoResp.ok) {
-					throw new Error(`Server returned status ${infoResp.status} on push_info`);
-				}
-				const { vapidPublicKey } = await infoResp.json();
 				if (!vapidPublicKey) {
 					throw new Error('Server did not return a VAPID public key');
 				}
@@ -1199,21 +1177,11 @@ Formatted with `deno fmt`.
 				await this.persistPushKeyForServiceWorker();
 
 				for (const server of servers) {
-					const subResp = await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'push_subscribe',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							subscription: subJson,
-							uaHint: navigator.userAgent,
-						}),
+					await this.rpcToServer(server, {
+						op: 'push_subscribe',
+						subscription: subJson,
+						uaHint: navigator.userAgent,
 					});
-					if (!subResp.ok) {
-						throw new Error(`Failed to register subscription with ${server.url}`);
-					}
 				}
 
 				await this.reflectPushStatus();
@@ -1243,16 +1211,9 @@ Formatted with `deno fmt`.
 				const servers = await adb(this.db.transaction('syncservers').objectStore('syncservers').getAll());
 				for (const server of servers) {
 					if (!endpoint) continue;
-					await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'push_unsubscribe',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							endpoint,
-						}),
+					await this.rpcToServer(server, {
+						op: 'push_unsubscribe',
+						endpoint,
 					}).catch((e) => console.warn('Unsubscribe server error:', e));
 				}
 
@@ -1293,22 +1254,11 @@ Formatted with `deno fmt`.
 					tag: 'tiddlypwa-test',
 				});
 				const primaryServer = servers[0];
-				const resp = await fetch(primaryServer.url, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'push_test',
-						token: primaryServer.token,
-						authcode: await b64enc(await this.titlehash(primaryServer.token)),
-						endpoint: this.pushEndpoint || undefined,
-						payload: payload || undefined,
-					}),
+				const res = await this.rpcToServer(primaryServer, {
+					op: 'push_test',
+					endpoint: this.pushEndpoint || undefined,
+					payload: payload || undefined,
 				});
-				if (!resp.ok) {
-					throw new Error(`Server returned status ${resp.status}`);
-				}
-				const res = await resp.json();
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWAPushResult',
 					text: res.sent > 0
@@ -1592,21 +1542,11 @@ Formatted with `deno fmt`.
 			let allSucceeded = true;
 			for (const server of servers) {
 				try {
-					const resp = await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'sync_schedules',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							upserts: upserts.length > 0 ? upserts : undefined,
-							removals: removals.length > 0 ? removals : undefined,
-						}),
+					await this.rpcToServer(server, {
+						op: 'sync_schedules',
+						upserts: upserts.length > 0 ? upserts : undefined,
+						removals: removals.length > 0 ? removals : undefined,
 					});
-					if (!resp.ok) {
-						allSucceeded = false;
-					}
 				} catch (e) {
 					allSucceeded = false;
 					console.warn('Error syncing notification rules with server:', e);
@@ -1714,21 +1654,14 @@ Formatted with `deno fmt`.
 				if (!payload) return;
 
 				for (const server of servers) {
-					await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'sync_schedules',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							upserts: [{
-								scheduleId,
-								triggerAt: Math.floor(triggerAt),
-								payload,
-								targetEndpoint,
-							}],
-						}),
+					await this.rpcToServer(server, {
+						op: 'sync_schedules',
+						upserts: [{
+							scheduleId,
+							triggerAt: Math.floor(triggerAt),
+							payload,
+							targetEndpoint,
+						}],
 					});
 				}
 				this.wiki.addTiddler({
@@ -1750,16 +1683,9 @@ Formatted with `deno fmt`.
 				if (servers.length === 0) return;
 				const scheduleId = await this.computeAdhocScheduleId(rawId);
 				for (const server of servers) {
-					await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'sync_schedules',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							removals: [scheduleId],
-						}),
+					await this.rpcToServer(server, {
+						op: 'sync_schedules',
+						removals: [scheduleId],
 					});
 				}
 			} catch (e) {
@@ -1920,22 +1846,12 @@ Formatted with `deno fmt`.
 			let allSucceeded = true;
 			for (const server of servers) {
 				try {
-					const resp = await fetch(server.url, {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'sync_watchers',
-							token: server.token,
-							authcode: await b64enc(await this.titlehash(server.token)),
-							watcherPubKey: this.watcherPubKeyB64,
-							watchers: watchersToUpload.length > 0 ? watchersToUpload : undefined,
-							removedWatcherIds: removedWatcherIds.length > 0 ? removedWatcherIds : undefined,
-						}),
+					await this.rpcToServer(server, {
+						op: 'sync_watchers',
+						watcherPubKey: this.watcherPubKeyB64,
+						watchers: watchersToUpload.length > 0 ? watchersToUpload : undefined,
+						removedWatcherIds: removedWatcherIds.length > 0 ? removedWatcherIds : undefined,
 					});
-					if (!resp.ok) {
-						allSucceeded = false;
-					}
 				} catch (e) {
 					allSucceeded = false;
 					console.warn('Error syncing pwa-watchers with server:', e);
@@ -1961,18 +1877,9 @@ Formatted with `deno fmt`.
 					return;
 				}
 				const primaryServer = servers[0];
-				const resp = await fetch(primaryServer.url, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'list_watchers',
-						token: primaryServer.token,
-						authcode: await b64enc(await this.titlehash(primaryServer.token)),
-					}),
+				const { watchers } = await this.rpcToServer(primaryServer, {
+					op: 'list_watchers',
 				});
-				if (!resp.ok) return;
-				const { watchers } = await resp.json();
 				const list = Array.isArray(watchers) ? watchers : [];
 				for (const w of list) {
 					this.wiki.addTiddler({
@@ -2003,20 +1910,12 @@ Formatted with `deno fmt`.
 				const servers = await adb(this.db.transaction('syncservers').objectStore('syncservers').getAll());
 				if (servers.length === 0) return;
 				const primaryServer = servers[0];
-				const resp = await fetch(primaryServer.url, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'run_watcher',
-						token: primaryServer.token,
-						authcode: await b64enc(await this.titlehash(primaryServer.token)),
-						watcherId: String(watcherId),
-					}),
+				const res = await this.rpcToServer(primaryServer, {
+					op: 'run_watcher',
+					watcherId: String(watcherId),
 				});
-				const res = await resp.json();
-				if (!resp.ok || !res.ok) {
-					throw new Error(res.error || `Server returned status ${resp.status}`);
+				if (!res.ok) {
+					throw new Error(res.error || 'Watcher execution failed');
 				}
 				await this.refreshServerWatchers();
 				if (res.patchesStaged > 0) {
@@ -2518,8 +2417,14 @@ Formatted with `deno fmt`.
 				this.setRealtimeStatus('disabled', 'revoked (EDEVICEREVOKED)', { broadcast: true });
 				return;
 			}
-			// Register device asynchronously so SSE connection is never blocked by registration latency
-			this.ensureDeviceRegistered(server).catch(() => {});
+			try {
+				await this.ensureDeviceRegistered(server);
+			} catch (_e) {
+				// Registration may fail transiently while offline; fetchFn below retries before connecting
+			}
+			if (this.deviceRevoked || !this.isRealtimeLeader || !this.isRealtimeSyncEnabled()) {
+				return;
+			}
 			const sseUrl = this.buildSseUrl(server);
 			const authcode = this.mackey ? await b64enc(await this.titlehash(server.token)).catch(() => null) : null;
 			const getHeaders = () => {
@@ -2543,16 +2448,36 @@ Formatted with `deno fmt`.
 			};
 
 			this.setRealtimeStatus('connecting', `connecting to ${sseUrl}`, { broadcast: true });
+			const serverKey = this.getServerSyncKey(server);
 			this.sseClient = new tabCoordMod.SseClient({
 				url: sseUrl,
 				getHeaders,
 				clientId: this.browserToken || '',
 				fetchFn: async (input, init) => {
-					const resp = await fetch(input, init);
+					if (!this._registeredDeviceServers?.has(serverKey) && !this.deviceRevoked) {
+						try {
+							await this.ensureDeviceRegistered(server);
+						} catch (_e) {
+							// Proceed/let SSE backoff retry if offline or revoked
+						}
+					}
+					let resp = await fetch(input, init);
 					if (resp.status === 403) {
 						const errCode = await resp.clone().json().then((d) => d?.error).catch(() => null);
 						if (errCode === 'EDEVICEREVOKED') {
-							this.handleDeviceRevoked();
+							if (this._registeredDeviceServers?.has(serverKey) && !this.deviceRevoked) {
+								this._registeredDeviceServers.delete(serverKey);
+								try {
+									await this.ensureDeviceRegistered(server);
+									if (!this.deviceRevoked) {
+										resp = await fetch(input, init);
+									}
+								} catch (_e) {
+									// handleDeviceRevoked already called if server confirmed revocation
+								}
+							} else {
+								this.handleDeviceRevoked();
+							}
 						}
 					}
 					return resp;
@@ -2912,34 +2837,51 @@ Formatted with `deno fmt`.
 			return servers.length > 0 ? servers[0] : null;
 		}
 
-		async rpcToServer(server, payload) {
+		async rpcToServer(server, payload, retriedDeviceAuth = false) {
 			if (!server || !this.mackey) {
 				throw new Error('Sync server or encryption keys not ready');
 			}
+			if (payload?.op !== 'device_register') {
+				await this.ensureDeviceRegistered(server);
+			}
 			const authcode = await b64enc(await this.titlehash(server.token));
-			const resp = await fetch(server.url, {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
-					...this.getDeviceAuthHeaders(),
-				},
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					token: server.token,
-					authcode,
-					...payload,
-				}),
-			});
+			let resp;
+			try {
+				resp = await fetch(server.url, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+						...this.getDeviceAuthHeaders(),
+					},
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						token: server.token,
+						authcode,
+						...payload,
+					}),
+				});
+			} catch (e) {
+				throw new FetchError(e);
+			}
 			const json = await resp.json().catch(() => ({}));
 			if (!resp.ok) {
 				const errCode = json?.error || `HTTP_${resp.status}`;
 				if (errCode === 'EDEVICEREVOKED') {
+					const serverKey = this.getServerSyncKey(server);
+					if (
+						payload?.op !== 'device_register' && !retriedDeviceAuth && this._registeredDeviceServers?.has(serverKey)
+					) {
+						this._registeredDeviceServers.delete(serverKey);
+						await this.ensureDeviceRegistered(server);
+						return await this.rpcToServer(server, payload, true);
+					}
 					this.handleDeviceRevoked();
 				}
 				const err = new Error(knownErrors[errCode] || errCode);
 				err.code = errCode;
 				err.status = resp.status;
+				err.data = json;
 				throw err;
 			}
 			return json;
@@ -2963,27 +2905,53 @@ Formatted with `deno fmt`.
 		}
 
 		async ensureDeviceRegistered(server) {
-			if (!server || !this.mackey || !this.deviceMetaKey || this.deviceRevoked) return;
+			if (!server || !this.mackey || this.deviceRevoked) return;
 			if (!this._registeredDeviceServers) this._registeredDeviceServers = new Set();
+			if (!this._deviceRegisterPromises) this._deviceRegisterPromises = new Map();
 			const serverKey = this.getServerSyncKey(server);
 			if (this._registeredDeviceServers.has(serverKey)) return;
-			const id = this.ensureLocalDeviceIdentity();
-			const { encMetaIv, encMetaCt } = await this.encryptDeviceMeta(
-				id.deviceName || id.platform || 'Web Browser',
-				id.platform || this.detectDefaultDevicePlatform(),
-			);
-			const res = await this.rpcToServer(server, {
-				op: 'device_register',
-				deviceId: id.deviceId,
-				deviceSecret: id.deviceSecret,
-				...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
-			});
-			this._registeredDeviceServers.add(serverKey);
-			if (this.wiki && typeof res?.requireDeviceAuth === 'boolean') {
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARequireDeviceAuth',
-					text: res.requireDeviceAuth ? 'yes' : 'no',
+			const inFlight = this._deviceRegisterPromises.get(serverKey);
+			if (inFlight) return await inFlight;
+			const promise = (async () => {
+				const id = this.ensureLocalDeviceIdentity();
+				const { encMetaIv, encMetaCt } = await this.encryptDeviceMeta(
+					id.deviceName || id.platform || 'Web Browser',
+					id.platform || this.detectDefaultDevicePlatform(),
+				);
+				await this.rpcToServer(server, {
+					op: 'device_register',
+					deviceId: id.deviceId,
+					deviceSecret: id.deviceSecret,
+					...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
 				});
+				this._registeredDeviceServers.add(serverKey);
+			})();
+			this._deviceRegisterPromises.set(serverKey, promise);
+			try {
+				await promise;
+			} finally {
+				this._deviceRegisterPromises.delete(serverKey);
+			}
+		}
+
+		async ensureInitialKeyEnvelopeUploaded(server) {
+			if (!server || !this.keyEnvelope || this.keyEnvelopeVersion || !this.mackey) return;
+			try {
+				const res = await this.rpcToServer(server, {
+					op: 'update_key_envelope',
+					keyEnvelope: this.keyEnvelope,
+					expectedVersion: 0,
+				});
+				if (typeof res?.keyEnvelopeVersion === 'number') {
+					this.keyEnvelopeVersion = res.keyEnvelopeVersion;
+					await this.saveMetadata();
+					this.reflectCryptoStatus();
+				}
+			} catch (e) {
+				if (e?.status === 409) {
+					return;
+				}
+				throw e;
 			}
 		}
 
@@ -3002,10 +2970,6 @@ Formatted with `deno fmt`.
 				await this.ensureDeviceRegistered(server);
 				const res = await this.rpcToServer(server, { op: 'device_list' });
 				const currentId = this.ensureLocalDeviceIdentity().deviceId;
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARequireDeviceAuth',
-					text: res.requireDeviceAuth ? 'yes' : 'no',
-				});
 				for (const oldTitle of this.wiki.getTiddlersWithTag('$:/temp/TiddlyPWADeviceItem')) {
 					this.wiki.deleteTiddler(oldTitle);
 				}
@@ -3110,34 +3074,6 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWADevicesNotice',
 					text: `Failed to revoke device: ${e?.message || e}`,
-				});
-			}
-		}
-
-		async toggleRequireDeviceAuth() {
-			const server = await this.getPrimarySyncServer();
-			if (!server) return;
-			const current = this.wiki.getTiddlerText('$:/status/TiddlyPWARequireDeviceAuth', 'no').trim() === 'yes';
-			const nextVal = !current;
-			try {
-				const res = await this.rpcToServer(server, {
-					op: 'device_set_policy',
-					requireDeviceAuth: nextVal,
-				});
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWARequireDeviceAuth',
-					text: res.requireDeviceAuth ? 'yes' : 'no',
-				});
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWADevicesNotice',
-					text: res.requireDeviceAuth
-						? 'Strict device authentication enabled. Unregistered clients are now rejected.'
-						: 'Strict device authentication disabled.',
-				});
-			} catch (e) {
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWADevicesNotice',
-					text: `Failed to update device policy: ${e?.message || e}`,
 				});
 			}
 		}
@@ -5437,42 +5373,33 @@ Formatted with `deno fmt`.
 				return expectedVersion + 1;
 			}
 			let confirmedVersion = expectedVersion + 1;
-			for (const { url, token } of servers) {
-				const authcode = await b64enc(await this.titlehash(token));
-				const resp = await fetch(url, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						tiddlypwa: 1,
+			for (const server of servers) {
+				try {
+					const okJson = await this.rpcToServer(server, {
 						op: 'update_key_envelope',
-						token,
-						authcode,
 						keyEnvelope: newEnvelope,
 						expectedVersion,
-					}),
-				});
-				if (resp.status === 409) {
-					const conflictData = await resp.json().catch(() => ({}));
-					if (
-						conflictData.keyEnvelope &&
-						cryptoEnvelope.validateEnvelopeStructure(conflictData.keyEnvelope).valid &&
-						typeof conflictData.keyEnvelopeVersion === 'number'
-					) {
-						this.keyEnvelope = conflictData.keyEnvelope;
-						this.keyEnvelopeVersion = conflictData.keyEnvelopeVersion;
-						this.salt = b64dec(conflictData.keyEnvelope.passphraseSlot.salt);
-						await this.saveMetadata();
-						this.reflectCryptoStatus();
+					});
+					if (typeof okJson.keyEnvelopeVersion === 'number') {
+						confirmedVersion = okJson.keyEnvelopeVersion;
 					}
-					throw new Error('Another device updated the encryption key envelope. Please try again.');
-				}
-				if (!resp.ok) {
-					const errJson = await resp.json().catch(() => ({}));
-					throw new Error(knownErrors[errJson.error] || errJson.error || `Server returned HTTP ${resp.status}`);
-				}
-				const okJson = await resp.json();
-				if (typeof okJson.keyEnvelopeVersion === 'number') {
-					confirmedVersion = okJson.keyEnvelopeVersion;
+				} catch (e) {
+					if (e?.status === 409) {
+						const conflictData = e.data || {};
+						if (
+							conflictData.keyEnvelope &&
+							cryptoEnvelope.validateEnvelopeStructure(conflictData.keyEnvelope).valid &&
+							typeof conflictData.keyEnvelopeVersion === 'number'
+						) {
+							this.keyEnvelope = conflictData.keyEnvelope;
+							this.keyEnvelopeVersion = conflictData.keyEnvelopeVersion;
+							this.salt = b64dec(conflictData.keyEnvelope.passphraseSlot.salt);
+							await this.saveMetadata();
+							this.reflectCryptoStatus();
+						}
+						throw new Error('Another device updated the encryption key envelope. Please try again.');
+					}
+					throw e;
 				}
 			}
 			return confirmedVersion;
@@ -5550,7 +5477,7 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(this.salt) });
 				this.reflectCryptoStatus();
 				await this.updatePairUrl();
-				setNotice('Passphrase rotated successfully. Your wiki is now protected with a v2 wrapped-key envelope.');
+				setNotice('Passphrase changed successfully.');
 			} catch (e) {
 				console.error('Passphrase rotation failed:', e);
 				setNotice('Failed to rotate passphrase: ' + (e?.message || String(e)));
@@ -5649,7 +5576,10 @@ Formatted with `deno fmt`.
 				const authcode = await b64enc(await this.titlehash(token));
 				const resp = await fetch(url, {
 					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
+					headers: {
+						'Content-Type': 'application/json',
+						...this.getDeviceAuthHeaders(),
+					},
 					body: JSON.stringify({
 						tiddlypwa: 1,
 						op: 'verify_auth',
@@ -5659,6 +5589,10 @@ Formatted with `deno fmt`.
 				});
 				if (resp.status === 401) {
 					return { ok: false, reason: 'EAUTH' };
+				}
+				if (resp.status === 403) {
+					const errJson = await resp.json().catch(() => ({}));
+					return { ok: false, reason: errJson?.error || 'HTTP 403' };
 				}
 				if (!resp.ok) {
 					return { ok: false, reason: `HTTP ${resp.status}` };
@@ -6138,6 +6072,7 @@ Formatted with `deno fmt`.
 				const AW = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js').ArgonWorker;
 				try {
 					let checked = false;
+					let createdNewV2 = false;
 					while (!checked) {
 						const secret = await this.modal.formSubmitted();
 						const usingRecovery = typeof this.modal.isRecoveryMode === 'function' && this.modal.isRecoveryMode();
@@ -6147,6 +6082,9 @@ Formatted with `deno fmt`.
 								this.salt = b64dec(this.keyEnvelope.passphraseSlot.salt);
 							} else {
 								this.salt = crypto.getRandomValues(new Uint8Array(32));
+								if (freshDb && !this.keyEnvelope && serverState !== 'existing') {
+									createdNewV2 = true;
+								}
 							}
 						}
 						try {
@@ -6173,6 +6111,23 @@ Formatted with `deno fmt`.
 										kekBytes,
 									});
 								}
+							} else if (createdNewV2) {
+								const kdf = cryptoEnvelope.DEFAULT_KDF_PARAMS;
+								basebits = crypto.getRandomValues(new Uint8Array(32));
+								console.time('hash');
+								const kekBytes = await AW.hashOnce(utfenc.encode(secret), this.salt, {
+									m: kdf.m,
+									t: kdf.t,
+									p: kdf.p,
+								});
+								console.timeEnd('hash');
+								this.keyEnvelope = await cryptoEnvelope.createV2Envelope({
+									dek: basebits,
+									kekBytes,
+									passphraseSalt: this.salt,
+									kdfParams: kdf,
+								});
+								this.keyEnvelopeVersion = 0;
 							} else {
 								console.time('hash');
 								basebits = await AW.hashOnce(utfenc.encode(secret), this.salt, { m: 1 << 17, t: 2 });
@@ -6187,6 +6142,12 @@ Formatted with `deno fmt`.
 									this.enckeys = null;
 									this.mackey = null;
 									this.basebits = null;
+									if (createdNewV2) {
+										this.keyEnvelope = null;
+										this.keyEnvelopeVersion = 0;
+										this.salt = null;
+										createdNewV2 = false;
+									}
 									const errMsg = authRes.reason === 'EAUTH'
 										? (usingRecovery ? 'Wrong recovery key or sync token!' : 'Wrong password or sync token!')
 										: `Could not verify password with sync server (${
@@ -6202,6 +6163,12 @@ Formatted with `deno fmt`.
 								this.enckeys = null;
 								this.mackey = null;
 								this.basebits = null;
+								if (createdNewV2) {
+									this.keyEnvelope = null;
+									this.keyEnvelopeVersion = 0;
+									this.salt = null;
+									createdNewV2 = false;
+								}
 								this.modal.setFeedback(
 									`<p class="tiddlypwa-form-error">${usingRecovery ? 'Wrong recovery key!' : 'Wrong password!'}</p>`,
 								);
@@ -6211,6 +6178,12 @@ Formatted with `deno fmt`.
 							this.enckeys = null;
 							this.mackey = null;
 							this.basebits = null;
+							if (createdNewV2) {
+								this.keyEnvelope = null;
+								this.keyEnvelopeVersion = 0;
+								this.salt = null;
+								createdNewV2 = false;
+							}
 							let errMsg;
 							if (usingRecovery) {
 								errMsg = 'Invalid or wrong recovery key!';
@@ -6537,11 +6510,13 @@ Formatted with `deno fmt`.
 			for (const server of servers) {
 				if (!server?.url || !server?.token) continue;
 				try {
+					await this.ensureDeviceRegistered(server);
 					const resp = await fetch(server.url, {
 						method: 'POST',
 						headers: {
 							'Content-Type': 'application/json',
 							...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+							...this.getDeviceAuthHeaders(),
 						},
 						body: JSON.stringify({
 							tiddlypwa: 1,
@@ -6555,7 +6530,15 @@ Formatted with `deno fmt`.
 							clientChanges: [],
 						}),
 					});
-					if (!resp.ok) continue;
+					if (!resp.ok) {
+						if (resp.status === 403) {
+							const errCode = await resp.clone().json().then((d) => d?.error).catch(() => null);
+							if (errCode === 'EDEVICEREVOKED') {
+								this.handleDeviceRevoked();
+							}
+						}
+						continue;
+					}
 					const respJson = await resp.json();
 					const match = (respJson?.serverChanges || []).find(
 						(chg) => chg && chg.thash === b64thash && chg.sbiv && chg.sbct && !chg.deleted,
@@ -7067,12 +7050,17 @@ Formatted with `deno fmt`.
 					: await adb(
 						this.db.transaction('syncservers').objectStore('syncservers').getAll(),
 					);
-				const resps = await Promise.all(servers.map(async ({ url, token }) => {
+				const resps = await Promise.all(servers.map(async (server) => {
+					const { url, token } = server;
+					if (this.mackey) {
+						await this.ensureDeviceRegistered(server);
+					}
 					const resp = await fetch(url, {
 						method: 'POST',
 						headers: {
 							'Content-Type': 'application/json',
 							...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+							...(this.mackey ? this.getDeviceAuthHeaders() : {}),
 						},
 						body: JSON.stringify({
 							tiddlypwa: 1,
@@ -7100,6 +7088,9 @@ Formatted with `deno fmt`.
 					if (!resp.ok) {
 						try {
 							const { error } = await resp.json();
+							if (error === 'EDEVICEREVOKED') {
+								this.handleDeviceRevoked();
+							}
 							urls.push(`${url}: ${knownErrors[error] || error}`);
 						} catch (_e) {
 							urls.push(`${url}: Server returned error ${resp.status}`);
@@ -7188,6 +7179,8 @@ Formatted with `deno fmt`.
 			const serverKey = this.getServerSyncKey(server);
 			this.logger.log('sync started', url, lastSync, all);
 			this.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncingWith', text: url });
+			await this.ensureDeviceRegistered(server);
+			await this.ensureInitialKeyEnvelopeUploaded(server);
 			const changes = [];
 			const it = adbiter(this.db.transaction('tiddlers').objectStore('tiddlers').openCursor());
 			for await (const tid of it) {
@@ -7275,6 +7268,14 @@ Formatted with `deno fmt`.
 						.then(({ error }) => error)
 						.catch((_e) => null);
 					if (errCode === 'EDEVICEREVOKED') {
+						if (!options?._deviceRetry && this._registeredDeviceServers?.has(serverKey)) {
+							this._registeredDeviceServers.delete(serverKey);
+							await this.ensureDeviceRegistered(server);
+							if (this.keyEnvelope && this.keyEnvelopeVersion) {
+								this.keyEnvelopeVersion = 0;
+							}
+							return await this._syncOneUnlocked(server, all, { ...options, _deviceRetry: true });
+						}
 						this.handleDeviceRevoked();
 					}
 					throw new Error(

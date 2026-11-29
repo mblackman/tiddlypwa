@@ -162,13 +162,13 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 		const ver = ds.query<[number]>('PRAGMA user_version')[0][0];
 		assertEquals(ver, 7);
 
-		// Existing wiki preserved with require_device_auth = 0
+		// Existing wiki preserved with require_device_auth = 1 default
 		const wiki = ds.getWiki(token);
 		assertExists(wiki);
 		assertEquals(wiki.authcode, 'authcode-v6');
 		assertEquals(wiki.salt, 'salt-v6');
 		assertEquals(wiki.key_envelope_version, 3);
-		assertEquals(wiki.require_device_auth, 0);
+		assertEquals(wiki.require_device_auth, 1);
 
 		// Live tiddler preserved
 		const live = ds.getTiddler(token, liveThash);

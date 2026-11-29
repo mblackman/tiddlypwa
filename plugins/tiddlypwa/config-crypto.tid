@@ -14,7 +14,7 @@ caption: Security & Lock
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
 <div class="tiddlypwa-callout-warning tiddlypwa-status-callout" data-testid="autolock-remembered-warning">
 <div class="tiddlypwa-status-callout-row">
-<div><strong>Legacy "Remember Password" is active.</strong> Your unlock key is saved unencrypted in this browser, which disables Auto-Lock. Click <strong>Forget it</strong> to use Passkey Unlock or session-only lock instead.</div>
+<div><strong>Password is remembered on this device.</strong> Your unlock key is saved in this browser so your wiki opens automatically, which disables Auto-Lock. Click <strong>Forget it</strong> to require unlocking again.</div>
 <$button message="tiddlypwa-forget" class="tiddlypwa-btn tiddlypwa-btn-secondary">Forget it</$button>
 </div>
 </div>
@@ -248,29 +248,31 @@ To change your passphrase or create a recovery key, click <strong>Forget it</str
 </div>
 </details>
 <details class="tiddlypwa-details" data-testid="security-advanced-details">
-<summary>Advanced &amp; Legacy Settings</summary>
+<summary>Advanced</summary>
 <div class="tiddlypwa-details-body">
 <div class="tiddlypwa-subsection">
-<h4 class="tiddlypwa-subsection-title">Legacy Browser Password Storage</h4>
+<h4 class="tiddlypwa-subsection-title">Remember Password on This Device</h4>
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
 <p class="tiddlypwa-text-muted">The unlock key is currently saved in this browser. Use the <strong>Forget it</strong> button in the banner at the top of this tab to require unlocking again.</p>
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<p class="tiddlypwa-text-muted">Not remembered on this device. Keeping it off is recommended - saving the unlock key in browser storage skips Auto-Lock and leaves your notes readable to anyone with access to this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
+<p class="tiddlypwa-text-muted">Open this wiki automatically on a trusted device without typing your password. Turning this on disables Auto-Lock and leaves your notes readable to anyone with access to this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
 <div class="tiddlypwa-actions-row">
 <$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Remember it</$button>
 </div>
 </$reveal>
 </div>
-<div class="tiddlypwa-subsection">
+<$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">
+<div class="tiddlypwa-subsection" data-testid="crypto-v1-details">
 <h4 class="tiddlypwa-subsection-title">Encryption Format &amp; Wiki Salt</h4>
 <div class="tiddlypwa-kv-row">
 <span class="tiddlypwa-kv-label">Encryption format:</span>
 <strong data-testid="crypto-encryption-version">{{$:/status/TiddlyPWAEncryptionVersion}}</strong>
 </div>
 <p class="tiddlypwa-text-muted">Unique salt value used when deriving your key (copied automatically during device pairing).</p>
-<div class="tiddlypwa-code-block">{{$:/status/TiddlyPWASalt}}</div>
+<div class="tiddlypwa-code-block" data-testid="crypto-wiki-salt">{{$:/status/TiddlyPWASalt}}</div>
 </div>
+</$reveal>
 </div>
 </details>
 </div>

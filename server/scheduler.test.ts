@@ -41,6 +41,21 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 	const token = 'wiki_sched_token_12345678901234567890';
 	db.createWiki(token, 'Schedule Wiki');
 	db.updateWikiAuthcode(token, 'valid_auth');
+	const deviceId = 'dev_sched_test_01';
+	const deviceSecret = 'secret-sched-test-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'valid_auth',
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
 
 	const subA = await generateMockBrowserSubscription();
 	const subB = await generateMockBrowserSubscription();
@@ -92,6 +107,8 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 				op: 'sync_schedules',
 				token,
 				authcode: 'valid_auth',
+				deviceId,
+				deviceSecret,
 				upserts: [
 					{
 						// Tier 2 rule notification: due at t=5000, broadcast to all devices
@@ -165,6 +182,8 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 				op: 'sync_schedules',
 				token,
 				authcode: 'valid_auth',
+				deviceId,
+				deviceSecret,
 				removals: ['sched_future'],
 			}),
 		}),
@@ -183,6 +202,21 @@ Deno.test('sync_schedules: rejects wrong authcode or malformed payloads', async 
 	const token = 'wiki_sched_err_12345678901234567890';
 	db.createWiki(token, 'Schedule Error Wiki');
 	db.updateWikiAuthcode(token, 'correct_auth');
+	const deviceId = 'dev_sched_err_01';
+	const deviceSecret = 'secret-sched-err-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'correct_auth',
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
 
 	// Wrong authcode
 	const badAuth = await app.handle(
@@ -193,6 +227,8 @@ Deno.test('sync_schedules: rejects wrong authcode or malformed payloads', async 
 				op: 'sync_schedules',
 				token,
 				authcode: 'wrong_auth',
+				deviceId,
+				deviceSecret,
 				upserts: [],
 			}),
 		}),
@@ -208,6 +244,8 @@ Deno.test('sync_schedules: rejects wrong authcode or malformed payloads', async 
 				op: 'sync_schedules',
 				token,
 				authcode: 'correct_auth',
+				deviceId,
+				deviceSecret,
 				upserts: [{
 					scheduleId: 's1',
 					triggerAt: 5000,
@@ -319,6 +357,21 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 	const token = 'wiki_sched_race_12345678901234567890';
 	db.createWiki(token);
 	db.updateWikiAuthcode(token, 'auth1');
+	const deviceId = 'dev_sched_race_01';
+	const deviceSecret = 'secret-sched-race-0001';
+	await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token,
+				authcode: 'auth1',
+				deviceId,
+				deviceSecret,
+			}),
+		}),
+	);
 	const sub = await generateMockBrowserSubscription();
 	db.upsertPushSubscription({
 		token,
@@ -347,6 +400,8 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 					op: 'sync_schedules',
 					token,
 					authcode: 'auth1',
+					deviceId,
+					deviceSecret,
 					upserts: [{
 						scheduleId: 'snoozable-1',
 						triggerAt: 999999999,
