@@ -4,7 +4,7 @@ import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { renderHomePage } from './pages.ts';
 import { createShareRouteHandlers, ShareDatastore } from './share_routes.ts';
-import { Datastore, Tiddler, Wiki } from './data.d.ts';
+import { Datastore, Tiddler, Wiki, WikiPluginsRow } from './data.d.ts';
 import { SseBroker } from './sse.ts';
 import { broadcastWikiPush, decodeBase64Flexible, getOrCreateVapidKeys, VapidKeys } from './webpush.ts';
 import {
@@ -425,6 +425,38 @@ const ALLOWED_APP_FILENAMES: Record<string, string> = {
 	'sw.js': 'application/javascript; charset=utf-8',
 };
 
+const TIDDLYWIKI_STORE_TAG = '<script class="tiddlywiki-tiddler-store" type="application/json">';
+const PROTECTED_PLUGIN_TITLES = new Set([
+	'$:/core',
+	'$:/plugins/mblackman/tiddlypwa',
+	'$:/plugins/mblackman/web-app-manifest',
+	'$:/plugins/valpackett/tiddlypwa',
+	'$:/plugins/valpackett/web-app-manifest',
+	'$:/library/sjcl.js',
+]);
+const ALLOWED_USER_PLUGIN_TYPES = new Set(['plugin', 'theme', 'language']);
+const MAX_USER_PLUGINS = 100;
+const MAX_PLUGIN_FIELDS = 64;
+const MAX_SINGLE_PLUGIN_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_PLUGINS_BYTES = 25 * 1024 * 1024;
+const COMPOSED_APP_CACHE_MAX = 64;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+type DefaultAppTemplate = {
+	prefix: string;
+	suffix: string;
+	baseStore: Record<string, unknown>[];
+	baseMap: Map<string, string>;
+	baseEtag: string;
+};
+
+type CachedAppFile = {
+	etag: Uint8Array;
+	rawsize: number;
+	ctype: string;
+	body: Uint8Array;
+};
+
 const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
 	encodeURIComponent(
 		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
@@ -537,6 +569,7 @@ export class TiddlyPWASyncApp {
 	basepath: string;
 	vapidSubject: string;
 	allowCustomAppUpload: boolean;
+	allowPluginUpload: boolean;
 	trustProxy: boolean;
 	maxBodyBytes: number;
 	corsOrigin: string;
@@ -569,6 +602,7 @@ export class TiddlyPWASyncApp {
 		vapidSubject: string = 'mailto:noreply@example.com',
 		options?: {
 			allowCustomAppUpload?: boolean;
+			allowPluginUpload?: boolean;
 			trustProxy?: boolean;
 			maxBodyBytes?: number;
 			corsOrigin?: string;
@@ -583,6 +617,7 @@ export class TiddlyPWASyncApp {
 		this.basepath = normalizeBasepath(basepath);
 		this.vapidSubject = vapidSubject;
 		this.allowCustomAppUpload = options?.allowCustomAppUpload ?? false;
+		this.allowPluginUpload = options?.allowPluginUpload ?? true;
 		this.trustProxy = options?.trustProxy ?? false;
 		this.maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 		this.corsOrigin = options?.corsOrigin?.trim() || '*';
@@ -616,8 +651,13 @@ export class TiddlyPWASyncApp {
 	}
 
 	defaultAppFiles: Map<string, { etag: string; rawsize: number; ctype: string; body: Uint8Array }> = new Map();
+	#defaultAppTemplate: DefaultAppTemplate | null = null;
+	#composedAppCache: Map<string, CachedAppFile> = new Map();
 
 	async loadDefaultApp(dir = 'server/default_app') {
+		this.defaultAppFiles.clear();
+		this.#defaultAppTemplate = null;
+		this.#composedAppCache.clear();
 		for (const name of ['app.html', 'sw.js']) {
 			try {
 				const meta = JSON.parse(await Deno.readTextFile(`${dir}/${name}.meta.json`));
@@ -631,7 +671,36 @@ export class TiddlyPWASyncApp {
 				// Default app files not available - new wikis will 404 until app is uploaded
 			}
 		}
+		await this.#parseDefaultAppTemplate();
 		await this.upgradeStoredWikiCorePlugins();
+	}
+
+	async #parseDefaultAppTemplate(): Promise<void> {
+		const defaultApp = this.defaultAppFiles.get('app.html');
+		if (!defaultApp) return;
+		try {
+			const html = utfdec.decode(await this.#decompressBrotliAsync(defaultApp.body));
+			const sIdx = html.indexOf(TIDDLYWIKI_STORE_TAG);
+			const eIdx = sIdx !== -1 ? html.indexOf('</script>', sIdx) : -1;
+			if (sIdx === -1 || eIdx === -1) return;
+			const baseStore = JSON.parse(html.slice(sIdx + TIDDLYWIKI_STORE_TAG.length, eIdx)) as Record<string, unknown>[];
+			if (!Array.isArray(baseStore)) return;
+			const baseMap = new Map<string, string>();
+			for (const tid of baseStore) {
+				if (tid && typeof tid === 'object' && typeof tid.title === 'string') {
+					baseMap.set(tid.title, JSON.stringify(tid));
+				}
+			}
+			this.#defaultAppTemplate = {
+				prefix: html.slice(0, sIdx + TIDDLYWIKI_STORE_TAG.length),
+				suffix: html.slice(eIdx),
+				baseStore,
+				baseMap,
+				baseEtag: defaultApp.etag,
+			};
+		} catch (e) {
+			console.warn('Could not parse default app template for plugin composition:', e);
+		}
 	}
 
 	async upgradeStoredWikiCorePlugins() {
@@ -873,7 +942,7 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleSync(
+	async handleSync(
 		data: Record<string, unknown>,
 		headers: Headers,
 	) {
@@ -969,7 +1038,7 @@ export class TiddlyPWASyncApp {
 		}
 
 		// assuming here that the browser would use the same Accept-Encoding as when requesting the page
-		const apphtml = this.db.getExactWikiFile(token, 'app.html');
+		const apphtml = await this.#resolveWikiAppHtml(token);
 		const [_, appEtag] = apphtml ? processEtag(apphtml.etag, headers) : [null, null];
 
 		let authFailed = false;
@@ -1866,7 +1935,10 @@ export class TiddlyPWASyncApp {
 	@adminAuth
 	@getWiki('EEXIST')
 	handleResetApp({ token }: Record<string, unknown>): Response | Promise<Response> {
-		this.db.dissociateFiles(token as string);
+		this.db.transaction(() => {
+			this.db.dissociateFiles(token as string);
+			this.db.deleteWikiPlugins(token as string);
+		});
 		return Response.json({}, { headers: this.corsHeaders(), status: 200 });
 	}
 
@@ -1969,8 +2041,235 @@ export class TiddlyPWASyncApp {
 
 	@adminAuth
 	handleResetAllApps(_: unknown): Response | Promise<Response> {
-		this.db.dissociateAllFiles();
+		this.db.transaction(() => {
+			this.db.dissociateAllFiles();
+			this.db.deleteAllWikiPlugins();
+		});
 		return Response.json({}, { headers: this.corsHeaders(), status: 200 });
+	}
+
+	async #composeAppHtml(row: WikiPluginsRow): Promise<CachedAppFile | null> {
+		const defaultApp = this.defaultAppFiles.get('app.html');
+		if (!defaultApp) return null;
+		if (row.count === 0) {
+			return {
+				etag: decodeBase64Url(defaultApp.etag),
+				rawsize: defaultApp.rawsize,
+				ctype: defaultApp.ctype,
+				body: defaultApp.body,
+			};
+		}
+		if (!this.#defaultAppTemplate) return null;
+		const cacheKey = `${this.#defaultAppTemplate.baseEtag}:${encodeBase64Url(row.plugins_sha1)}`;
+		const cached = this.#composedAppCache.get(cacheKey);
+		if (cached) {
+			this.#composedAppCache.delete(cacheKey);
+			this.#composedAppCache.set(cacheKey, cached);
+			return cached;
+		}
+		const pluginsJson = utfdec.decode(await this.#decompressBrotliAsync(row.plugins_br));
+		const userPlugins = JSON.parse(pluginsJson) as Record<string, unknown>[];
+		const overrideMap = new Map<string, Record<string, unknown>>();
+		const extraPlugins: Record<string, unknown>[] = [];
+		const baseTitles = new Set<string>();
+		for (const tid of this.#defaultAppTemplate.baseStore) {
+			if (tid && typeof tid === 'object' && typeof tid.title === 'string') {
+				baseTitles.add(tid.title);
+			}
+		}
+		for (const plugin of userPlugins) {
+			if (!plugin || typeof plugin !== 'object' || typeof plugin.title !== 'string') continue;
+			if (PROTECTED_PLUGIN_TITLES.has(plugin.title)) continue;
+			if (baseTitles.has(plugin.title)) {
+				overrideMap.set(plugin.title, plugin);
+			} else {
+				extraPlugins.push(plugin);
+			}
+		}
+		const nextStore: Record<string, unknown>[] = [];
+		for (const tid of this.#defaultAppTemplate.baseStore) {
+			const title = tid && typeof tid === 'object' && typeof tid.title === 'string' ? tid.title : '';
+			const replacement = title ? overrideMap.get(title) : undefined;
+			nextStore.push(replacement ?? tid);
+		}
+		for (const extra of extraPlugins) {
+			nextStore.push(extra);
+		}
+		const serializedStore = '[\n' +
+			nextStore.map((t) => JSON.stringify(t).replace(/</g, '\\u003c')).join(',\n') +
+			'\n]';
+		const composedHtml = this.#defaultAppTemplate.prefix + serializedStore + this.#defaultAppTemplate.suffix;
+		const utf = utfenc.encode(composedHtml);
+		const etag = new Uint8Array(await crypto.subtle.digest('SHA-1', utf));
+		const body = await this.#compressBrotliAsync(utf);
+		const entry: CachedAppFile = {
+			etag,
+			rawsize: utf.length,
+			ctype: defaultApp.ctype,
+			body,
+		};
+		if (this.#composedAppCache.size >= COMPOSED_APP_CACHE_MAX) {
+			const oldest = this.#composedAppCache.keys().next().value;
+			if (oldest !== undefined) this.#composedAppCache.delete(oldest);
+		}
+		this.#composedAppCache.set(cacheKey, entry);
+		return entry;
+	}
+
+	async #resolveWikiAppHtml(token: string): Promise<{ etag: Uint8Array } | null> {
+		const exact = this.db.getExactWikiFile(token, 'app.html');
+		if (exact) return { etag: exact.etag };
+		const pluginsRow = this.db.getWikiPlugins(token);
+		if (!pluginsRow) return null;
+		const composed = await this.#composeAppHtml(pluginsRow);
+		return composed ? { etag: composed.etag } : null;
+	}
+
+	#validateUserPlugins(rawPlugins: unknown): Record<string, string>[] | null {
+		if (!Array.isArray(rawPlugins) || rawPlugins.length > MAX_USER_PLUGINS) {
+			return null;
+		}
+		const seenTitles = new Set<string>();
+		const out: Record<string, string>[] = [];
+		let totalBytes = 0;
+		for (const item of rawPlugins) {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+			const raw = item as Record<string, unknown>;
+			const title = raw.title;
+			if (
+				typeof title !== 'string' || title.length === 0 || title.length > 512 ||
+				title.startsWith('$:/temp/') || PROTECTED_PLUGIN_TITLES.has(title) ||
+				seenTitles.has(title) || Object.hasOwn(raw, 'draft.of')
+			) {
+				return null;
+			}
+			seenTitles.add(title);
+			const entries = Object.entries(raw);
+			if (entries.length === 0 || entries.length > MAX_PLUGIN_FIELDS) return null;
+			const clean: Record<string, string> = {};
+			for (const [k, v] of entries) {
+				if (UNSAFE_OBJECT_KEYS.has(k) || typeof v !== 'string') return null;
+				clean[k] = v;
+			}
+			const isJsonPlugin = clean.type === 'application/json' &&
+				typeof clean['plugin-type'] === 'string' &&
+				ALLOWED_USER_PLUGIN_TYPES.has(clean['plugin-type']);
+			if (isJsonPlugin) {
+				if (typeof clean.text !== 'string') return null;
+				try {
+					const parsed = JSON.parse(clean.text) as Record<string, unknown>;
+					if (
+						!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+						!parsed.tiddlers || typeof parsed.tiddlers !== 'object' || Array.isArray(parsed.tiddlers)
+					) {
+						return null;
+					}
+				} catch (_e) {
+					return null;
+				}
+			} else {
+				const isJsModule = clean.type === 'application/javascript' &&
+					title.startsWith('$:/') &&
+					(
+						(typeof clean['module-type'] === 'string' &&
+							clean['module-type'].length > 0 &&
+							clean['module-type'] !== 'pwa-watcher') ||
+						clean.library === 'yes'
+					);
+				const isParserRule = title.startsWith('$:/config/WikiParserRules/');
+				if (!isJsModule && !isParserRule) return null;
+			}
+			const serialized = JSON.stringify(clean);
+			const itemBytes = utfenc.encode(serialized).byteLength;
+			if (itemBytes > MAX_SINGLE_PLUGIN_BYTES) return null;
+			totalBytes += itemBytes;
+			if (totalBytes > MAX_TOTAL_PLUGINS_BYTES) return null;
+
+			// Deduplicate unmodified bundled tiddlers so they continue receiving default_app updates
+			const baseSerialized = this.#defaultAppTemplate?.baseMap.get(title);
+			if (baseSerialized !== undefined) {
+				try {
+					const baseParsed = JSON.parse(baseSerialized) as Record<string, unknown>;
+					if (
+						baseParsed.type === clean.type &&
+						baseParsed.text === clean.text &&
+						baseParsed.version === clean.version &&
+						baseParsed['plugin-type'] === clean['plugin-type']
+					) {
+						continue;
+					}
+				} catch (_e) {
+					// fall through and include if unparseable
+				}
+			}
+			out.push(clean);
+		}
+		out.sort((a, b) => a.title.localeCompare(b.title));
+		return out;
+	}
+
+	@getWiki('EAUTH')
+	async handleUploadPlugins(
+		data: Record<string, unknown>,
+		headers?: Headers,
+	) {
+		if (!this.allowPluginUpload) {
+			return Response.json({ error: 'EFORBIDDEN' }, { headers: this.corsHeaders(), status: 403 });
+		}
+		const { wiki, token, authcode, browserToken, plugins } = data;
+		if (typeof token !== 'string' || !Array.isArray(plugins)) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const storedAuth = (wiki as Wiki).authcode;
+		if (storedAuth) {
+			if (typeof authcode !== 'string' || authcode.length === 0 || !constantTimeEqual(authcode, storedAuth)) {
+				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+			}
+		} else if (this.db.maxMtime(token) > 0 || Boolean((wiki as Wiki).salt)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+
+		const validatedPlugins = this.#validateUserPlugins(plugins);
+		if (!validatedPlugins) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+
+		const canonicalJson = JSON.stringify(validatedPlugins);
+		const utf = utfenc.encode(canonicalJson);
+		const pluginsSha1 = new Uint8Array(await crypto.subtle.digest('SHA-1', utf));
+		const pluginsBr = await this.#compressBrotliAsync(utf);
+		const nowMs = Date.now();
+
+		this.db.transaction(() => {
+			this.db.setWikiPlugins({
+				token,
+				plugins_br: pluginsBr,
+				plugins_sha1: pluginsSha1,
+				count: validatedPlugins.length,
+				rawsize: utf.length,
+				updated_at: nowMs,
+			});
+			this.db.dissociateFiles(token);
+		});
+
+		const resolved = await this.#resolveWikiAppHtml(token);
+		const [_, etag] = resolved ? processEtag(resolved.etag, headers ?? new Headers()) : [null, null];
+
+		if (typeof browserToken === 'string') notifyMonitors(token, browserToken);
+		this.sseBroker.notify(token, extractOrigin(headers, browserToken));
+		return Response.json(
+			{
+				urlprefix: token.slice(0, token.length / 2) + '/',
+				etag,
+				pluginCount: validatedPlugins.length,
+			},
+			{
+				headers: this.corsHeaders(),
+				status: 200,
+			},
+		);
 	}
 	@getWiki('EAUTH')
 	async handleUploadApp(
@@ -2259,7 +2558,13 @@ export class TiddlyPWASyncApp {
 			});
 			return new Response(req.method === 'HEAD' ? null : manifestBytes, { headers });
 		}
-		let file = this.db.getWikiFile(halftoken, filename);
+		let file = this.db.getExactWikiFile(wiki.token, filename);
+		if (!file && filename === 'app.html') {
+			const pluginsRow = this.db.getWikiPlugins(wiki.token);
+			if (pluginsRow && pluginsRow.count > 0) {
+				file = (await this.#composeAppHtml(pluginsRow)) ?? undefined;
+			}
+		}
 		if (!file) {
 			const defaultFile = this.defaultAppFiles.get(filename);
 			if (defaultFile) {
@@ -2534,6 +2839,7 @@ export class TiddlyPWASyncApp {
 			if (data.op === 'update_key_envelope') return this.handleUpdateKeyEnvelope(data, req.headers);
 			if (data.op === 'monitor_ticket') return this.handleMonitorTicket(data, req.headers);
 			if (data.op === 'uploadapp') return await this.handleUploadApp(data, req.headers);
+			if (data.op === 'uploadplugins') return await this.handleUploadPlugins(data, req.headers);
 			if (data.op === 'push_info') return await this.handlePushInfo(data, req.headers);
 			if (data.op === 'push_subscribe') return await this.handlePushSubscribe(data, req.headers);
 			if (data.op === 'push_unsubscribe') return this.handlePushUnsubscribe(data, req.headers);

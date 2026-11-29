@@ -156,11 +156,11 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 		raw.close();
 	}
 
-	// 2. Open with SQLiteDatastore -> triggers in-place v6 -> v7 migration
+	// 2. Open with SQLiteDatastore -> triggers in-place v6 -> v8 migration
 	const ds = new SQLiteDatastore(dbPath);
 	try {
 		const ver = ds.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(ver, 7);
+		assertEquals(ver, 8);
 
 		// Existing wiki preserved with require_device_auth = 1 default
 		const wiki = ds.getWiki(token);

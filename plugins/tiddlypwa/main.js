@@ -103,7 +103,19 @@ Formatted with `deno fmt`.
 		EPROTO: 'Protocol incompatibility',
 		ETIMESYNC: 'The current time is too different between the server and the device',
 		EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
+		EFORBIDDEN:
+			'Plugin or app uploads are disabled on this server (check ALLOW_PLUGIN_UPLOAD / ALLOW_CUSTOM_APP_UPLOAD)',
+		ETOOLARGE: 'Upload rejected: payload exceeds the server size limit (ETOOLARGE)',
 	};
+
+	const PROTECTED_APP_PLUGIN_TITLES = new Set([
+		'$:/core',
+		'$:/plugins/mblackman/tiddlypwa',
+		'$:/plugins/mblackman/web-app-manifest',
+		'$:/plugins/valpackett/tiddlypwa',
+		'$:/plugins/valpackett/web-app-manifest',
+		'$:/library/sjcl.js',
+	]);
 
 	const utfenc = new TextEncoder('utf-8');
 	const { b64enc, b64encSync, b64urlEnc, b64dec, encodeData, encodeBinaryBytes, decodeData, decodeDataToBytes } =
@@ -7013,6 +7025,39 @@ Formatted with `deno fmt`.
 			});
 		}
 
+		collectUserPluginTiddlers() {
+			const plugins = [];
+			const titles = typeof this.wiki.allTitles === 'function' ? this.wiki.allTitles() : [];
+			for (const title of titles) {
+				if (!title || title.startsWith('$:/temp/') || PROTECTED_APP_PLUGIN_TITLES.has(title)) continue;
+				const tiddler = this.wiki.getTiddler(title);
+				if (!tiddler || !tiddler.fields || tiddler.fields['draft.of']) continue;
+				const fields = tiddler.fields;
+				const isJsonPlugin = fields.type === 'application/json' &&
+					fields['plugin-type'] &&
+					fields['plugin-type'] !== 'import' &&
+					fields['plugin-type'] !== 'info';
+				const isJsModule = fields.type === 'application/javascript' &&
+					title.startsWith('$:/') &&
+					(
+						(fields['module-type'] && fields['module-type'] !== 'pwa-watcher') ||
+						fields.library === 'yes'
+					);
+				const isParserRule = title.startsWith('$:/config/WikiParserRules/');
+				if (!isJsonPlugin && !isJsModule && !isParserRule) continue;
+				const serialized = {};
+				for (const key of Object.keys(fields)) {
+					if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+					const val = fields[key];
+					if (val === undefined || val === null) continue;
+					serialized[key] = typeof tiddler.getFieldString === 'function' ? tiddler.getFieldString(key) : String(val);
+				}
+				plugins.push(serialized);
+			}
+			plugins.sort((a, b) => String(a.title).localeCompare(String(b.title)));
+			return plugins;
+		}
+
 		async uploadAppWiki(variables = {}) {
 			if (!this.wiki.getTiddler('$:/core') || !this.wiki.getTiddler('$:/plugins/mblackman/tiddlypwa')) {
 				this.logger.alert(
@@ -7023,7 +7068,7 @@ Formatted with `deno fmt`.
 			this.wiki.addTiddler({ title: '$:/status/TiddlyPWAUploadResult', text: 'Upload in progress.' });
 			this.wiki.addTiddler({ title: '$:/status/TiddlyPWAUploading', text: 'yes' });
 			// Unpack any newly imported, updated, or deleted plugins so their shadow tiddlers (such as sw.js and app-filter)
-			// are up to date before rendering the app wiki and service worker.
+			// are up to date before rendering or collecting plugins.
 			try {
 				const prevPlugins = this.wiki.unregisterPluginTiddlers(null);
 				this.wiki.readPluginInfo(Array.from(new Set([...prevPlugins, ...this.wiki.allTitles()])));
@@ -7032,16 +7077,24 @@ Formatted with `deno fmt`.
 			} catch (e) {
 				console.warn('Failed to unpack plugin tiddlers before app wiki render:', e);
 			}
-			const effectiveVars = {
-				...variables,
-				publishFilter: variables.publishFilter || this.wiki.getTiddlerText('$:/plugins/mblackman/tiddlypwa/app-filter'),
+			const userPlugins = this.collectUserPluginTiddlers();
+			let cachedLegacyPayload = null;
+			const getLegacyAppPayload = () => {
+				if (cachedLegacyPayload) return cachedLegacyPayload;
+				const effectiveVars = {
+					...variables,
+					publishFilter: variables.publishFilter ||
+						this.wiki.getTiddlerText('$:/plugins/mblackman/tiddlypwa/app-filter'),
+				};
+				const apphtml = $tw.wiki.renderTiddler(
+					'text/plain',
+					$tw.wiki.getTiddlerText('$:/config/SaveWikiButton/Template', '$:/core/save/all'),
+					{ variables: effectiveVars },
+				);
+				const swjs = $tw.wiki.renderTiddler('text/plain', '$:/plugins/mblackman/tiddlypwa/sw.js', {});
+				cachedLegacyPayload = { apphtml, swjs };
+				return cachedLegacyPayload;
 			};
-			const apphtml = $tw.wiki.renderTiddler(
-				'text/plain',
-				$tw.wiki.getTiddlerText('$:/config/SaveWikiButton/Template', '$:/core/save/all'),
-				{ variables: effectiveVars },
-			);
-			const swjs = $tw.wiki.renderTiddler('text/plain', '$:/plugins/mblackman/tiddlypwa/sw.js', {});
 			try {
 				const servers = (variables.uploadUrl && variables.uploadToken)
 					? [{ url: variables.uploadUrl, token: variables.uploadToken }]
@@ -7053,48 +7106,82 @@ Formatted with `deno fmt`.
 					if (this.mackey) {
 						await this.ensureDeviceRegistered(server);
 					}
-					const resp = await fetch(url, {
-						method: 'POST',
-						headers: {
-							'Content-Type': 'application/json',
-							...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
-							...(this.mackey ? this.getDeviceAuthHeaders() : {}),
-						},
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'uploadapp',
-							token,
-							authcode: this.mackey && await b64enc(await this.titlehash(token)),
-							browserToken: this.browserToken,
-							files: {
-								'app.html': {
-									body: apphtml,
-									ctype: 'text/html;charset=utf-8',
-								},
-								'sw.js': {
-									body: swjs,
-									ctype: 'application/javascript',
-								},
+					const postOp = async (op, extraBody) =>
+						await fetch(url, {
+							method: 'POST',
+							headers: {
+								'Content-Type': 'application/json',
+								...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+								...(this.mackey ? this.getDeviceAuthHeaders() : {}),
 							},
-						}),
-					});
-					return [url, resp];
+							body: JSON.stringify({
+								tiddlypwa: 1,
+								op,
+								token,
+								authcode: this.mackey && await b64enc(await this.titlehash(token)),
+								browserToken: this.browserToken,
+								...extraBody,
+							}),
+						});
+					if (variables.forceFullAppUpload === 'yes') {
+						const legacy = getLegacyAppPayload();
+						const resp = await postOp('uploadapp', {
+							files: {
+								'app.html': { body: legacy.apphtml, ctype: 'text/html;charset=utf-8' },
+								'sw.js': { body: legacy.swjs, ctype: 'application/javascript' },
+							},
+						});
+						return [url, resp, true];
+					}
+					let resp = await postOp('uploadplugins', { plugins: userPlugins });
+					let usedLegacy = false;
+					if (!resp.ok && resp.status === 400) {
+						let errCode = '';
+						try {
+							const parsed = await resp.clone().json();
+							errCode = parsed?.error || '';
+						} catch (_e) {
+							errCode = '';
+						}
+						if (errCode === 'EPROTO') {
+							const legacy = getLegacyAppPayload();
+							resp = await postOp('uploadapp', {
+								files: {
+									'app.html': { body: legacy.apphtml, ctype: 'text/html;charset=utf-8' },
+									'sw.js': { body: legacy.swjs, ctype: 'application/javascript' },
+								},
+							});
+							usedLegacy = true;
+						}
+					}
+					return [url, resp, usedLegacy];
 				}));
 				const urls = [];
+				const errorLines = [];
+				let uploadedAny = false;
+				let failedAny = false;
 				let uploadedCurrent = false;
-				for (const [url, resp] of resps) {
+				for (const [url, resp, usedLegacy] of resps) {
 					if (!resp.ok) {
+						failedAny = true;
+						let msg = `Server returned error ${resp.status}`;
 						try {
 							const { error } = await resp.json();
 							if (error === 'EDEVICEREVOKED') {
 								this.handleDeviceRevoked();
 							}
-							urls.push(`${url}: ${knownErrors[error] || error}`);
+							if (error) {
+								msg = knownErrors[error] || error;
+							}
 						} catch (_e) {
-							urls.push(`${url}: Server returned error ${resp.status}`);
+							// non-JSON error body
 						}
+						const line = `${url}: ${msg}`;
+						urls.push(line);
+						errorLines.push(line);
 						continue;
 					}
+					uploadedAny = true;
 					const respData = await resp.json();
 					const rawPrefix = typeof respData.urlprefix === 'string' ? respData.urlprefix : '';
 					const cleanPrefix = rawPrefix.replace(/^\/+|\/+$/g, '');
@@ -7109,45 +7196,76 @@ Formatted with `deno fmt`.
 					);
 					if (isCurrent) {
 						uploadedCurrent = true;
-						// This makes sure we instantly reload into the new version!
-						// The ServiceWorker will refetch from the server in the background again,
-						// so this should not cause any trouble. E.g. a concurrent update that
-						// happened in between upload and refresh would arrive as a new refresh prompt.
-						// The ETag is generated using Base64URL to match the reference server (assuming Brotli is working).
-						// If the ETag is different, sync will notice the mismatch and request the worker to reload.
-						try {
-							const etag = typeof respData.etag === 'string' && respData.etag
-								? respData.etag
-								: `"${await b64urlEnc(await crypto.subtle.digest('SHA-1', utfenc.encode(apphtml)))}-b"`;
-							const makeResp = () =>
-								new Response(apphtml, {
-									headers: {
-										'content-type': 'text/html;charset=utf-8',
-										etag,
-									},
-								});
-							const cache = await caches.open(this.getScopedCacheName());
-							const curPageUrl = new URL(location.pathname, location.origin).href;
-							let matchedCurrentPage = false;
-							for (const req of await cache.keys()) {
-								if (isCurrentUrl(req.url)) {
-									await cache.put(req, makeResp());
-									if (req.url === curPageUrl) matchedCurrentPage = true;
+						if (typeof caches !== 'undefined') {
+							try {
+								const cache = await caches.open(this.getScopedCacheName());
+								const curPageUrl = new URL(location.pathname, location.origin).href;
+								if (usedLegacy) {
+									const apphtml = getLegacyAppPayload().apphtml;
+									const etag = typeof respData.etag === 'string' && respData.etag
+										? respData.etag
+										: `"${await b64urlEnc(await crypto.subtle.digest('SHA-1', utfenc.encode(apphtml)))}-b"`;
+									const makeResp = () =>
+										new Response(apphtml, {
+											headers: {
+												'content-type': 'text/html;charset=utf-8',
+												etag,
+											},
+										});
+									let matchedCurrentPage = false;
+									for (const req of await cache.keys()) {
+										if (isCurrentUrl(req.url)) {
+											await cache.put(req, makeResp());
+											if (req.url === curPageUrl) matchedCurrentPage = true;
+										}
+									}
+									if (!matchedCurrentPage) {
+										await cache.put(curPageUrl, makeResp());
+									}
+									if (href !== curPageUrl && !isCurrentUrl(href)) {
+										await cache.put(href, makeResp());
+									}
+								} else {
+									let refreshedResp = null;
+									try {
+										const fresh = await fetch(curPageUrl, { cache: 'reload' });
+										if (fresh.ok) {
+											refreshedResp = fresh;
+										}
+									} catch (_fetchErr) {
+										refreshedResp = null;
+									}
+									for (const req of await cache.keys()) {
+										if (isCurrentUrl(req.url)) {
+											if (refreshedResp) {
+												await cache.put(req, refreshedResp.clone());
+											} else {
+												await cache.delete(req);
+											}
+										}
+									}
+									if (refreshedResp) {
+										await cache.put(curPageUrl, refreshedResp.clone());
+										if (href !== curPageUrl && !isCurrentUrl(href)) {
+											await cache.put(href, refreshedResp.clone());
+										}
+									}
 								}
+							} catch (e) {
+								this.logger.alert('Failed to update local cache!');
+								console.error(e);
 							}
-							if (!matchedCurrentPage) {
-								await cache.put(curPageUrl, makeResp());
-							}
-							if (href !== curPageUrl && !isCurrentUrl(href)) {
-								await cache.put(href, makeResp());
-							}
-						} catch (e) {
-							this.logger.alert('Failed to update local cache!');
-							console.error(e);
 						}
 					}
 				}
-				this.wiki.addTiddler({ title: '$:/status/TiddlyPWAUploadResult', text: 'Uploaded:\n\n* ' + urls.join('\n* ') });
+				const heading = failedAny ? (uploadedAny ? 'Upload finished with errors:' : 'Upload failed:') : 'Uploaded:';
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWAUploadResult',
+					text: `${heading}\n\n* ` + urls.join('\n* '),
+				});
+				if (failedAny) {
+					this.logger.alert(`${heading}\n${errorLines.join('\n')}`);
+				}
 				if (uploadedCurrent) {
 					this.appWikiDirty = false;
 					$tw.syncer?.updateDirtyStatus?.();
@@ -7158,6 +7276,7 @@ Formatted with `deno fmt`.
 				}
 			} catch (e) {
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWAUploadResult', text: 'Upload error: ' + e });
+				this.logger.alert('Upload error: ' + e);
 				console.error(e);
 			} finally {
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWAUploading', text: 'no' });

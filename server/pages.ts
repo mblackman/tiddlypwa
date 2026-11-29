@@ -119,7 +119,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						const { wikis } = await resp.json();
 						const wikirows = document.getElementById('wikirows');
 						wikirows.replaceChildren();
-						for (const { token, note, salt, tidsize, appsize } of wikis) {
+						for (const { token, note, salt, tidsize, appsize, pluginCount = 0, pluginSize = 0 } of wikis) {
 							const tr = document.createElement('tr');
 							const noteTd = document.createElement('td');
 							noteTd.innerText = note ?? '-';
@@ -148,6 +148,8 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							appsizeA.rel = 'noopener noreferrer';
 							if (appsize > 0) {
 								appsizeA.innerText = formatBytes(appsize) + ' (custom)';
+							} else if (pluginCount > 0) {
+								appsizeA.innerText = defaultAppLabel + ' + ' + pluginCount + (pluginCount === 1 ? ' plugin' : ' plugins') + ' (' + formatBytes(pluginSize) + ')';
 							} else {
 								appsizeA.innerText = defaultAppLabel;
 							}
@@ -174,11 +176,11 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 								serverReq({ op: 'delete', token }).then(() => document.getElementById('refresh').click());
 							};
 							btnsTd.appendChild(btnDel);
-							if (appsize > 0) {
+							if (appsize > 0 || pluginCount > 0) {
 								const btnReset = document.createElement('button');
 								btnReset.innerText = 'Reset App';
 								btnReset.onclick = () => {
-									if (!confirm('Reset wiki app to server default? Custom app files will be removed.')) return;
+									if (!confirm('Reset wiki app to server default? Custom app files and uploaded plugins will be removed.')) return;
 									serverReq({ op: 'resetapp', token }).then(() => document.getElementById('refresh').click());
 								};
 								btnsTd.appendChild(btnReset);

@@ -15,6 +15,22 @@ export type UpdateKeyEnvelopeResult =
 	| { ok: true; version: number }
 	| { ok: false; conflict: true; currentEnvelope: string | null; currentVersion: number };
 
+export type File = {
+	etag: Uint8Array;
+	rawsize: number;
+	ctype: string;
+	body: Uint8Array;
+};
+
+export type WikiPluginsRow = {
+	token: string;
+	plugins_br: Uint8Array;
+	plugins_sha1: Uint8Array;
+	count: number;
+	rawsize: number;
+	updated_at: number;
+};
+
 export type WikiSummary = {
 	token: string;
 	hasAuthcode: boolean;
@@ -23,13 +39,8 @@ export type WikiSummary = {
 	watcher_pubkey?: string;
 	tidsize: number;
 	appsize: number;
-};
-
-export type File = {
-	etag: Uint8Array;
-	rawsize: number;
-	ctype: string;
-	body: Uint8Array;
+	pluginCount: number;
+	pluginSize: number;
 };
 
 export type Tiddler = {
@@ -155,6 +166,11 @@ export interface Datastore {
 	dissociateAllFiles(): void;
 	getWikiFile(halftoken: string, name: string): File | undefined;
 	getExactWikiFile(token: string, name: string): File | undefined;
+	getWikiPlugins(token: string): WikiPluginsRow | undefined;
+	getWikiPluginsByHalftoken(halftoken: string): WikiPluginsRow | undefined;
+	setWikiPlugins(row: WikiPluginsRow): void;
+	deleteWikiPlugins(token: string): void;
+	deleteAllWikiPlugins(): void;
 	getTiddler(token: string, thash: Uint8Array): Tiddler | undefined;
 	getNextMtime(token: string): number;
 	maxMtime(token: string): number;

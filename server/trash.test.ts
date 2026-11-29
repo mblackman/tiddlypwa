@@ -12,11 +12,11 @@ function makeBytes(len: number, seed = 1): Uint8Array {
 	return out;
 }
 
-Deno.test('SQLite schema user_version is 7 (includes Wave 4 device registry and sharing)', () => {
+Deno.test('SQLite schema user_version is 8 (includes wiki_plugins, device registry, and sharing)', () => {
 	const db = new SQLiteDatastore();
 	try {
 		const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(ver, 7);
+		assertEquals(ver, 8);
 	} finally {
 		db.close();
 	}

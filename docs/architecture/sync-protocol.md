@@ -175,7 +175,31 @@ The response includes `x-server-time` (ISO 8601, exposed via `Access-Control-Exp
 
 ---
 
-### 3.3 `op: "uploadapp"` (Custom App HTML & Service Worker Upload)
+### 3.3 `op: "uploadplugins"` (Server-Side Plugin Composition)
+
+Enabled by default (`ALLOW_PLUGIN_UPLOAD=true`; set `ALLOW_PLUGIN_UPLOAD=false` to lock down with `403 { "error": "EFORBIDDEN" }`). Allows an authenticated wiki device to upload user-installed TiddlyWiki plugins, themes, languages, JS modules, or parser rules without replacing the entire `app.html` / `sw.js` bundle:
+
+```typescript
+interface UploadPluginsRequest {
+	tiddlypwa: 1;
+	op: 'uploadplugins';
+	token: string;
+	authcode: string;
+	browserToken?: string;
+	plugins: Array<Record<string, string>>;
+}
+```
+
+- **Validation & Protection**: Requires valid `authcode` and active device credentials (`X-TiddlyPWA-Device-Id` / `X-TiddlyPWA-Device-Secret`). Rejects protected core/built-in titles (`$:/core`, `$:/plugins/mblackman/*`, `$:/plugins/valpackett/*`, `$:/library/sjcl.js`), drafts, `$:/temp/*`, malformed JSON plugins, >100 items, >10 MiB per plugin, or >25 MiB total. Unmodified stock tiddlers matching `server/default_app/app.html` are deduplicated so they keep receiving server updates.
+- **Storage & Composition**: Compresses canonical plugin JSON with Brotli in `wiki_plugins`, clears any legacy `wikifiles` override for the wiki, and dynamically injects the stored plugins into the latest `server/default_app/app.html` (cached in an in-memory LRU cache keyed by `(defaultAppEtag, pluginsSha1)`).
+- **Response**:
+  ```json
+  { "urlprefix": "a1b2c3d4e5f6g7h8i9j0k/", "etag": "\"...-b\"", "pluginCount": 1 }
+  ```
+
+---
+
+### 3.4 `op: "uploadapp"` (Custom App HTML & Service Worker Upload)
 
 > [!IMPORTANT]
 > **Locked Down by Default**: `op: "uploadapp"` returns HTTP `403 { "error": "EFORBIDDEN" }` unless the server is started with `ALLOW_CUSTOM_APP_UPLOAD=true`. Most deployments should rely on the server's pre-compressed default build (`server/default_app/`).
@@ -209,7 +233,7 @@ interface UploadAppRequest {
 
 ---
 
-### 3.4 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`)
+### 3.5 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`)
 
 Administrative operations require `atoken`, which is verified inside a zero-permission Deno Worker (`server/argon_worker.ts`) against `ADMIN_PASSWORD_HASH` and `ADMIN_PASSWORD_SALT`.
 

@@ -414,3 +414,212 @@ Deno.test('Wave 2: ArgonWorker lifecycle (prewarm, hashOnce immediate terminate,
 	assert(mainSource.includes('syncWakeLockPin'));
 	assert(mainSource.includes('syncAppBadge'));
 });
+
+Deno.test('uploadAppWiki uses op:uploadplugins, handles EFORBIDDEN/ETOOLARGE cleanly, and falls back to uploadapp on EPROTO', async () => {
+	const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
+	const encMod: { exports: Record<string, unknown> } = { exports: {} };
+	new Function('$tw', 'module', encodingSource)({ browser: true }, encMod);
+
+	const tiddlers = new Map<
+		string,
+		{ title: string; fields: Record<string, unknown>; getFieldString?: (k: string) => string }
+	>();
+	const makeTid = (fields: Record<string, unknown>) => ({
+		title: String(fields.title),
+		fields,
+		getFieldString: (k: string) => String(fields[k] ?? ''),
+	});
+	tiddlers.set(
+		'$:/core',
+		makeTid({ title: '$:/core', type: 'application/json', 'plugin-type': 'plugin', text: '{"tiddlers":{}}' }),
+	);
+	tiddlers.set(
+		'$:/plugins/mblackman/tiddlypwa',
+		makeTid({
+			title: '$:/plugins/mblackman/tiddlypwa',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			text: '{"tiddlers":{}}',
+		}),
+	);
+	tiddlers.set(
+		'$:/plugins/tiddlywiki/highlight',
+		makeTid({
+			title: '$:/plugins/tiddlywiki/highlight',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			version: '5.4.1',
+			text: '{"tiddlers":{"$:/plugins/tiddlywiki/highlight/readme":{"text":"hi"}}}',
+		}),
+	);
+	tiddlers.set(
+		'$:/plugins/tiddlywiki/markdown/draft',
+		makeTid({
+			title: '$:/plugins/tiddlywiki/markdown/draft',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			'draft.of': '$:/plugins/tiddlywiki/markdown',
+			text: '{"tiddlers":{}}',
+		}),
+	);
+	tiddlers.set(
+		'$:/temp/info-plugin',
+		makeTid({
+			title: '$:/temp/info-plugin',
+			type: 'application/json',
+			'plugin-type': 'info',
+			text: '{"tiddlers":{}}',
+		}),
+	);
+	tiddlers.set('MyNote', makeTid({ title: 'MyNote', text: 'Normal tiddler' }));
+
+	const alerts: string[] = [];
+	const wiki = {
+		getTiddler: (title: string) => tiddlers.get(title) ?? null,
+		getTiddlerText: (_title: string, def = '') => def,
+		addTiddler: (t: { title: string; text?: string }) => {
+			tiddlers.set(t.title, makeTid(t as unknown as Record<string, unknown>));
+		},
+		renderTiddler: (_type: string, title: string) => (title.endsWith('sw.js') ? '// sw' : '<html>app</html>'),
+		unregisterPluginTiddlers: () => [],
+		readPluginInfo: () => {},
+		registerPluginTiddlers: () => {},
+		unpackPluginTiddlers: () => {},
+		allTitles: () => [...tiddlers.keys()],
+		getTiddlers: () => [...tiddlers.keys()],
+		addEventListener: () => {},
+	};
+	const $tw = {
+		browser: true,
+		wiki,
+		utils: {
+			Logger: class {
+				log() {}
+				alert(msg: string) {
+					alerts.push(msg);
+				}
+			},
+			domMaker: () => ({}),
+		},
+		hooks: { invokeHook: () => {} },
+		rootWidget: { addEventListener: () => {} },
+		syncer: { updateDirtyStatus: () => {} },
+	};
+	const _location = {
+		origin: 'https://tw.lab.hole',
+		pathname: '/half/app.html',
+		href: 'https://tw.lab.hole/half/app.html',
+		toString: () => 'https://tw.lab.hole/half/app.html',
+	};
+	const _document = {
+		location: _location,
+		addEventListener: () => {},
+	};
+	const _window = {
+		addEventListener: () => {},
+		setTimeout,
+		clearTimeout,
+	};
+
+	const mainMod: { exports: { adaptorClass?: new (opts: { wiki: unknown }) => Record<string, unknown> } } = {
+		exports: {},
+	};
+	const recordedRequests: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+	let fetchHandler: (url: string, init?: RequestInit) => Response = () =>
+		new Response(JSON.stringify({ urlprefix: 'other/' }), { status: 200 });
+
+	const mockFetch = (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		let parsedBody: Record<string, unknown> | null = null;
+		if (typeof init?.body === 'string') {
+			parsedBody = JSON.parse(init.body) as Record<string, unknown>;
+		}
+		recordedRequests.push({ url, body: parsedBody });
+		return Promise.resolve(fetchHandler(url, init));
+	};
+
+	new Function(
+		'$tw',
+		'require',
+		'document',
+		'window',
+		'navigator',
+		'location',
+		'fetch',
+		'indexedDB',
+		'exports',
+		mainSource,
+	)(
+		$tw,
+		(id: string) => {
+			if (id.endsWith('/encoding.js')) return encMod.exports;
+			if (id.endsWith('/argon2ian.js')) return { ArgonWorker: class {} };
+			if (id.endsWith('/bootstrap.js')) return { BootstrapModal: class {} };
+			return {};
+		},
+		_document,
+		_window,
+		{},
+		_location,
+		mockFetch,
+		{ open: () => ({}) },
+		mainMod.exports,
+	);
+
+	const adaptor = new mainMod.exports.adaptorClass!({ wiki }) as {
+		collectUserPluginTiddlers: () => Array<Record<string, string>>;
+		uploadAppWiki: (vars?: Record<string, string>) => Promise<void>;
+	};
+
+	// collectUserPluginTiddlers excludes protected core/tiddlypwa, drafts, temp, and normal tiddlers
+	const collected = adaptor.collectUserPluginTiddlers();
+	assertEquals(collected.map((p) => p.title), ['$:/plugins/tiddlywiki/highlight']);
+
+	// 1. 403 EFORBIDDEN surfaces "Upload failed:" + alert + actionable hint
+	alerts.length = 0;
+	recordedRequests.length = 0;
+	fetchHandler = () => new Response(JSON.stringify({ error: 'EFORBIDDEN' }), { status: 403 });
+	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
+	assertEquals(recordedRequests.length, 1);
+	assertEquals(recordedRequests[0].body?.op, 'uploadplugins');
+	const forbiddenText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
+	assert(forbiddenText.startsWith('Upload failed:'), `Expected Upload failed heading, got: ${forbiddenText}`);
+	assert(forbiddenText.includes('ALLOW_PLUGIN_UPLOAD'), `Expected ALLOW_PLUGIN_UPLOAD hint, got: ${forbiddenText}`);
+	assertEquals(alerts.length, 1);
+	assertEquals(tiddlers.get('$:/status/TiddlyPWAUploading')?.fields.text, 'no');
+
+	// 2. 413 ETOOLARGE surfaces "Upload failed:" + size limit hint
+	alerts.length = 0;
+	fetchHandler = () => new Response(JSON.stringify({ error: 'ETOOLARGE' }), { status: 413 });
+	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
+	const tooLargeText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
+	assert(tooLargeText.startsWith('Upload failed:'));
+	assert(tooLargeText.includes('size limit'));
+	assertEquals(alerts.length, 1);
+
+	// 3. 200 OK from uploadplugins reports Uploaded: and does not call uploadapp
+	alerts.length = 0;
+	recordedRequests.length = 0;
+	fetchHandler = () => new Response(JSON.stringify({ urlprefix: 'other/', pluginCount: 1 }), { status: 200 });
+	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
+	assertEquals(recordedRequests.length, 1);
+	assertEquals(recordedRequests[0].body?.op, 'uploadplugins');
+	const okText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
+	assert(okText.startsWith('Uploaded:'));
+	assert(okText.includes('https://tw.lab.hole/other/app.html'));
+	assertEquals(alerts.length, 0);
+
+	// 4. 400 EPROTO from legacy server falls back to op:uploadapp
+	recordedRequests.length = 0;
+	fetchHandler = (_url, init) => {
+		const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+		if (body.op === 'uploadplugins') {
+			return new Response(JSON.stringify({ error: 'EPROTO' }), { status: 400 });
+		}
+		return new Response(JSON.stringify({ urlprefix: 'other/' }), { status: 200 });
+	};
+	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
+	assertEquals(recordedRequests.map((r) => r.body?.op), ['uploadplugins', 'uploadapp']);
+	const fallbackText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
+	assert(fallbackText.startsWith('Uploaded:'));
+});

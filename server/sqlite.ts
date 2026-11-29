@@ -13,6 +13,7 @@ import {
 	WatcherModuleRow,
 	Wiki,
 	WikiDeviceRow,
+	WikiPluginsRow,
 	WikiSummary,
 } from './data.d.ts';
 
@@ -69,6 +70,8 @@ export class SQLiteDatastore implements Datastore {
 	#wikiPrefixStmt: StatementSync;
 	#wikiFileStmt: StatementSync;
 	#wikiExactFileStmt: StatementSync;
+	#wikiPluginsStmt: StatementSync;
+	#wikiPluginsPrefixStmt: StatementSync;
 	#changedStmt: StatementSync;
 	#changedPageFirstStmt: StatementSync;
 	#changedPageNextStmt: StatementSync;
@@ -112,6 +115,18 @@ export class SQLiteDatastore implements Datastore {
 			SELECT files.etag AS etag, rawsize, ctype, body
 			FROM files, wikifiles
 			WHERE files.etag = wikifiles.etag AND wikifiles.name = :name AND wikifiles.token = :token
+		`);
+		this.#wikiPluginsStmt = this.#prep(sql`
+			SELECT token, plugins_br, plugins_sha1, count, rawsize, updated_at
+			FROM wiki_plugins
+			WHERE token = :token
+		`);
+		this.#wikiPluginsPrefixStmt = this.#prep(sql`
+			SELECT token, plugins_br, plugins_sha1, count, rawsize, updated_at
+			FROM wiki_plugins
+			WHERE token >= :halftoken AND token < :upperBound
+			ORDER BY token ASC
+			LIMIT 1
 		`);
 		this.#changedStmt = this.#prep(sql`
 			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted
@@ -559,6 +574,25 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+		const verAfterV7 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV7 < 8) {
+			this.execute(sql`
+				BEGIN;
+				CREATE TABLE IF NOT EXISTS wiki_plugins (
+					token TEXT PRIMARY KEY NOT NULL,
+					plugins_br BLOB NOT NULL,
+					plugins_sha1 BLOB NOT NULL,
+					count INTEGER NOT NULL,
+					rawsize INTEGER NOT NULL,
+					updated_at INTEGER NOT NULL,
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+				PRAGMA user_version = 8;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -595,6 +629,8 @@ export class SQLiteDatastore implements Datastore {
 				watcher_pubkey?: string;
 				tidsize: number;
 				appsize: number;
+				pluginCount: number;
+				pluginSize: number;
 			}
 		>(sql`
 			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, salt, note, watcher_pubkey, (
@@ -603,8 +639,17 @@ export class SQLiteDatastore implements Datastore {
 				WHERE tiddlers.token = wikis.token
 			) AS tidsize, (
 				SELECT sum(length(body)) FROM files, wikifiles WHERE files.etag = wikifiles.etag AND wikifiles.token = wikis.token
-			) AS appsize FROM wikis
-		`).map((r) => ({ ...r, hasAuthcode: Boolean(r.hasAuthcode) }));
+			) AS appsize, (
+				SELECT count FROM wiki_plugins WHERE wiki_plugins.token = wikis.token
+			) AS pluginCount, (
+				SELECT length(plugins_br) FROM wiki_plugins WHERE wiki_plugins.token = wikis.token
+			) AS pluginSize FROM wikis
+		`).map((r) => ({
+			...r,
+			hasAuthcode: Boolean(r.hasAuthcode),
+			pluginCount: r.pluginCount ?? 0,
+			pluginSize: r.pluginSize ?? 0,
+		}));
 	}
 
 	createWiki(token: string, note?: string) {
@@ -746,6 +791,42 @@ export class SQLiteDatastore implements Datastore {
 	getExactWikiFile(token: string, name: string): File | undefined {
 		const row = this.#wikiExactFileStmt.get({ token, name }) as File | undefined;
 		return row ? { ...row } : undefined;
+	}
+
+	getWikiPlugins(token: string): WikiPluginsRow | undefined {
+		const row = this.#wikiPluginsStmt.get({ token }) as WikiPluginsRow | undefined;
+		return row ? { ...row } : undefined;
+	}
+
+	getWikiPluginsByHalftoken(halftoken: string): WikiPluginsRow | undefined {
+		const upperBound = computePrefixUpperBound(halftoken);
+		if (!upperBound) return undefined;
+		const row = this.#wikiPluginsPrefixStmt.get({ halftoken, upperBound }) as WikiPluginsRow | undefined;
+		return row ? { ...row } : undefined;
+	}
+
+	setWikiPlugins(row: WikiPluginsRow): void {
+		this.query(
+			sql`
+				INSERT INTO wiki_plugins (token, plugins_br, plugins_sha1, count, rawsize, updated_at)
+				VALUES (:token, :plugins_br, :plugins_sha1, :count, :rawsize, :updated_at)
+				ON CONFLICT (token) DO UPDATE SET
+					plugins_br = excluded.plugins_br,
+					plugins_sha1 = excluded.plugins_sha1,
+					count = excluded.count,
+					rawsize = excluded.rawsize,
+					updated_at = excluded.updated_at
+			`,
+			row,
+		);
+	}
+
+	deleteWikiPlugins(token: string): void {
+		this.query(sql`DELETE FROM wiki_plugins WHERE token = :token`, { token });
+	}
+
+	deleteAllWikiPlugins(): void {
+		this.query(sql`DELETE FROM wiki_plugins`);
 	}
 
 	*tiddlersChangedSince(token: string, since: Date) {

@@ -98,15 +98,15 @@ If you are an LLM agent reviewing or modifying this codebase, use the following 
 
 ### Error Codes Catalog
 
-| Code         | HTTP Status                 | Description                                                                            | Client Action                                    |
-| :----------- | :-------------------------- | :------------------------------------------------------------------------------------- | :----------------------------------------------- |
-| `EAUTH`      | `401 Unauthorized`          | Invalid admin token, incorrect sync token, mismatched `authcode`, or bad signature     | Prompt user for credentials; prevent sync        |
-| `EPROTO`     | `400 Bad Request`           | Malformed JSON-RPC payload, missing/invalid fields, query-param SSE creds, or bad `op` | Log error; abort operation                       |
-| `ETIMESYNC`  | `400 Bad Request`           | Client `now` differs from server clock by more than 60,000 ms (60 seconds)             | Alert user to calibrate system clock             |
-| `EFORBIDDEN` | `403 Forbidden`             | Custom app upload (`op: "uploadapp"`) attempted when `ALLOW_CUSTOM_APP_UPLOAD!=true`   | Inform user custom app uploads are disabled      |
-| `EEXIST`     | `404 Not Found`             | Requested wiki token, watcher ID, or app file does not exist                           | Verify server URL and token                      |
-| `ECONFLICT`  | `409 Conflict`              | Stale `expectedVersion` during `op: "update_key_envelope"` concurrent rotation         | Refresh `keyEnvelope` from response and retry    |
-| `ETOOLARGE`  | `413 Payload Too Large`     | Request body exceeds `MAX_BODY_BYTES` (default 64 MiB) or decoded sync > 50 MiB        | Split changes into smaller batches               |
-| `ERATELIMIT` | `429 Too Many Requests`     | Admin auth per-IP/global failure cap, Argon2 worker limit, or SSE connection cap hit   | Respect `Retry-After` header and back off        |
-| `EINTERNAL`  | `500 Internal Server Error` | Unexpected unhandled server error                                                      | Log error; retry with backoff                    |
-| `EBUSY`      | `503 Service Unavailable`   | Transient SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`)                     | Respect `Retry-After: 1` and retry automatically |
+| Code         | HTTP Status                 | Description                                                                                                | Client Action                                    |
+| :----------- | :-------------------------- | :--------------------------------------------------------------------------------------------------------- | :----------------------------------------------- |
+| `EAUTH`      | `401 Unauthorized`          | Invalid admin token, incorrect sync token, mismatched `authcode`, or bad signature                         | Prompt user for credentials; prevent sync        |
+| `EPROTO`     | `400 Bad Request`           | Malformed JSON-RPC payload, missing/invalid fields, query-param SSE creds, or bad `op`                     | Log error; abort operation                       |
+| `ETIMESYNC`  | `400 Bad Request`           | Client `now` differs from server clock by more than 60,000 ms (60 seconds)                                 | Alert user to calibrate system clock             |
+| `EFORBIDDEN` | `403 Forbidden`             | Plugin/app upload attempted when disabled (`ALLOW_PLUGIN_UPLOAD=false` or `ALLOW_CUSTOM_APP_UPLOAD!=true`) | Inform user uploads are disabled on the server   |
+| `EEXIST`     | `404 Not Found`             | Requested wiki token, watcher ID, or app file does not exist                                               | Verify server URL and token                      |
+| `ECONFLICT`  | `409 Conflict`              | Stale `expectedVersion` during `op: "update_key_envelope"` concurrent rotation                             | Refresh `keyEnvelope` from response and retry    |
+| `ETOOLARGE`  | `413 Payload Too Large`     | Request body exceeds `MAX_BODY_BYTES` (default 64 MiB) or decoded sync > 50 MiB                            | Split changes into smaller batches               |
+| `ERATELIMIT` | `429 Too Many Requests`     | Admin auth per-IP/global failure cap, Argon2 worker limit, or SSE connection cap hit                       | Respect `Retry-After` header and back off        |
+| `EINTERNAL`  | `500 Internal Server Error` | Unexpected unhandled server error                                                                          | Log error; retry with backoff                    |
+| `EBUSY`      | `503 Service Unavailable`   | Transient SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`)                                         | Respect `Retry-After: 1` and retry automatically |

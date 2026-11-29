@@ -194,6 +194,7 @@ The container entrypoint multiplexes commands:
 | `BASE_PATH`               | `--basepath`          | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                          |
 | `VAPID_SUBJECT`           | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
 | `SCHEDULER_INTERVAL_MS`   | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
+| `ALLOW_PLUGIN_UPLOAD`     | _(Env only)_          | `true`                                       | Set to `false` to disable `op: "uploadplugins"` (`403 EFORBIDDEN`)                               |
 | `ALLOW_CUSTOM_APP_UPLOAD` | _(Env only)_          | `false`                                      | Set to `true` to enable `op: "uploadapp"`; disabled by default (`403 EFORBIDDEN`)                |
 | `TRUST_PROXY`             | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
 | `MAX_BODY_BYTES`          | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
