@@ -847,7 +847,9 @@ Deno.test('Realtime SSE: rapid remote sync events coalesce into a single pull an
 	};
 
 	adaptor.startRealtimeMonitor();
-	await new Promise((r) => setTimeout(r, 20));
+	for (let i = 0; i < 40 && capturedSse.length === 0; i++) {
+		await new Promise((r) => setTimeout(r, 10));
+	}
 	assertEquals(capturedSse.length, 1);
 	const sseOpts = capturedSse[0].opts;
 
@@ -956,7 +958,9 @@ Deno.test('Security headers: X-Client-Id sent on POST /tid.dly and zero credenti
 
 	// 2. Check SSE URL has /api/events with zero credentials and headers carry auth + X-Client-Id
 	adaptor.startRealtimeMonitor();
-	await new Promise((r) => setTimeout(r, 20));
+	for (let i = 0; i < 40 && capturedSse.length === 0; i++) {
+		await new Promise((r) => setTimeout(r, 10));
+	}
 	assertEquals(capturedSse.length, 1);
 	const sseOpts = capturedSse[0].opts;
 	const parsedSseUrl = new URL(sseOpts.url);

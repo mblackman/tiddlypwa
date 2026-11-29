@@ -2417,14 +2417,6 @@ Formatted with `deno fmt`.
 				this.setRealtimeStatus('disabled', 'revoked (EDEVICEREVOKED)', { broadcast: true });
 				return;
 			}
-			try {
-				await this.ensureDeviceRegistered(server);
-			} catch (_e) {
-				// Registration may fail transiently while offline; fetchFn below retries before connecting
-			}
-			if (this.deviceRevoked || !this.isRealtimeLeader || !this.isRealtimeSyncEnabled()) {
-				return;
-			}
 			const sseUrl = this.buildSseUrl(server);
 			const authcode = this.mackey ? await b64enc(await this.titlehash(server.token)).catch(() => null) : null;
 			const getHeaders = () => {
@@ -2458,8 +2450,14 @@ Formatted with `deno fmt`.
 						try {
 							await this.ensureDeviceRegistered(server);
 						} catch (_e) {
-							// Proceed/let SSE backoff retry if offline or revoked
+							// If revoked, deviceRevoked is set; otherwise let fetch/SSE backoff retry
 						}
+					}
+					if (this.deviceRevoked) {
+						return new Response(JSON.stringify({ error: 'EDEVICEREVOKED' }), {
+							status: 403,
+							headers: { 'content-type': 'application/json' },
+						});
 					}
 					let resp = await fetch(input, init);
 					if (resp.status === 403) {
