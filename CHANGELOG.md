@@ -2,6 +2,23 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.7.0] - 2026-11-28
+
+### Changed
+
+- **Control Panel Settings Redesign (`$:/ControlPanel` -> `Storage and Sync`):**
+  - Consolidated 9 sub-tabs into 6 task-oriented tabs: **Sync**, **Devices**, **Security & Lock**, **Notifications & App**, **Capture & Share**, and **Storage & Trash** (`config-sync`, `config-devices`, `config-crypto`, `config-push`, `config-capture`, `config-storage`).
+  - Folded unresolved conflicts into the top of **Sync** (`openConflictsView()` routes to `config-sync`), device QR pairing into **Devices**, App Icon Badge + Keep Screen Awake into **Notifications & App**, and Trash into **Storage & Trash**.
+  - Replaced internal version/crypto jargon with plain user-first descriptions, conditional attention banners, and native `<details>` progressive disclosure for advanced and destructive settings.
+  - Added responsive light/dark palette-aware card, status pill, form grid, disclosure, and Trash widget styles with `>= 44px` mobile touch targets in `plugins/tiddlypwa/style.css`.
+- **v2 Encryption Default & Streamlined Security Settings:**
+  - Newly initialized wikis (`fresh` / `localonly` / offline) now default to v2 wrapped-key encryption automatically and upload their initial key envelope during first sync.
+  - Hid v1-only fields (Encryption Format, Wiki Salt, upgrade banner, and extra current-passphrase prompt on recovery key creation) when running on v2.
+  - Kept **Remember it** available under `Advanced` for trusted devices with plain copy and a prominent **Forget it** banner when active.
+- **Required Device Registration (Breaking Change for Legacy Sync Clients):**
+  - The sync server now unconditionally requires registered, non-revoked device credentials (`X-TiddlyPWA-Device-Id` / `X-TiddlyPWA-Device-Secret`) for sync, SSE events, push, watcher, share, and key envelope requests, removing the opt-in `device_set_policy` toggle.
+  - Clients automatically register their device (deduplicated per server) before sync, SSE connections, and authenticated RPCs.
+
 ## [0.6.1] - 2026-11-28
 
 ### Fixed
