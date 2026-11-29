@@ -2,6 +2,12 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.6.1] - 2026-11-28
+
+### Fixed
+
+- **Remembered Password Sessions (`deviceMetaKey` & `shareMetaKey`):** Persist and restore `deviceMetaKey` and `shareMetaKey` in IndexedDB remembered sessions, ensure device registration runs before `device_rename`, and show an actionable notice when an older pre-v0.6.0 remembered session needs a one-time passphrase/QR re-unlock to upgrade its session keys.
+
 ## [0.6.0] - 2026-11-28
 
 ### Upgrade Notes (Breaking-Free from v0.5.x / v0.6.x)
