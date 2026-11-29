@@ -1,0 +1,16 @@
+title: $:/plugins/mblackman/tiddlypwa/share-button
+tags: $:/tags/ViewToolbar
+caption: {{$:/core/images/link}} Share Encrypted Link
+description: Share a read-only zero-knowledge encrypted link to this tiddler
+
+\whitespace trim
+<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
+<$button message="tiddlypwa-open-share-dialog" param=<<currentTiddler>> tooltip="Share Encrypted Link" aria-label="Share Encrypted Link" class=<<tv-config-toolbar-class>>>
+<$list filter="[<tv-config-toolbar-icons>match[yes]]">
+{{$:/core/images/link}}
+</$list>
+<$list filter="[<tv-config-toolbar-text>match[yes]]">
+<span class="tc-btn-text"><$text text="Share Encrypted Link"/></span>
+</$list>
+</$button>
+</$reveal>

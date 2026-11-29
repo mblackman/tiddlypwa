@@ -8,6 +8,7 @@ export type Wiki = {
 	last_mtime?: number;
 	key_envelope?: string | null;
 	key_envelope_version?: number;
+	require_device_auth?: number;
 };
 
 export type UpdateKeyEnvelopeResult =
@@ -40,6 +41,7 @@ export type Tiddler = {
 	mtime: Date;
 	deleted: boolean;
 	baseMtime?: Date | null;
+	retainPayload?: boolean;
 };
 
 export type PushSubscriptionRow = {
@@ -82,6 +84,47 @@ export type ScheduledNotificationRow = {
 	target_endpoint?: string | null;
 	created_at: number;
 };
+
+export type WikiDeviceRow = {
+	token: string;
+	device_id: string;
+	device_secret_hash: string;
+	enc_meta_iv?: Uint8Array | null;
+	enc_meta_ct?: Uint8Array | null;
+	push_endpoint?: string | null;
+	created_at: number;
+	last_seen_at: number;
+	revoked_at?: number | null;
+};
+
+export type SharedTiddlerRow = {
+	share_id: string;
+	token: string;
+	iv: Uint8Array;
+	ct: Uint8Array;
+	meta_iv?: Uint8Array | null;
+	meta_ct?: Uint8Array | null;
+	created_at: number;
+	expires_at: number;
+	max_views?: number | null;
+	views_used: number;
+	revoked_at?: number | null;
+	size_bytes: number;
+};
+
+export type SharedTiddlerMeta = Omit<SharedTiddlerRow, 'iv' | 'ct'>;
+
+export type ConsumeShareResult =
+	| {
+		ok: true;
+		share: SharedTiddlerRow;
+		remainingViews: number | null;
+		burned: boolean;
+	}
+	| {
+		ok: false;
+		reason: 'not_found' | 'expired' | 'revoked' | 'exhausted';
+	};
 
 export interface Datastore {
 	transaction(f: () => void): void;
@@ -128,6 +171,7 @@ export interface Datastore {
 	upsertTiddler(token: string, tiddler: Tiddler, writeMtimeMs?: number): { success: boolean; conflict?: boolean };
 	getTombstoneHorizon(): number;
 	getWikiTombstoneHorizon(token: string): number;
+	stripExpiredTrashPayloads?(cutoffMs?: number): number;
 	pruneTombstones(cutoffMs: number): number;
 	upsertPushSubscription(sub: PushSubscriptionRow): void;
 	enforcePushSubscriptionCap(token: string, maxSubs?: number): void;
@@ -155,4 +199,28 @@ export interface Datastore {
 	runMaintenance(nowMs: number): { prunedPatches: number; prunedFiles: number };
 	listDueScheduledNotifications(nowMs: number): Array<ScheduledNotificationRow>;
 	listScheduledNotifications(token: string): Array<ScheduledNotificationRow>;
+	setWikiRequireDeviceAuth(token: string, requireDeviceAuth: boolean): void;
+	upsertWikiDevice(
+		device: Omit<WikiDeviceRow, 'revoked_at'> & { revoked_at?: number | null },
+		maxDevicesPerWiki?: number,
+	): { ok: boolean; reason?: 'limit' | 'revoked' };
+	getWikiDevice(token: string, deviceId: string): WikiDeviceRow | undefined;
+	listWikiDevices(token: string): Array<WikiDeviceRow>;
+	renameWikiDevice(
+		token: string,
+		deviceId: string,
+		encMetaIv: Uint8Array | null,
+		encMetaCt: Uint8Array | null,
+	): boolean;
+	touchWikiDeviceLastSeen(token: string, deviceId: string, nowMs: number, minIntervalMs?: number): boolean;
+	revokeWikiDevice(token: string, deviceId: string, nowMs: number): { revoked: boolean; pushEndpoint?: string | null };
+	createShare(
+		share: Omit<SharedTiddlerRow, 'views_used' | 'revoked_at' | 'size_bytes'> & { size_bytes?: number },
+		maxActivePerWiki?: number,
+	): { ok: boolean; reason?: 'duplicate' | 'limit' };
+	getShareMeta(shareId: string): SharedTiddlerMeta | undefined;
+	fetchAndConsumeShare(shareId: string, nowMs?: number): ConsumeShareResult;
+	listShares(token: string, nowMs?: number): Array<SharedTiddlerMeta>;
+	revokeShare(token: string, shareId: string, nowMs?: number): boolean;
+	pruneExpiredShares(nowMs?: number): number;
 }

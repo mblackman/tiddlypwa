@@ -1,18 +1,30 @@
 import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
+	ConsumeShareResult,
 	Datastore,
 	File,
 	PendingWatcherPatchRow,
 	PushSubscriptionRow,
 	ScheduledNotificationRow,
+	SharedTiddlerMeta,
+	SharedTiddlerRow,
 	Tiddler,
 	UpdateKeyEnvelopeResult,
 	WatcherModuleRow,
 	Wiki,
+	WikiDeviceRow,
 	WikiSummary,
 } from './data.d.ts';
 
 const sql = String.raw; // For tools/editors
+
+export const TRASH_BINARY_MAX_BYTES = 512 * 1024;
+export const DEFAULT_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_DEVICES_PER_WIKI = 64;
+export const DEFAULT_MAX_SHARES_PER_WIKI = 100;
+export const DEFAULT_DEVICE_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
+export type UpsertTiddlerInput = Tiddler & { retainPayload?: boolean };
 
 function parseTime(x: number) {
 	const time = new Date();
@@ -65,6 +77,8 @@ export class SQLiteDatastore implements Datastore {
 	#insertStmt: StatementSync;
 	#updateWithBaseMtimeStmt: StatementSync;
 	#updateWithMtimeStmt: StatementSync;
+	#updateRetainWithBaseMtimeStmt: StatementSync;
+	#updateRetainWithMtimeStmt: StatementSync;
 
 	constructor(path = ':memory:') {
 		this.#isFileBacked = path !== ':memory:';
@@ -77,10 +91,10 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version, require_device_auth FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version, require_device_auth
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
@@ -149,6 +163,22 @@ export class SQLiteDatastore implements Datastore {
 				sbct = :sbct,
 				mtime = :mtime,
 				deleted = :deleted
+			WHERE token = :token AND thash = :thash AND mtime < :clientMtime
+		`);
+		this.#updateRetainWithBaseMtimeStmt = this.#prep(sql`
+			UPDATE tiddlers SET
+				sbiv = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbiv ELSE NULL END,
+				sbct = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbct ELSE NULL END,
+				mtime = :mtime,
+				deleted = 1
+			WHERE token = :token AND thash = :thash AND mtime <= :baseMtime
+		`);
+		this.#updateRetainWithMtimeStmt = this.#prep(sql`
+			UPDATE tiddlers SET
+				sbiv = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbiv ELSE NULL END,
+				sbct = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbct ELSE NULL END,
+				mtime = :mtime,
+				deleted = 1
 			WHERE token = :token AND thash = :thash AND mtime < :clientMtime
 		`);
 	}
@@ -473,6 +503,62 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		const verAfterV6 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV6 < 7) {
+			const wikiCols = this.query<[number, string]>(sql`PRAGMA table_info(wikis)`).map((r) => r[1]);
+			const addRequireDeviceAuthSql = wikiCols.includes('require_device_auth')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN require_device_auth INTEGER NOT NULL DEFAULT 0;';
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				${addRequireDeviceAuthSql}
+
+				CREATE TABLE IF NOT EXISTS wiki_devices (
+					token TEXT NOT NULL,
+					device_id TEXT NOT NULL,
+					device_secret_hash TEXT NOT NULL,
+					enc_meta_iv BLOB,
+					enc_meta_ct BLOB,
+					push_endpoint TEXT,
+					created_at INTEGER NOT NULL,
+					last_seen_at INTEGER NOT NULL,
+					revoked_at INTEGER,
+					PRIMARY KEY (token, device_id),
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+
+				CREATE INDEX IF NOT EXISTS idx_wiki_devices_token_active
+					ON wiki_devices (token, revoked_at, last_seen_at);
+
+				CREATE TABLE IF NOT EXISTS shared_tiddlers (
+					share_id TEXT PRIMARY KEY NOT NULL,
+					token TEXT NOT NULL,
+					iv BLOB NOT NULL,
+					ct BLOB NOT NULL,
+					meta_iv BLOB,
+					meta_ct BLOB,
+					created_at INTEGER NOT NULL,
+					expires_at INTEGER NOT NULL,
+					max_views INTEGER,
+					views_used INTEGER NOT NULL DEFAULT 0,
+					revoked_at INTEGER,
+					size_bytes INTEGER NOT NULL DEFAULT 0,
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+
+				CREATE INDEX IF NOT EXISTS idx_shared_tiddlers_token
+					ON shared_tiddlers (token, created_at);
+
+				CREATE INDEX IF NOT EXISTS idx_shared_tiddlers_expires
+					ON shared_tiddlers (expires_at);
+
+				PRAGMA user_version = 7;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -610,10 +696,11 @@ export class SQLiteDatastore implements Datastore {
 	clearWikiAuth(token: string): void {
 		this.transaction(() => {
 			this.query(
-				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0 WHERE token = :token`,
+				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 0 WHERE token = :token`,
 				{ token },
 			);
 			this.query(sql`DELETE FROM watcher_modules WHERE token = :token`, { token });
+			this.query(sql`DELETE FROM wiki_devices WHERE token = :token`, { token });
 		});
 	}
 
@@ -734,18 +821,44 @@ export class SQLiteDatastore implements Datastore {
 		return Math.max(Date.now(), maxMtime + 1);
 	}
 
-	upsertTiddler(token: string, tiddler: Tiddler, writeMtimeMs?: number): { success: boolean; conflict?: boolean } {
+	upsertTiddler(
+		token: string,
+		tiddler: UpsertTiddlerInput,
+		writeMtimeMs?: number,
+	): { success: boolean; conflict?: boolean } {
 		const clientMtimeMs = tiddler.mtime.getTime();
 		const finalMtimeMs = writeMtimeMs !== undefined ? writeMtimeMs : clientMtimeMs;
 		const isDeleted = Boolean(tiddler.deleted);
+		const hasSoftDeletePayload = isDeleted && tiddler.ct !== undefined && tiddler.ct !== null;
+		const retainExistingPayload = isDeleted && Boolean(tiddler.retainPayload) && !hasSoftDeletePayload;
+
+		let storedIv: Uint8Array | undefined = tiddler.iv;
+		let storedCt: Uint8Array | undefined = tiddler.ct;
+		let storedSbiv: Uint8Array | undefined = tiddler.sbiv;
+		let storedSbct: Uint8Array | undefined = tiddler.sbct;
+
+		if (isDeleted) {
+			if (hasSoftDeletePayload) {
+				const withinBinaryCap = tiddler.sbct !== undefined &&
+					tiddler.sbct !== null &&
+					tiddler.sbct.byteLength <= TRASH_BINARY_MAX_BYTES;
+				storedSbiv = withinBinaryCap ? tiddler.sbiv : undefined;
+				storedSbct = withinBinaryCap ? tiddler.sbct : undefined;
+			} else {
+				storedIv = undefined;
+				storedCt = undefined;
+				storedSbiv = undefined;
+				storedSbct = undefined;
+			}
+		}
 
 		const params = normalizeParams({
 			token,
 			thash: tiddler.thash,
-			iv: isDeleted ? undefined : tiddler.iv,
-			ct: isDeleted ? undefined : tiddler.ct,
-			sbiv: isDeleted ? undefined : tiddler.sbiv,
-			sbct: isDeleted ? undefined : tiddler.sbct,
+			iv: storedIv,
+			ct: storedCt,
+			sbiv: storedSbiv,
+			sbct: storedSbct,
 			mtime: finalMtimeMs,
 			deleted: isDeleted ? 1 : 0,
 		})!;
@@ -768,21 +881,45 @@ export class SQLiteDatastore implements Datastore {
 			return { success: false, conflict: true };
 		}
 		if (tiddler.baseMtime !== undefined) {
-			this.#changes = Number(
-				this.#updateWithBaseMtimeStmt.run({
-					...params,
-					baseMtime: tiddler.baseMtime.getTime(),
-				}).changes,
-			);
+			if (retainExistingPayload) {
+				this.#changes = Number(
+					this.#updateRetainWithBaseMtimeStmt.run({
+						token,
+						thash: tiddler.thash,
+						mtime: finalMtimeMs,
+						maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
+						baseMtime: tiddler.baseMtime.getTime(),
+					}).changes,
+				);
+			} else {
+				this.#changes = Number(
+					this.#updateWithBaseMtimeStmt.run({
+						...params,
+						baseMtime: tiddler.baseMtime.getTime(),
+					}).changes,
+				);
+			}
 		} else {
 			// Backward compatibility: clamp clientMtime to prevent far-future OCC bypass.
 			const safeClientMtimeMs = Math.min(clientMtimeMs, Date.now() + 60_000);
-			this.#changes = Number(
-				this.#updateWithMtimeStmt.run({
-					...params,
-					clientMtime: safeClientMtimeMs,
-				}).changes,
-			);
+			if (retainExistingPayload) {
+				this.#changes = Number(
+					this.#updateRetainWithMtimeStmt.run({
+						token,
+						thash: tiddler.thash,
+						mtime: finalMtimeMs,
+						maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
+						clientMtime: safeClientMtimeMs,
+					}).changes,
+				);
+			} else {
+				this.#changes = Number(
+					this.#updateWithMtimeStmt.run({
+						...params,
+						clientMtime: safeClientMtimeMs,
+					}).changes,
+				);
+			}
 		}
 
 		if (this.#changes > 0) {
@@ -795,6 +932,21 @@ export class SQLiteDatastore implements Datastore {
 			return { success: true };
 		}
 		return { success: false, conflict: true };
+	}
+
+	stripExpiredTrashPayloads(cutoffMs?: number): number {
+		const effectiveCutoffMs = cutoffMs !== undefined ? cutoffMs : Date.now() - DEFAULT_TRASH_RETENTION_MS;
+		if (!Number.isFinite(effectiveCutoffMs) || effectiveCutoffMs <= 0) return 0;
+		this.query(
+			sql`
+				UPDATE tiddlers
+				SET iv = NULL, ct = NULL, sbiv = NULL, sbct = NULL
+				WHERE deleted = 1 AND mtime < :cutoffMs
+					AND (iv IS NOT NULL OR ct IS NOT NULL OR sbiv IS NOT NULL OR sbct IS NOT NULL)
+			`,
+			{ cutoffMs: effectiveCutoffMs },
+		);
+		return this.#changes;
 	}
 
 	getTombstoneHorizon(): number {
@@ -1110,5 +1262,336 @@ export class SQLiteDatastore implements Datastore {
 			`,
 			{ token },
 		);
+	}
+
+	setWikiRequireDeviceAuth(token: string, requireDeviceAuth: boolean): void {
+		this.query(
+			sql`UPDATE wikis SET require_device_auth = :val WHERE token = :token`,
+			{ token, val: requireDeviceAuth ? 1 : 0 },
+		);
+	}
+
+	upsertWikiDevice(
+		device: Omit<WikiDeviceRow, 'revoked_at'> & { revoked_at?: number | null },
+		maxDevicesPerWiki = DEFAULT_MAX_DEVICES_PER_WIKI,
+	): { ok: boolean; reason?: 'limit' | 'revoked' } {
+		let result: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
+		this.transaction(() => {
+			const existing = this.queryEntries<{ revoked_at: number | null }>(
+				sql`SELECT revoked_at FROM wiki_devices WHERE token = :token AND device_id = :device_id`,
+				{ token: device.token, device_id: device.device_id },
+			)[0];
+			if (existing) {
+				if (existing.revoked_at !== null && existing.revoked_at !== undefined) {
+					result = { ok: false, reason: 'revoked' };
+					return;
+				}
+				this.query(
+					sql`
+						UPDATE wiki_devices
+						SET device_secret_hash = :device_secret_hash,
+							enc_meta_iv = COALESCE(:enc_meta_iv, enc_meta_iv),
+							enc_meta_ct = COALESCE(:enc_meta_ct, enc_meta_ct),
+							push_endpoint = CASE WHEN :has_push_endpoint = 1 THEN :push_endpoint ELSE push_endpoint END,
+							last_seen_at = MAX(last_seen_at, :last_seen_at)
+						WHERE token = :token AND device_id = :device_id AND revoked_at IS NULL
+					`,
+					{
+						token: device.token,
+						device_id: device.device_id,
+						device_secret_hash: device.device_secret_hash,
+						enc_meta_iv: device.enc_meta_iv ?? null,
+						enc_meta_ct: device.enc_meta_ct ?? null,
+						has_push_endpoint: device.push_endpoint !== undefined ? 1 : 0,
+						push_endpoint: device.push_endpoint ?? null,
+						last_seen_at: device.last_seen_at,
+					},
+				);
+				return;
+			}
+
+			const activeCount = this.query<[number]>(
+				sql`SELECT count(*) FROM wiki_devices WHERE token = :token AND revoked_at IS NULL`,
+				{ token: device.token },
+			)[0][0];
+			if (Number(activeCount) >= maxDevicesPerWiki) {
+				result = { ok: false, reason: 'limit' };
+				return;
+			}
+
+			this.query(
+				sql`
+					INSERT INTO wiki_devices (
+						token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+					) VALUES (
+						:token, :device_id, :device_secret_hash, :enc_meta_iv, :enc_meta_ct, :push_endpoint, :created_at, :last_seen_at, NULL
+					)
+				`,
+				{
+					token: device.token,
+					device_id: device.device_id,
+					device_secret_hash: device.device_secret_hash,
+					enc_meta_iv: device.enc_meta_iv ?? null,
+					enc_meta_ct: device.enc_meta_ct ?? null,
+					push_endpoint: device.push_endpoint ?? null,
+					created_at: device.created_at,
+					last_seen_at: device.last_seen_at,
+				},
+			);
+		});
+		return result;
+	}
+
+	getWikiDevice(token: string, deviceId: string): WikiDeviceRow | undefined {
+		const rows = this.queryEntries<WikiDeviceRow>(
+			sql`
+				SELECT token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+				FROM wiki_devices WHERE token = :token AND device_id = :deviceId
+			`,
+			{ token, deviceId },
+		);
+		return rows[0];
+	}
+
+	listWikiDevices(token: string): Array<WikiDeviceRow> {
+		return this.queryEntries<WikiDeviceRow>(
+			sql`
+				SELECT token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+				FROM wiki_devices
+				WHERE token = :token
+				ORDER BY (revoked_at IS NOT NULL) ASC, last_seen_at DESC, created_at ASC
+			`,
+			{ token },
+		);
+	}
+
+	renameWikiDevice(
+		token: string,
+		deviceId: string,
+		encMetaIv: Uint8Array | null,
+		encMetaCt: Uint8Array | null,
+	): boolean {
+		this.query(
+			sql`
+				UPDATE wiki_devices
+				SET enc_meta_iv = :encMetaIv, enc_meta_ct = :encMetaCt
+				WHERE token = :token AND device_id = :deviceId AND revoked_at IS NULL
+			`,
+			{ token, deviceId, encMetaIv, encMetaCt },
+		);
+		return this.#changes > 0;
+	}
+
+	touchWikiDeviceLastSeen(
+		token: string,
+		deviceId: string,
+		nowMs: number,
+		minIntervalMs = DEFAULT_DEVICE_LAST_SEEN_THROTTLE_MS,
+	): boolean {
+		const cutoff = nowMs - Math.max(0, minIntervalMs);
+		this.query(
+			sql`
+				UPDATE wiki_devices
+				SET last_seen_at = :nowMs
+				WHERE token = :token AND device_id = :deviceId AND revoked_at IS NULL AND last_seen_at <= :cutoff
+			`,
+			{ token, deviceId, nowMs, cutoff },
+		);
+		return this.#changes > 0;
+	}
+
+	revokeWikiDevice(
+		token: string,
+		deviceId: string,
+		nowMs: number,
+	): { revoked: boolean; pushEndpoint?: string | null } {
+		let result: { revoked: boolean; pushEndpoint?: string | null } = { revoked: false };
+		this.transaction(() => {
+			const row = this.queryEntries<{ push_endpoint: string | null; revoked_at: number | null }>(
+				sql`SELECT push_endpoint, revoked_at FROM wiki_devices WHERE token = :token AND device_id = :deviceId`,
+				{ token, deviceId },
+			)[0];
+			if (!row) {
+				result = { revoked: false };
+				return;
+			}
+			this.query(
+				sql`
+					UPDATE wiki_devices
+					SET revoked_at = COALESCE(revoked_at, :nowMs),
+						push_endpoint = NULL
+					WHERE token = :token AND device_id = :deviceId
+				`,
+				{ token, deviceId, nowMs },
+			);
+			if (row.push_endpoint) {
+				this.query(
+					sql`DELETE FROM push_subscriptions WHERE token = :token AND endpoint = :endpoint`,
+					{ token, endpoint: row.push_endpoint },
+				);
+			}
+			result = { revoked: true, pushEndpoint: row.push_endpoint };
+		});
+		return result;
+	}
+
+	createShare(
+		share: Omit<SharedTiddlerRow, 'views_used' | 'revoked_at' | 'size_bytes'> & { size_bytes?: number },
+		maxActivePerWiki = DEFAULT_MAX_SHARES_PER_WIKI,
+	): { ok: boolean; reason?: 'duplicate' | 'limit' } {
+		let result: { ok: boolean; reason?: 'duplicate' | 'limit' } = { ok: true };
+		const sizeBytes = share.size_bytes ?? share.ct.byteLength;
+		const nowMs = share.created_at;
+		this.transaction(() => {
+			const exists = this.query<[number]>(
+				sql`SELECT count(*) FROM shared_tiddlers WHERE share_id = :share_id`,
+				{ share_id: share.share_id },
+			)[0][0];
+			if (Number(exists) > 0) {
+				result = { ok: false, reason: 'duplicate' };
+				return;
+			}
+			const activeCount = this.query<[number]>(
+				sql`
+					SELECT count(*) FROM shared_tiddlers
+					WHERE token = :token AND revoked_at IS NULL AND expires_at > :nowMs
+				`,
+				{ token: share.token, nowMs },
+			)[0][0];
+			if (Number(activeCount) >= maxActivePerWiki) {
+				result = { ok: false, reason: 'limit' };
+				return;
+			}
+			this.query(
+				sql`
+					INSERT INTO shared_tiddlers (
+						share_id, token, iv, ct, meta_iv, meta_ct, created_at, expires_at, max_views, views_used, revoked_at, size_bytes
+					) VALUES (
+						:share_id, :token, :iv, :ct, :meta_iv, :meta_ct, :created_at, :expires_at, :max_views, 0, NULL, :size_bytes
+					)
+				`,
+				{
+					share_id: share.share_id,
+					token: share.token,
+					iv: share.iv,
+					ct: share.ct,
+					meta_iv: share.meta_iv ?? null,
+					meta_ct: share.meta_ct ?? null,
+					created_at: share.created_at,
+					expires_at: share.expires_at,
+					max_views: share.max_views ?? null,
+					size_bytes: sizeBytes,
+				},
+			);
+		});
+		return result;
+	}
+
+	getShareMeta(shareId: string): SharedTiddlerMeta | undefined {
+		const rows = this.queryEntries<SharedTiddlerMeta>(
+			sql`
+				SELECT share_id, token, meta_iv, meta_ct, created_at, expires_at, max_views, views_used, revoked_at, size_bytes
+				FROM shared_tiddlers WHERE share_id = :shareId
+			`,
+			{ shareId },
+		);
+		return rows[0];
+	}
+
+	fetchAndConsumeShare(shareId: string, nowMs = Date.now()): ConsumeShareResult {
+		let result: ConsumeShareResult = { ok: false, reason: 'not_found' };
+		this.transaction(() => {
+			const row = this.queryEntries<SharedTiddlerRow>(
+				sql`
+					SELECT share_id, token, iv, ct, meta_iv, meta_ct, created_at, expires_at, max_views, views_used, revoked_at, size_bytes
+					FROM shared_tiddlers WHERE share_id = :shareId
+				`,
+				{ shareId },
+			)[0];
+			if (!row) {
+				result = { ok: false, reason: 'not_found' };
+				return;
+			}
+			if (row.revoked_at !== null && row.revoked_at !== undefined) {
+				result = { ok: false, reason: 'revoked' };
+				return;
+			}
+			if (row.expires_at <= nowMs) {
+				this.query(sql`DELETE FROM shared_tiddlers WHERE share_id = :shareId`, { shareId });
+				result = { ok: false, reason: 'expired' };
+				return;
+			}
+			if (row.max_views !== null && row.max_views !== undefined) {
+				this.query(
+					sql`
+						UPDATE shared_tiddlers
+						SET views_used = views_used + 1
+						WHERE share_id = :shareId AND revoked_at IS NULL AND expires_at > :nowMs AND views_used < max_views
+					`,
+					{ shareId, nowMs },
+				);
+				if (this.#changes === 0) {
+					result = { ok: false, reason: 'exhausted' };
+					return;
+				}
+				const viewsUsed = row.views_used + 1;
+				const remainingViews = Math.max(0, row.max_views - viewsUsed);
+				const burned = viewsUsed >= row.max_views;
+				if (burned) {
+					this.query(sql`DELETE FROM shared_tiddlers WHERE share_id = :shareId`, { shareId });
+				}
+				result = {
+					ok: true,
+					share: { ...row, views_used: viewsUsed },
+					remainingViews,
+					burned,
+				};
+				return;
+			}
+
+			this.query(
+				sql`
+					UPDATE shared_tiddlers
+					SET views_used = views_used + 1
+					WHERE share_id = :shareId AND revoked_at IS NULL AND expires_at > :nowMs
+				`,
+				{ shareId, nowMs },
+			);
+			result = {
+				ok: true,
+				share: { ...row, views_used: row.views_used + 1 },
+				remainingViews: null,
+				burned: false,
+			};
+		});
+		return result;
+	}
+
+	listShares(token: string, nowMs = Date.now()): Array<SharedTiddlerMeta> {
+		return this.queryEntries<SharedTiddlerMeta>(
+			sql`
+				SELECT share_id, token, meta_iv, meta_ct, created_at, expires_at, max_views, views_used, revoked_at, size_bytes
+				FROM shared_tiddlers
+				WHERE token = :token AND revoked_at IS NULL AND expires_at > :nowMs
+				ORDER BY created_at DESC
+			`,
+			{ token, nowMs },
+		);
+	}
+
+	revokeShare(token: string, shareId: string, _nowMs?: number): boolean {
+		this.query(
+			sql`DELETE FROM shared_tiddlers WHERE token = :token AND share_id = :shareId`,
+			{ token, shareId },
+		);
+		return this.#changes > 0;
+	}
+
+	pruneExpiredShares(nowMs = Date.now()): number {
+		this.query(
+			sql`DELETE FROM shared_tiddlers WHERE expires_at <= :nowMs OR revoked_at IS NOT NULL`,
+			{ nowMs },
+		);
+		return this.#changes;
 	}
 }

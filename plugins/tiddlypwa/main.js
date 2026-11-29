@@ -19,6 +19,8 @@ Formatted with `deno fmt`.
 				$tw.wiki.addTiddler({ title: '$:/status/TiddlyPWAUpdateAvailable', text: 'yes' });
 			} else if (evt.data?.op === 'push-click') {
 				$tw.syncadaptor?.handleServiceWorkerPushClick?.(evt.data.clickEvent);
+			} else if (evt.data?.op === 'capture-staged') {
+				$tw.syncadaptor?.handleServiceWorkerCaptureStaged?.(evt.data);
 			}
 		});
 	}
@@ -100,6 +102,7 @@ Formatted with `deno fmt`.
 		EAUTH: 'Wrong password, salt, and/or sync token',
 		EPROTO: 'Protocol incompatibility',
 		ETIMESYNC: 'The current time is too different between the server and the device',
+		EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
 	};
 
 	const utfenc = new TextEncoder('utf-8');
@@ -126,6 +129,60 @@ Formatted with `deno fmt`.
 		}
 	} catch (_e) {
 		tabCoordMod = null;
+	}
+	let vaultLockMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/vault_lock.js');
+		if (mod && typeof mod.VaultLockController === 'function' && typeof mod.parseAutoLockConfig === 'function') {
+			vaultLockMod = mod;
+		}
+	} catch (_e) {
+		vaultLockMod = null;
+	}
+	let wakeLockMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/wake_lock.js');
+		if (mod && typeof mod.createWakeLockController === 'function') {
+			wakeLockMod = mod;
+		}
+	} catch (_e) {
+		wakeLockMod = null;
+	}
+	let badgeMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/badge.js');
+		if (mod && typeof mod.updateAppBadge === 'function' && typeof mod.buildSyncBadgeMessage === 'function') {
+			badgeMod = mod;
+		}
+	} catch (_e) {
+		badgeMod = null;
+	}
+	let shareLinkMod = null;
+	try {
+		const mod = require('$:/plugins/mblackman/tiddlypwa/share_link.js');
+		if (mod && typeof mod.createShareLink === 'function' && typeof mod.deriveShareMetaKey === 'function') {
+			shareLinkMod = mod;
+		}
+	} catch (_e) {
+		shareLinkMod = null;
+	}
+	const TRASH_BINARY_MAX_BYTES = 512 * 1024;
+	const DEFAULT_TRASH_RETENTION_DAYS = 30;
+	const MAX_TRASH_RETENTION_DAYS = 90;
+	const TRASH_DAY_MS = 24 * 60 * 60 * 1000;
+	const PRESERVE_DRAFTS_SESSION_KEY = 'tiddlypwa:preserve-drafts';
+	const LOCKED_REASON_SESSION_KEY = 'tiddlypwa:locked-reason';
+	const KEEPALIVE_MAX_BYTES = 60 * 1024;
+	const WAKE_LOCK_BULK_SYNC_THRESHOLD = 20;
+
+	function isEphemeralTitleForTrash(title) {
+		if (typeof title !== 'string' || !title) return true;
+		return (
+			title.startsWith('$:/temp/') ||
+			title.startsWith('$:/state/') ||
+			title.startsWith('$:/status/') ||
+			title.startsWith("Draft of '")
+		);
 	}
 	let blobCacheMod = null;
 	try {
@@ -449,6 +506,15 @@ Formatted with `deno fmt`.
 			this.isRealtimeLeader = false;
 			this.realtimeState = '';
 			this.realtimePullTimer = null;
+			this.vaultLock = null;
+			this._isLockingVault = false;
+			this.pendingBiometricStep2 = null;
+			this.unreadPushCount = 0;
+			this.wakeLock = wakeLockMod ? wakeLockMod.createWakeLockController({ wiki: this.wiki }) : null;
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABadgeSupported',
+				text: badgeMod?.isAppBadgeSupported?.() ? 'yes' : 'no',
+			});
 			this.changesChannel = new BroadcastChannel(`tiddlypwa-changes:${location.pathname}`);
 			this.changesChannel.onmessage = async (evt) => {
 				this.logger.log('Change from another tab');
@@ -502,8 +568,24 @@ Formatted with `deno fmt`.
 				if (changes['$:/temp/TiddlyPWAPairIncludeKey']) {
 					this.updatePairUrl();
 				}
-				if (changes['$:/SiteTitle'] || changes['$:/SiteSubtitle'] || changes['$:/palette']) {
+				if (
+					changes['$:/SiteTitle'] ||
+					changes['$:/SiteSubtitle'] ||
+					changes['$:/palette'] ||
+					changes['$:/status/TiddlyPWABiometricConfigured'] ||
+					changes['$:/config/TiddlyPWA/Capture/AllowLockedCapture']
+				) {
 					this.reflectSplashCache();
+				}
+				if (changes['$:/state/TiddlyPWA/WakeLockPinned']) {
+					this.syncWakeLockPin();
+				}
+				if (
+					changes['$:/config/TiddlyPWA/BadgeEnabled'] ||
+					changes['$:/config/TiddlyPWA/BadgeIncludeUnsynced'] ||
+					changes['$:/config/TiddlyPWA/BadgeSources']
+				) {
+					this.syncAppBadge();
 				}
 				if (changes['$:/config/TiddlyPWA/RealtimeSync']) {
 					if (!this.isRealtimeSyncEnabled()) {
@@ -514,6 +596,17 @@ Formatted with `deno fmt`.
 				}
 				if (changes['$:/config/TiddlyPWA/LazyBlobEnabled'] || changes['$:/config/TiddlyPWA/LazyBlobThresholdKB']) {
 					this.reflectStorageInfo();
+				}
+				if (
+					changes['$:/config/TiddlyPWA/AutoLockIdleMinutes'] ||
+					changes['$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds'] ||
+					changes['$:/config/TiddlyPWA/PrivacyVeilEnabled'] ||
+					changes['$:/config/TiddlyPWA/PrivacyVeilOnBlur']
+				) {
+					this.syncVaultLockConfig();
+				}
+				if (changes['$:/config/TiddlyPWA/TrashRetentionDays']) {
+					this.updateTrashCount().catch(() => {});
 				}
 				if (this.isReady()) {
 					const hasRelevantChange = Object.keys(changes).some((title) =>
@@ -557,6 +650,7 @@ Formatted with `deno fmt`.
 			);
 
 			const flushPendingSync = () => {
+				this.markPreserveDraftsIfOpen();
 				if (!this.isReady() || !navigator.onLine) return;
 				try {
 					$tw.syncer?.processTaskQueue?.();
@@ -566,11 +660,14 @@ Formatted with `deno fmt`.
 				if (this.syncTimer || ($tw.syncer && Object.keys($tw.syncer.taskQueue || {}).length > 0)) {
 					clearTimeout(this.syncTimer);
 					this.syncTimer = null;
-					this.sync(false);
+					this.sync(false, { keepalive: true });
 				}
 			};
 			document.addEventListener('visibilitychange', (_evt) => {
 				if (document.visibilityState === 'visible') {
+					if (this.isReady()) {
+						this.syncAppBadge({ clearUnreadPush: true });
+					}
 					clearTimeout(this.visibilityTimer);
 					this.visibilityTimer = setTimeout(() => {
 						this.backgroundSync();
@@ -580,6 +677,11 @@ Formatted with `deno fmt`.
 					}, 1000);
 				} else if (document.visibilityState === 'hidden') {
 					flushPendingSync();
+				}
+			});
+			globalThis.addEventListener('focus', () => {
+				if (this.isReady()) {
+					this.syncAppBadge({ clearUnreadPush: true });
 				}
 			});
 			const cleanupOnUnload = () => {
@@ -599,6 +701,14 @@ Formatted with `deno fmt`.
 				if (this.tabCoord) {
 					this.tabCoord.close();
 					this.tabCoord = null;
+				}
+				if (this.vaultLock) {
+					this.vaultLock.stop();
+					this.vaultLock = null;
+				}
+				if (this.wakeLock) {
+					this.wakeLock.destroy().catch(() => {});
+					this.wakeLock = null;
 				}
 			};
 			globalThis.addEventListener('pagehide', cleanupOnUnload);
@@ -641,117 +751,33 @@ Formatted with `deno fmt`.
 				this.broadcastTabEvent({ type: 'vault-locked' });
 			});
 
-			$tw.rootWidget.addEventListener('tiddlypwa-enable-biometrics', async (_evt) => {
-				if (!this.basebits) {
-					this.wiki.addTiddler({
-						title: '$:/status/TiddlyPWABiometricNotice',
-						text: 'Please log in with your master password (without Remember Password) before enabling biometrics.',
-					});
-					return;
-				}
-				if (!globalThis.PublicKeyCredential || !globalThis.isSecureContext) {
-					this.wiki.addTiddler({
-						title: '$:/status/TiddlyPWABiometricNotice',
-						text: 'WebAuthn biometrics is not supported in this browser or context (HTTPS is required).',
-					});
-					return;
-				}
+			$tw.rootWidget.addEventListener('tiddlypwa-lock-now', async (_evt) => {
+				await this.lockVault({ reason: 'manual' });
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-empty-trash', async (_evt) => {
 				try {
-					const prfSalt = crypto.getRandomValues(new Uint8Array(32));
-					const credential = await navigator.credentials.create({
-						publicKey: {
-							challenge: crypto.getRandomValues(new Uint8Array(32)),
-							rp: { name: 'TiddlyPWA', id: globalThis.location.hostname },
-							user: {
-								id: crypto.getRandomValues(new Uint8Array(16)),
-								name: 'tiddlypwa-user',
-								displayName: 'TiddlyPWA User',
-							},
-							pubKeyCredParams: [
-								{ alg: -7, type: 'public-key' },
-								{ alg: -257, type: 'public-key' },
-							],
-							authenticatorSelection: {
-								authenticatorAttachment: 'platform',
-								userVerification: 'required',
-								residentKey: 'preferred',
-							},
-							extensions: {
-								prf: {
-									eval: {
-										first: prfSalt,
-									},
-								},
-							},
-						},
-					});
-					const extResults = credential?.getClientExtensionResults ? credential.getClientExtensionResults() : null;
-					const prfOutput = extResults?.prf?.results?.first;
-					if (!prfOutput) {
-						this.wiki.addTiddler({
-							title: '$:/status/TiddlyPWABiometricNotice',
-							text: 'Your device or authenticator does not support the WebAuthn PRF extension for hardware encryption.',
-						});
-						return;
-					}
-					const prfBaseKey = await crypto.subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveKey']);
-					const wrappingKey = await crypto.subtle.deriveKey(
-						{
-							name: 'HKDF',
-							hash: 'SHA-256',
-							salt: prfSalt,
-							info: utfenc.encode('tiddlypwa.biometric.kek'),
-						},
-						prfBaseKey,
-						{ name: 'AES-GCM', length: 256 },
-						false,
-						['encrypt'],
-					);
-					const iv = crypto.getRandomValues(new Uint8Array(12));
-					const ciphertextBuffer = await crypto.subtle.encrypt(
-						{ name: 'AES-GCM', iv },
-						wrappingKey,
-						this.basebits,
-					);
-					const sessionRecord = {
-						mode: 'biometric_prf',
-						credId: credential.rawId,
-						prfSalt,
-						iv,
-						ciphertext: ciphertextBuffer,
-						createdAt: new Date(),
-					};
-					const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
-					sessionStore.clear();
-					await adb(sessionStore.put(sessionRecord));
-					this.biometricSession = sessionRecord;
-					this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
-					this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
-					this.sessionChannel.postMessage({ remembered: false, biometric: true });
-					this.wiki.addTiddler({
-						title: '$:/status/TiddlyPWABiometricNotice',
-						text: 'Biometric Unlock is now enabled on this device.',
-					});
+					await this.purgeTrashItems();
 				} catch (e) {
-					console.error('Failed to enable biometrics:', e);
-					this.wiki.addTiddler({
-						title: '$:/status/TiddlyPWABiometricNotice',
-						text: 'Failed to enable biometrics: ' + (e.message || e),
-					});
+					console.error('Failed to empty trash:', e);
 				}
 			});
 
-			$tw.rootWidget.addEventListener('tiddlypwa-disable-biometrics', (_evt) => {
-				const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
-				sessionStore.clear();
-				this.biometricSession = null;
-				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
-				this.sessionChannel.postMessage({ remembered: false, biometric: false });
-				this.broadcastTabEvent({ type: 'vault-locked' });
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWABiometricNotice',
-					text: 'Biometric Unlock has been disabled.',
-				});
+			$tw.rootWidget.addEventListener('tiddlypwa-enable-biometrics', async (_evt) => {
+				await this.handleEnableBiometrics();
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-confirm-biometrics-step2', async (_evt) => {
+				await this.handleConfirmBiometricsStep2();
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-disable-biometrics', async (_evt) => {
+				await this.handleDisableBiometrics();
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-remove-prf-slot', async (evt) => {
+				const slotId = evt?.paramObject?.slotId || evt?.param || '';
+				await this.handleRemovePrfSlot(slotId);
 			});
 
 			$tw.rootWidget.addEventListener('tiddlypwa-rotate-passphrase', async (_evt) => {
@@ -914,6 +940,44 @@ Formatted with `deno fmt`.
 
 			$tw.rootWidget.addEventListener('tiddlypwa-export-single-file', (evt) => {
 				this.exportSingleFile(evt?.paramObject || {});
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-devices-refresh', () => {
+				this.refreshDevicesList().catch((e) => console.warn('Failed to refresh devices:', e));
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-device-rename', (evt) => {
+				this.renameDevice(evt?.param || undefined).catch((e) => console.warn('Failed to rename device:', e));
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-device-revoke', (evt) => {
+				this.revokeDevice(evt?.param || evt?.paramObject?.targetDeviceId).catch((e) =>
+					console.warn('Failed to revoke device:', e)
+				);
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-device-toggle-require-auth', () => {
+				this.toggleRequireDeviceAuth().catch((e) => console.warn('Failed to update device auth policy:', e));
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-open-share-dialog', (evt) => {
+				this.openShareDialog(evt?.param || evt?.paramObject?.title).catch((e) =>
+					console.warn('Failed to open share dialog:', e)
+				);
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-share-create', (evt) => {
+				this.createEncryptedShare(evt?.paramObject || {}).catch((e) => console.warn('Failed to create share link:', e));
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-share-list', () => {
+				this.refreshShareLinks().catch((e) => console.warn('Failed to list share links:', e));
+			});
+
+			$tw.rootWidget.addEventListener('tiddlypwa-share-revoke', (evt) => {
+				this.revokeEncryptedShare(evt?.param || evt?.paramObject?.shareId).catch((e) =>
+					console.warn('Failed to revoke share link:', e)
+				);
 			});
 		}
 
@@ -2060,6 +2124,145 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		getCaptureStore() {
+			if (typeof globalThis !== 'undefined' && globalThis.TiddlyPWACaptureStore) {
+				return globalThis.TiddlyPWACaptureStore;
+			}
+			try {
+				return require('$:/plugins/mblackman/tiddlypwa/capture_store.js');
+			} catch (_e) {
+				return null;
+			}
+		}
+
+		getShareTarget() {
+			if (typeof globalThis !== 'undefined' && globalThis.TiddlyPWAShareTarget) {
+				return globalThis.TiddlyPWAShareTarget;
+			}
+			try {
+				return require('$:/plugins/mblackman/tiddlypwa/share-target.js');
+			} catch (_e) {
+				return null;
+			}
+		}
+
+		getOsLaunch() {
+			if (typeof globalThis !== 'undefined' && globalThis.TiddlyPWAOsLaunch) {
+				return globalThis.TiddlyPWAOsLaunch;
+			}
+			try {
+				return require('$:/plugins/mblackman/tiddlypwa/os-launch.js');
+			} catch (_e) {
+				return null;
+			}
+		}
+
+		handleServiceWorkerCaptureStaged(_data) {
+			if (this.isReady()) {
+				void this.drainStagedCaptures();
+			}
+		}
+
+		async drainStagedCaptures() {
+			if (!this.isReady()) return { drainedCount: 0, createdTitles: [], failedIds: [] };
+			if (this._drainingCaptures) return this._drainingCaptures;
+			const run = (async () => {
+				try {
+					const shareTarget = this.getShareTarget();
+					if (!shareTarget || typeof shareTarget.drainStagedCaptures !== 'function') {
+						return { drainedCount: 0, createdTitles: [], failedIds: [] };
+					}
+					const res = await shareTarget.drainStagedCaptures({
+						storeOptions: { pushKey: this.pushKey || undefined },
+						registerBinaryBlob: async (title, rawBytes, mimeType) => {
+							const encoded = await encodeBinaryBytes(rawBytes);
+							return await this.registerBinaryBlob(title, encoded, mimeType);
+						},
+						onWebClip: (item) => {
+							if ($tw.rootWidget && typeof $tw.rootWidget.dispatchEvent === 'function') {
+								const unhandled = $tw.rootWidget.dispatchEvent({
+									type: 'tm-pwa-clip-staged',
+									param: JSON.stringify(item),
+									paramObject: item,
+								});
+								return unhandled === false;
+							}
+							return false;
+						},
+					});
+					if (res && res.drainedCount > 0) {
+						this.backgroundSync();
+					}
+					return res;
+				} catch (e) {
+					console.warn('Failed to drain staged captures:', e);
+					return { drainedCount: 0, createdTitles: [], failedIds: [] };
+				} finally {
+					this._drainingCaptures = null;
+				}
+			})();
+			this._drainingCaptures = run;
+			return await run;
+		}
+
+		async stageWebClipFromHashParam(rawValue, compressed) {
+			const base64UrlToBytes = (str) => {
+				let b64 = String(str).trim().replace(/-/g, '+').replace(/_/g, '/');
+				while (b64.length % 4 !== 0) b64 += '=';
+				const bin = atob(b64);
+				const bytes = new Uint8Array(bin.length);
+				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+				return bytes;
+			};
+			let jsonText;
+			const rawBytes = base64UrlToBytes(rawValue);
+			if (compressed) {
+				if (typeof DecompressionStream !== 'function') {
+					throw new Error('DecompressionStream is not available for #clipz= fragment');
+				}
+				const ds = new DecompressionStream('deflate-raw');
+				const writer = ds.writable.getWriter();
+				const writePromise = writer.write(rawBytes).then(() => writer.close());
+				const decompressedBuf = await new Response(ds.readable).arrayBuffer();
+				await writePromise;
+				jsonText = new TextDecoder().decode(decompressedBuf);
+			} else {
+				jsonText = new TextDecoder().decode(rawBytes);
+			}
+			const clipPayload = JSON.parse(jsonText);
+			if (!clipPayload || typeof clipPayload !== 'object') return false;
+			const captureStore = this.getCaptureStore();
+			if (!captureStore || typeof captureStore.stageCaptureItem !== 'function') return false;
+			const textParts = [];
+			if (typeof clipPayload.selection === 'string' && clipPayload.selection.trim()) {
+				textParts.push(clipPayload.selection.trim());
+			}
+			if (typeof clipPayload.text === 'string' && clipPayload.text.trim()) {
+				textParts.push(clipPayload.text.trim());
+			}
+			const extraFields = {
+				...(clipPayload.fields && typeof clipPayload.fields === 'object' ? clipPayload.fields : {}),
+			};
+			if (typeof clipPayload.author === 'string' && clipPayload.author.trim()) {
+				extraFields.author = clipPayload.author.trim();
+			}
+			if (typeof clipPayload.published === 'string' && clipPayload.published.trim()) {
+				extraFields.published = clipPayload.published.trim();
+			}
+			if (typeof clipPayload.site === 'string' && clipPayload.site.trim()) {
+				extraFields.site = clipPayload.site.trim();
+			}
+			await captureStore.stageCaptureItem({
+				source: 'web-clipper',
+				title: typeof clipPayload.title === 'string' ? clipPayload.title : '',
+				text: textParts.join('\n\n'),
+				url: typeof clipPayload.url === 'string' ? clipPayload.url : '',
+				tags: Array.isArray(clipPayload.tags) ? clipPayload.tags : ['Clipped', 'Inbox'],
+				fields: extraFields,
+			}, { pushKey: this.pushKey || undefined });
+			return true;
+		}
+
 		async drainPendingPushClicks(runAfterSync = false) {
 			if (!this.isReady() || typeof indexedDB !== 'object') return;
 			let clicks = [];
@@ -2230,7 +2433,15 @@ Formatted with `deno fmt`.
 				}
 			} else if (evt.type === 'conflicts-updated') {
 				this.updateConflictCount(false);
+			} else if (evt.type === 'vault-activity') {
+				if (this.vaultLock && typeof evt.at === 'number') {
+					this.vaultLock.recordActivity({ remote: true, at: evt.at });
+				}
 			} else if (evt.type === 'vault-locked') {
+				if (evt.reason) {
+					await this.lockVault({ reason: evt.reason, fromBroadcast: true });
+					return;
+				}
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 				this.biometricSession = null;
@@ -2301,11 +2512,18 @@ Formatted with `deno fmt`.
 				this.sseClient = null;
 			}
 			const server = servers[~~(Math.random() * servers.length)];
+			if (this.deviceRevoked) {
+				this.setRealtimeStatus('disabled', 'revoked (EDEVICEREVOKED)', { broadcast: true });
+				return;
+			}
+			// Register device asynchronously so SSE connection is never blocked by registration latency
+			this.ensureDeviceRegistered(server).catch(() => {});
 			const sseUrl = this.buildSseUrl(server);
 			const authcode = this.mackey ? await b64enc(await this.titlehash(server.token)).catch(() => null) : null;
 			const getHeaders = () => {
 				const headers = {
 					'X-Client-Id': this.browserToken || '',
+					...this.getDeviceAuthHeaders(),
 				};
 				const hasSyncedBefore = server.lastSync && new Date(server.lastSync).getTime() > 0;
 				if (hasSyncedBefore && authcode) {
@@ -2327,6 +2545,16 @@ Formatted with `deno fmt`.
 				url: sseUrl,
 				getHeaders,
 				clientId: this.browserToken || '',
+				fetchFn: async (input, init) => {
+					const resp = await fetch(input, init);
+					if (resp.status === 403) {
+						const errCode = await resp.clone().json().then((d) => d?.error).catch(() => null);
+						if (errCode === 'EDEVICEREVOKED') {
+							this.handleDeviceRevoked();
+						}
+					}
+					return resp;
+				},
 				onEvent: (evt) => {
 					if (!evt) return;
 					if (evt.event === 'sync') {
@@ -2479,7 +2707,63 @@ Formatted with `deno fmt`.
 				}
 				$tw.utils.addClass(document.body, `tiddlypwa-sync-state-${state}`);
 			}
+			this.syncAppBadge();
 			return state;
+		}
+
+		syncWakeLockPin() {
+			if (!this.wakeLock || !wakeLockMod) return;
+			const raw = this.wiki.getTiddlerText(wakeLockMod.PINNED_STATE_TIDDLER, 'no');
+			const pinned = typeof raw === 'string' && raw.trim().toLowerCase() === 'yes';
+			this.wakeLock.setReasonActive(wakeLockMod.WAKE_LOCK_REASONS.READING_PIN, pinned).catch(() => {});
+		}
+
+		syncAppBadge({ clearUnreadPush = false } = {}) {
+			if (!badgeMod) return;
+			if (clearUnreadPush) {
+				this.unreadPushCount = 0;
+			}
+			const conflictCount = this.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length;
+			const unsyncedCount = Number(this.lastUnsyncedCount) || 0;
+			const config = badgeMod.readBadgeConfigFromWiki(this.wiki);
+			const counts = {
+				conflictCount,
+				unreadPushCount: this.unreadPushCount || 0,
+				unsyncedCount,
+			};
+			badgeMod.updateAppBadge(counts, config).catch(() => {});
+			try {
+				const ctrl = navigator.serviceWorker?.controller;
+				if (ctrl && typeof ctrl.postMessage === 'function') {
+					ctrl.postMessage({
+						...badgeMod.buildSyncBadgeMessage(counts, config, { clearUnreadPush }),
+						appliedByClient: true,
+					});
+				}
+			} catch (_e) {
+				// Ignore SW messaging errors
+			}
+		}
+
+		markPreserveDraftsIfOpen() {
+			if (!this.isReady() || !this.wiki) return;
+			try {
+				let hasOpenDraft = false;
+				for (const title of this.wiki.allTitles()) {
+					const tid = this.wiki.getTiddler(title);
+					if (tid && isDraftTiddler(tid.fields)) {
+						hasOpenDraft = true;
+						break;
+					}
+				}
+				if (hasOpenDraft) {
+					globalThis.sessionStorage?.setItem(PRESERVE_DRAFTS_SESSION_KEY, '1');
+				} else {
+					globalThis.sessionStorage?.removeItem(PRESERVE_DRAFTS_SESSION_KEY);
+				}
+			} catch (_e) {
+				// Ignore sessionStorage errors
+			}
 		}
 
 		async refreshUnsyncedCount(overrides = {}) {
@@ -2507,7 +2791,468 @@ Formatted with `deno fmt`.
 			});
 		}
 
+		deviceStorageKey() {
+			return `tiddlypwa-device:${location.pathname}`;
+		}
+
+		detectDefaultDevicePlatform() {
+			const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+			const os = /Android/i.test(ua)
+				? 'Android'
+				: /iPhone|iPad|iPod/i.test(ua)
+				? 'iOS'
+				: /Mac OS X/i.test(ua)
+				? 'macOS'
+				: /Windows/i.test(ua)
+				? 'Windows'
+				: /Linux/i.test(ua)
+				? 'Linux'
+				: 'Web';
+			const browser = /Edg\//i.test(ua)
+				? 'Edge'
+				: /Firefox\//i.test(ua)
+				? 'Firefox'
+				: /Chrome\//i.test(ua)
+				? 'Chrome'
+				: /Safari\//i.test(ua)
+				? 'Safari'
+				: 'Browser';
+			return `${browser} on ${os}`;
+		}
+
+		ensureLocalDeviceIdentity() {
+			if (this._localDeviceIdentity) return this._localDeviceIdentity;
+			const key = this.deviceStorageKey();
+			let stored = null;
+			try {
+				const raw = localStorage.getItem(key);
+				if (raw) {
+					const parsed = JSON.parse(raw);
+					if (
+						parsed && typeof parsed.deviceId === 'string' && parsed.deviceId.length >= 16 &&
+						typeof parsed.deviceSecret === 'string' && parsed.deviceSecret.length >= 32
+					) {
+						stored = parsed;
+					}
+				}
+			} catch (_e) {
+				stored = null;
+			}
+			if (!stored) {
+				const idBytes = new Uint8Array(16);
+				const secBytes = new Uint8Array(32);
+				crypto.getRandomValues(idBytes);
+				crypto.getRandomValues(secBytes);
+				const toB64Url = (u8) => b64encSync(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+				const platform = this.detectDefaultDevicePlatform();
+				stored = {
+					deviceId: toB64Url(idBytes),
+					deviceSecret: toB64Url(secBytes),
+					deviceName: platform,
+					platform,
+				};
+				try {
+					localStorage.setItem(key, JSON.stringify(stored));
+				} catch (_e) {
+					// ignore storage quota errors
+				}
+			}
+			this._localDeviceIdentity = stored;
+			if (this.wiki) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceId', text: stored.deviceId });
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceName', text: stored.deviceName || stored.deviceId });
+			}
+			return stored;
+		}
+
+		getDeviceAuthHeaders() {
+			const id = this.ensureLocalDeviceIdentity();
+			return {
+				'X-TiddlyPWA-Device-Id': id.deviceId,
+				'X-TiddlyPWA-Device-Secret': id.deviceSecret,
+			};
+		}
+
+		async encryptDeviceMeta(name, platform) {
+			if (!this.deviceMetaKey) return { encMetaIv: null, encMetaCt: null };
+			const iv = new Uint8Array(12);
+			crypto.getRandomValues(iv);
+			const plaintext = utfenc.encode(JSON.stringify({ name: String(name || ''), platform: String(platform || '') }));
+			const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.deviceMetaKey, plaintext);
+			return {
+				encMetaIv: await b64enc(iv),
+				encMetaCt: await b64enc(new Uint8Array(ctBuf)),
+			};
+		}
+
+		async decryptDeviceMeta(ivB64, ctB64) {
+			if (!this.deviceMetaKey || !ivB64 || !ctB64) return null;
+			try {
+				const iv = b64dec(ivB64);
+				const ct = b64dec(ctB64);
+				const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, this.deviceMetaKey, ct);
+				const parsed = JSON.parse(new TextDecoder('utf-8').decode(ptBuf));
+				if (parsed && typeof parsed === 'object') {
+					return {
+						name: typeof parsed.name === 'string' ? parsed.name : '',
+						platform: typeof parsed.platform === 'string' ? parsed.platform : '',
+					};
+				}
+			} catch (_e) {
+				// ignore decryption failure
+			}
+			return null;
+		}
+
+		async getPrimarySyncServer() {
+			if (!this.db) return null;
+			const servers = await adb(this.db.transaction('syncservers').objectStore('syncservers').getAll()).catch(() => []);
+			return servers.length > 0 ? servers[0] : null;
+		}
+
+		async rpcToServer(server, payload) {
+			if (!server || !this.mackey) {
+				throw new Error('Sync server or encryption keys not ready');
+			}
+			const authcode = await b64enc(await this.titlehash(server.token));
+			const resp = await fetch(server.url, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+					...this.getDeviceAuthHeaders(),
+				},
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					token: server.token,
+					authcode,
+					...payload,
+				}),
+			});
+			const json = await resp.json().catch(() => ({}));
+			if (!resp.ok) {
+				const errCode = json?.error || `HTTP_${resp.status}`;
+				if (errCode === 'EDEVICEREVOKED') {
+					this.handleDeviceRevoked();
+				}
+				const err = new Error(knownErrors[errCode] || errCode);
+				err.code = errCode;
+				err.status = resp.status;
+				throw err;
+			}
+			return json;
+		}
+
+		handleDeviceRevoked() {
+			this.deviceRevoked = true;
+			this.stopRealtimeMonitor('disabled');
+			if (this.wiki) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text:
+						'This device has been revoked (EDEVICEREVOKED). Sync and realtime updates are stopped. Clear site data or re-pair to enroll a new device.',
+				});
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWASyncError',
+					text: knownErrors.EDEVICEREVOKED,
+				});
+			}
+			this.updateSyncUiStatus?.({ state: 'error', message: knownErrors.EDEVICEREVOKED });
+		}
+
+		async ensureDeviceRegistered(server) {
+			if (!server || !this.mackey || !this.deviceMetaKey || this.deviceRevoked) return;
+			if (!this._registeredDeviceServers) this._registeredDeviceServers = new Set();
+			const serverKey = this.getServerSyncKey(server);
+			if (this._registeredDeviceServers.has(serverKey)) return;
+			const id = this.ensureLocalDeviceIdentity();
+			const { encMetaIv, encMetaCt } = await this.encryptDeviceMeta(
+				id.deviceName || id.platform || 'Web Browser',
+				id.platform || this.detectDefaultDevicePlatform(),
+			);
+			const res = await this.rpcToServer(server, {
+				op: 'device_register',
+				deviceId: id.deviceId,
+				deviceSecret: id.deviceSecret,
+				...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
+			});
+			this._registeredDeviceServers.add(serverKey);
+			if (this.wiki && typeof res?.requireDeviceAuth === 'boolean') {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWARequireDeviceAuth',
+					text: res.requireDeviceAuth ? 'yes' : 'no',
+				});
+			}
+		}
+
+		async refreshDevicesList() {
+			const server = await this.getPrimarySyncServer();
+			if (!server) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: 'No sync server configured.' });
+				return;
+			}
+			if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesOffline', text: 'yes' });
+				return;
+			}
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesOffline', text: 'no' });
+			try {
+				await this.ensureDeviceRegistered(server);
+				const res = await this.rpcToServer(server, { op: 'device_list' });
+				const currentId = this.ensureLocalDeviceIdentity().deviceId;
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWARequireDeviceAuth',
+					text: res.requireDeviceAuth ? 'yes' : 'no',
+				});
+				for (const oldTitle of this.wiki.getTiddlersWithTag('$:/temp/TiddlyPWADeviceItem')) {
+					this.wiki.deleteTiddler(oldTitle);
+				}
+				const devices = Array.isArray(res.devices) ? res.devices : [];
+				for (const dev of devices) {
+					const meta = await this.decryptDeviceMeta(dev.encMetaIv, dev.encMetaCt);
+					const displayName = meta?.name || dev.deviceId;
+					const platform = meta?.platform || '';
+					const lastSeen = dev.lastSeenAt ? new Date(dev.lastSeenAt).toISOString() : '';
+					this.wiki.addTiddler({
+						title: `$:/temp/TiddlyPWADeviceItem/${dev.deviceId}`,
+						tags: '$:/temp/TiddlyPWADeviceItem',
+						'device-id': dev.deviceId,
+						'device-name': displayName,
+						'device-platform': platform,
+						'device-online': dev.isOnline ? 'yes' : 'no',
+						'device-last-seen': lastSeen,
+						'device-revoked': dev.revokedAt ? 'yes' : 'no',
+						'device-is-current': dev.deviceId === currentId ? 'yes' : 'no',
+						'device-has-push': dev.hasPush ? 'yes' : 'no',
+					});
+					if (dev.deviceId === currentId && meta?.name) {
+						this._localDeviceIdentity.deviceName = meta.name;
+						this.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceName', text: meta.name });
+					}
+				}
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: '' });
+			} catch (e) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: `Failed to load devices: ${e?.message || e}`,
+				});
+			}
+		}
+
+		async renameDevice(targetDeviceId) {
+			const server = await this.getPrimarySyncServer();
+			if (!server) return;
+			const newName = (this.wiki.getTiddlerText('$:/temp/TiddlyPWADeviceRenameInput', '') || '').trim();
+			if (!newName) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: 'Enter a device name first.' });
+				return;
+			}
+			const id = this.ensureLocalDeviceIdentity();
+			const targetId = targetDeviceId || id.deviceId;
+			const platform = id.platform || this.detectDefaultDevicePlatform();
+			const { encMetaIv, encMetaCt } = await this.encryptDeviceMeta(newName, platform);
+			try {
+				await this.rpcToServer(server, {
+					op: 'device_rename',
+					targetDeviceId: targetId,
+					encMetaIv,
+					encMetaCt,
+				});
+				if (targetId === id.deviceId) {
+					id.deviceName = newName;
+					try {
+						localStorage.setItem(this.deviceStorageKey(), JSON.stringify(id));
+					} catch (_e) {
+						// ignore
+					}
+					this.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceName', text: newName });
+				}
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWADeviceRenameInput');
+				await this.refreshDevicesList();
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: `Device renamed to "${newName}".` });
+			} catch (e) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: `Failed to rename device: ${e?.message || e}`,
+				});
+			}
+		}
+
+		async revokeDevice(targetDeviceId) {
+			const server = await this.getPrimarySyncServer();
+			if (!server || !targetDeviceId) return;
+			try {
+				await this.rpcToServer(server, {
+					op: 'device_revoke',
+					targetDeviceId,
+				});
+				if (targetDeviceId === this.ensureLocalDeviceIdentity().deviceId) {
+					this.handleDeviceRevoked();
+					return;
+				}
+				await this.refreshDevicesList();
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: `Revoked device ${targetDeviceId}. Active SSE stream closed and future syncs blocked.`,
+				});
+			} catch (e) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: `Failed to revoke device: ${e?.message || e}`,
+				});
+			}
+		}
+
+		async toggleRequireDeviceAuth() {
+			const server = await this.getPrimarySyncServer();
+			if (!server) return;
+			const current = this.wiki.getTiddlerText('$:/status/TiddlyPWARequireDeviceAuth', 'no').trim() === 'yes';
+			const nextVal = !current;
+			try {
+				const res = await this.rpcToServer(server, {
+					op: 'device_set_policy',
+					requireDeviceAuth: nextVal,
+				});
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWARequireDeviceAuth',
+					text: res.requireDeviceAuth ? 'yes' : 'no',
+				});
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: res.requireDeviceAuth
+						? 'Strict device authentication enabled. Unregistered clients are now rejected.'
+						: 'Strict device authentication disabled.',
+				});
+			} catch (e) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: `Failed to update device policy: ${e?.message || e}`,
+				});
+			}
+		}
+
+		buildShareBaseUrl(server) {
+			const parsed = new URL(server.url, document.location.href);
+			parsed.search = '';
+			parsed.hash = '';
+			const token = typeof server.token === 'string' ? server.token : '';
+			const halftoken = token.length >= 2 ? token.slice(0, Math.floor(token.length / 2)) : '';
+			const dupSuffix = halftoken ? `/${halftoken}/tid.dly` : '';
+			if (dupSuffix && parsed.pathname.endsWith(dupSuffix)) {
+				parsed.pathname = parsed.pathname.slice(0, -dupSuffix.length);
+			} else if (parsed.pathname.endsWith('/tid.dly')) {
+				parsed.pathname = parsed.pathname.slice(0, -'/tid.dly'.length);
+			}
+			return parsed.href.replace(/\/+$/, '');
+		}
+
+		async openShareDialog(title) {
+			if (!title) return;
+			this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareTarget', text: title });
+			this.wiki.deleteTiddler('$:/temp/TiddlyPWAShareUrl');
+			this.wiki.deleteTiddler('$:/temp/TiddlyPWAShareError');
+			if (!this.wiki.tiddlerExists('$:/temp/TiddlyPWAShareTtl')) {
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareTtl', text: '604800' });
+			}
+			if (!this.wiki.tiddlerExists('$:/temp/TiddlyPWAShareMaxViews')) {
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareMaxViews', text: '' });
+			}
+			$tw.modal.display('$:/plugins/mblackman/tiddlypwa/share-dialog');
+			await this.refreshShareLinks().catch(() => {});
+		}
+
+		async createEncryptedShare(params = {}) {
+			if (!shareLinkMod) {
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareError', text: 'Share module unavailable.' });
+				return null;
+			}
+			const server = await this.getPrimarySyncServer();
+			if (!server) {
+				this.wiki.addTiddler({
+					title: '$:/temp/TiddlyPWAShareError',
+					text: 'Configure a sync server first to create encrypted share links.',
+				});
+				return null;
+			}
+			const targetTitle = params.title || this.wiki.getTiddlerText('$:/temp/TiddlyPWAShareTarget', '').trim();
+			const tiddler = targetTitle ? this.wiki.getTiddler(targetTitle) : null;
+			if (!tiddler) {
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareError', text: 'Tiddler not found.' });
+				return null;
+			}
+			const rawTtl = params.ttlSeconds ?? this.wiki.getTiddlerText('$:/temp/TiddlyPWAShareTtl', '604800');
+			const ttlSeconds = Number(rawTtl) || 604800;
+			const rawMaxViews = params.maxViews !== undefined
+				? params.maxViews
+				: this.wiki.getTiddlerText('$:/temp/TiddlyPWAShareMaxViews', '').trim();
+			const maxViews = rawMaxViews !== '' && rawMaxViews !== null && rawMaxViews !== undefined
+				? Number(rawMaxViews)
+				: null;
+			const includeTags = params.includeTags !== undefined
+				? Boolean(params.includeTags)
+				: this.wiki.getTiddlerText('$:/temp/TiddlyPWAShareIncludeTags', 'no').trim() === 'yes';
+
+			try {
+				this.wiki.deleteTiddler('$:/temp/TiddlyPWAShareError');
+				const result = await shareLinkMod.createShareLink({
+					rpcRequest: (payload) => this.rpcToServer(server, payload),
+					tiddler,
+					wiki: this.wiki,
+					shareMetaKey: this.shareMetaKey,
+					baseUrl: this.buildShareBaseUrl(server),
+					ttlSeconds,
+					maxViews: Number.isFinite(maxViews) && maxViews > 0 ? maxViews : null,
+					includeTags,
+				});
+				this.wiki.addTiddler({ title: '$:/temp/TiddlyPWAShareUrl', text: result.shareUrl });
+				await this.refreshShareLinks().catch(() => {});
+				return result;
+			} catch (e) {
+				this.wiki.addTiddler({
+					title: '$:/temp/TiddlyPWAShareError',
+					text: `Failed to create share link: ${e?.message || e}`,
+				});
+				return null;
+			}
+		}
+
+		async refreshShareLinks() {
+			if (!shareLinkMod) return [];
+			const server = await this.getPrimarySyncServer();
+			if (!server) return [];
+			const shares = await shareLinkMod.listShareLinks({
+				rpcRequest: (payload) => this.rpcToServer(server, payload),
+				shareMetaKey: this.shareMetaKey,
+			});
+			for (const oldTitle of this.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAShareItem')) {
+				this.wiki.deleteTiddler(oldTitle);
+			}
+			for (const s of shares) {
+				this.wiki.addTiddler({
+					title: `$:/temp/TiddlyPWAShareItem/${s.shareId}`,
+					tags: '$:/temp/TiddlyPWAShareItem',
+					'share-id': s.shareId,
+					'share-title': s.title || '(Encrypted)',
+					'share-expires': s.expiresAt ? new Date(s.expiresAt).toISOString() : '',
+					'share-views': s.maxViews ? `${s.viewCount}/${s.maxViews}` : String(s.viewCount ?? 0),
+				});
+			}
+			return shares;
+		}
+
+		async revokeEncryptedShare(shareId) {
+			if (!shareLinkMod || !shareId) return;
+			const server = await this.getPrimarySyncServer();
+			if (!server) return;
+			await shareLinkMod.revokeShareLink({
+				rpcRequest: (payload) => this.rpcToServer(server, payload),
+				shareId,
+			});
+			await this.refreshShareLinks().catch(() => {});
+		}
+
 		async reflectSyncServers() {
+			this.ensureLocalDeviceIdentity();
 			this.startRealtimeMonitor();
 			for (const tidname of this.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAServer')) {
 				this.wiki.deleteTiddler(tidname);
@@ -2592,6 +3337,10 @@ Formatted with `deno fmt`.
 					if (v.includes('<<') || v.includes('{{')) return '';
 					return v;
 				};
+				const rawAllowLocked = this.wiki.getTiddlerText('$:/config/TiddlyPWA/Capture/AllowLockedCapture', 'yes')
+					.trim()
+					.toLowerCase();
+				const allowLockedCapture = rawAllowLocked !== 'no' && rawAllowLocked !== 'false' && rawAllowLocked !== '0';
 				const cache = {
 					title: (title && title !== 'My TiddlyWiki') ? title : 'TiddlyPWA',
 					subtitle: (subtitle && subtitle !== 'a reusable non-linear personal web notebook')
@@ -2603,8 +3352,17 @@ Formatted with `deno fmt`.
 					muted: cleanColor(paletteData['muted-foreground']),
 					accent: cleanColor(paletteData['primary']),
 					colorScheme: cleanColor(paletteTid?.fields?.['color-scheme']),
+					layout: (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth <= 720) ? 'mobile' : 'desktop',
+					hasBiometric: Boolean(
+						this.biometricSession || this.wiki.getTiddlerText('$:/status/TiddlyPWABiometricConfigured', 'no') === 'yes',
+					),
+					allowLockedCapture,
 				};
 				localStorage.setItem(`tiddlypwa-splash:${location.pathname}`, JSON.stringify(cache));
+				localStorage.setItem(
+					`tiddlypwa-allow-locked-capture:${location.pathname}`,
+					allowLockedCapture ? 'yes' : 'no',
+				);
 			} catch (_e) {
 				// Ignore localStorage quota or private browsing errors
 			}
@@ -2722,7 +3480,15 @@ Formatted with `deno fmt`.
 			const categories = {
 				text: { count: 0, bytes: 0 },
 				binary: { count: 0, bytes: 0, lazyCount: 0, hydratedCount: 0 },
+				trash: { count: 0, bytes: 0 },
 			};
+			try {
+				const trashStats = await this.updateTrashCount();
+				categories.trash.count = trashStats.count;
+				categories.trash.bytes = trashStats.bytes;
+			} catch (_e) {
+				// Ignore trash stats error if DB not ready
+			}
 			const allEntries = [];
 			for (const title of this.wiki.allTitles()) {
 				if (
@@ -2951,6 +3717,7 @@ Formatted with `deno fmt`.
 				title: '$:/status/TiddlyPWAConflictsCount',
 				text: String(this.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length),
 			});
+			this.syncAppBadge();
 			if (broadcast) {
 				this.broadcastTabEvent({ type: 'conflicts-updated' });
 			}
@@ -3345,15 +4112,22 @@ Formatted with `deno fmt`.
 
 		async exportSingleFile(variables = {}) {
 			if (!$tw.saverHandler?.saveWiki) return;
-			await this.hydrateAllSkinnyBlobs();
-			this.hydrateWikiBlobsTemporarily(() => {
-				$tw.saverHandler.saveWiki({
-					wiki: this.wiki,
-					method: 'download',
-					downloadType: 'text/plain',
-					variables,
+			const runExport = async () => {
+				await this.hydrateAllSkinnyBlobs();
+				this.hydrateWikiBlobsTemporarily(() => {
+					$tw.saverHandler.saveWiki({
+						wiki: this.wiki,
+						method: 'download',
+						downloadType: 'text/plain',
+						variables,
+					});
 				});
-			});
+			};
+			if (this.wakeLock && wakeLockMod) {
+				await this.wakeLock.withWakeLock(wakeLockMod.WAKE_LOCK_REASONS.EXPORT, runExport);
+			} else {
+				await runExport();
+			}
 		}
 
 		ensureSaverHydrationWrapper() {
@@ -3516,6 +4290,12 @@ Formatted with `deno fmt`.
 
 		async initialRead() {
 			this.storyListHash = await this.titlehash('$:/StoryList');
+			let preserveDrafts = false;
+			try {
+				preserveDrafts = globalThis.sessionStorage?.getItem(PRESERVE_DRAFTS_SESSION_KEY) === '1';
+			} catch (_e) {
+				preserveDrafts = false;
+			}
 			const toDecrypt = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
 			this.logger.log('Titles to read: ', toDecrypt.length);
 			console.time('initial decrypt');
@@ -3525,7 +4305,9 @@ Formatted with `deno fmt`.
 				const tid = await this.parseEncryptedTiddler({ thash, ct, iv });
 				if (isDraftTiddler(tid)) {
 					this.db.transaction('tiddlers', 'readwrite').objectStore('tiddlers').delete(thash);
-					return null;
+					if (!preserveDrafts) {
+						return null;
+					}
 				}
 				const b64thash = await b64enc(thash);
 				if (tid?.title) {
@@ -3612,6 +4394,13 @@ Formatted with `deno fmt`.
 			// Adds are batched all together SYNCHRONOUSLY to prevent event handlers from running on every add!
 			// storeTiddler is basically addTiddler but store info to prevent syncer from creating save tasks later
 			for (const tid of toAdd) $tw.syncer.storeTiddler(tid);
+			if (preserveDrafts) {
+				try {
+					globalThis.sessionStorage?.removeItem(PRESERVE_DRAFTS_SESSION_KEY);
+				} catch (_e) {
+					// ignore
+				}
+			}
 			const deletedRecords = toDecrypt.filter((r) => r.deleted);
 			if (deletedRecords.length > 0 && this.tiddlersInFile.size > 0) {
 				const deletedHashes = new Set(await Promise.all(deletedRecords.map((r) => b64enc(r.thash))));
@@ -3737,6 +4526,22 @@ Formatted with `deno fmt`.
 				false,
 				['encrypt', 'decrypt'],
 			);
+			this.deviceMetaKey = await crypto.subtle.deriveKey(
+				{ name: 'HKDF', hash: 'SHA-256', salt: utfenc.encode('tiddly.pwa.devices'), info: new Uint8Array() },
+				basekey,
+				{ name: 'AES-GCM', length: 256 },
+				false,
+				['encrypt', 'decrypt'],
+			);
+			this.shareMetaKey = shareLinkMod && typeof shareLinkMod.deriveShareMetaKey === 'function'
+				? await shareLinkMod.deriveShareMetaKey(basekey)
+				: await crypto.subtle.deriveKey(
+					{ name: 'HKDF', hash: 'SHA-256', salt: utfenc.encode('tiddly.pwa.shares'), info: new Uint8Array() },
+					basekey,
+					{ name: 'AES-GCM', length: 256 },
+					false,
+					['encrypt', 'decrypt'],
+				);
 			try {
 				const edSeed = new Uint8Array(
 					await crypto.subtle.deriveBits(
@@ -3783,15 +4588,406 @@ Formatted with `deno fmt`.
 		}
 
 		/**
-		 * Unlock the wiki using a WebAuthn PRF-wrapped biometric session record.
+		 * Probe WebAuthn PRF capability and publish status tiddlers.
+		 * @returns {Promise<'yes' | 'unknown' | 'no'>}
+		 */
+		async probeBiometricCapabilities() {
+			const available = Boolean(
+				typeof globalThis !== 'undefined' && globalThis.PublicKeyCredential && globalThis.isSecureContext,
+			);
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricAvailable',
+				text: available ? 'yes' : 'no',
+			});
+			let prfSupported = 'unknown';
+			if (!available) {
+				prfSupported = 'no';
+			} else if (typeof globalThis.PublicKeyCredential.getClientCapabilities === 'function') {
+				try {
+					const caps = await globalThis.PublicKeyCredential.getClientCapabilities();
+					if (caps && typeof caps === 'object' && 'extension:prf' in caps) {
+						prfSupported = caps['extension:prf'] ? 'yes' : 'no';
+					}
+				} catch (_e) {
+					prfSupported = 'unknown';
+				}
+			}
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricPrfSupported',
+				text: prfSupported,
+			});
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricPendingStep2',
+				text: this.pendingBiometricStep2 ? 'yes' : 'no',
+			});
+			return /** @type {'yes' | 'unknown' | 'no'} */ (prfSupported);
+		}
+
+		/**
+		 * Reflect configured PRF / biometric slots into `$:/temp/TiddlyPWAPrfSlot` tiddlers.
+		 * @returns {Promise<void>}
+		 */
+		async reflectPrfSlots() {
+			const existingSlotTids = this.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAPrfSlot');
+			for (const t of existingSlotTids) {
+				this.wiki.deleteTiddler(t);
+			}
+			const syncedSlots = Array.isArray(this.keyEnvelope?.prfSlots) ? this.keyEnvelope.prfSlots : [];
+			const seenSlotIds = new Set();
+			const entries = [];
+			for (const slot of syncedSlots) {
+				if (!slot || typeof slot.slotId !== 'string') continue;
+				seenSlotIds.add(slot.slotId);
+				let label = 'Synced Passkey';
+				if (this.basebits && slot.labelIv && slot.labelCt) {
+					try {
+						const dec = await cryptoEnvelope.decryptPrfSlotLabel({ dek: this.basebits, slot });
+						if (dec) label = dec;
+					} catch (_e) {
+						label = 'Synced Passkey';
+					}
+				}
+				const createdAt = typeof slot.createdAt === 'number' ? slot.createdAt : 0;
+				entries.push({
+					slotId: slot.slotId,
+					label,
+					synced: slot.synced !== false,
+					createdAt,
+				});
+			}
+			if (this.biometricSession) {
+				const localId = this.biometricSession.slotId || 'local-legacy';
+				if (!seenSlotIds.has(localId)) {
+					let label = 'This Device';
+					if (this.basebits && this.biometricSession.slot?.labelIv && this.biometricSession.slot?.labelCt) {
+						try {
+							const dec = await cryptoEnvelope.decryptPrfSlotLabel({
+								dek: this.basebits,
+								slot: this.biometricSession.slot,
+							});
+							if (dec) label = dec;
+						} catch (_e) {
+							label = 'This Device';
+						}
+					}
+					const createdAt = this.biometricSession.createdAt instanceof Date
+						? this.biometricSession.createdAt.getTime()
+						: (typeof this.biometricSession.createdAt === 'number' ? this.biometricSession.createdAt : 0);
+					entries.push({
+						slotId: localId,
+						label,
+						synced: false,
+						createdAt,
+					});
+				}
+			}
+			for (const entry of entries) {
+				const createdDisplay = entry.createdAt > 0 ? new Date(entry.createdAt).toLocaleDateString() : 'Unknown';
+				this.wiki.addTiddler({
+					title: `$:/temp/TiddlyPWAPrfSlot/${entry.slotId}`,
+					tags: '$:/temp/TiddlyPWAPrfSlot',
+					'slot-id': entry.slotId,
+					label: entry.label,
+					synced: entry.synced ? 'yes' : 'no',
+					'created-at': String(entry.createdAt || 0).padStart(15, '0'),
+					'created-display': createdDisplay,
+				});
+			}
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricConfigured',
+				text: (this.biometricSession || syncedSlots.length > 0) ? 'yes' : 'no',
+			});
+		}
+
+		/**
+		 * Step 1 (or single-step) WebAuthn PRF registration.
+		 * @returns {Promise<void>}
+		 */
+		async handleEnableBiometrics() {
+			if (!this.basebits) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'Please log in with your master password (without Remember Password) before enabling biometrics.',
+				});
+				return;
+			}
+			if (!globalThis.PublicKeyCredential || !globalThis.isSecureContext) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'WebAuthn biometrics is not supported in this browser or context (HTTPS is required).',
+				});
+				return;
+			}
+			const label = (this.wiki.getTiddlerText('$:/temp/TiddlyPWAPrfSlotLabel', '') || '').trim() || 'This Device';
+			const wantSynced = this.wiki.getTiddlerText('$:/temp/TiddlyPWAPrfSlotSynced', 'no').trim() === 'yes' &&
+				Boolean(this.keyEnvelope && this.keyEnvelope.version === 2);
+			try {
+				const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+				const authenticatorSelection = wantSynced
+					? { userVerification: 'required', residentKey: 'required' }
+					: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' };
+				const credential = await navigator.credentials.create({
+					publicKey: {
+						challenge: crypto.getRandomValues(new Uint8Array(32)),
+						rp: { name: 'TiddlyPWA', id: globalThis.location.hostname },
+						user: {
+							id: crypto.getRandomValues(new Uint8Array(16)),
+							name: 'tiddlypwa-user',
+							displayName: 'TiddlyPWA User',
+						},
+						pubKeyCredParams: [
+							{ alg: -7, type: 'public-key' },
+							{ alg: -257, type: 'public-key' },
+						],
+						authenticatorSelection,
+						extensions: {
+							prf: {
+								eval: {
+									first: prfSalt,
+								},
+							},
+						},
+					},
+				});
+				if (!credential || !credential.rawId) {
+					throw new Error('Credential creation returned no rawId');
+				}
+				const credId = new Uint8Array(credential.rawId);
+				const transports = typeof credential.response?.getTransports === 'function'
+					? credential.response.getTransports()
+					: [];
+				const extResults = credential.getClientExtensionResults ? credential.getClientExtensionResults() : null;
+				const prfOutput = extResults?.prf?.results?.first;
+				if (prfOutput) {
+					await this._finishPrfEnrollment({
+						credId,
+						prfSalt,
+						prfOutput: new Uint8Array(prfOutput),
+						transports,
+						label,
+						synced: wantSynced,
+					});
+					return;
+				}
+				if (extResults?.prf?.enabled === true) {
+					this.pendingBiometricStep2 = { credId, prfSalt, transports, label, synced: wantSynced };
+					this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'yes' });
+					this.wiki.addTiddler({
+						title: '$:/status/TiddlyPWABiometricNotice',
+						text: 'Passkey created. Tap "Tap Again to Finish Activation" to derive the encryption key.',
+					});
+					return;
+				}
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'Your device or authenticator does not support the WebAuthn PRF extension for hardware encryption.',
+				});
+			} catch (e) {
+				console.error('Failed to enable biometrics:', e);
+				this.pendingBiometricStep2 = null;
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'Failed to enable biometrics: ' + (e.message || e),
+				});
+			}
+		}
+
+		/**
+		 * Step 2 WebAuthn PRF confirmation (`credentials.get()`) for authenticators that return `prf.enabled` on `create()`.
+		 * @returns {Promise<void>}
+		 */
+		async handleConfirmBiometricsStep2() {
+			const pending = this.pendingBiometricStep2;
+			if (!pending || !this.basebits) {
+				this.pendingBiometricStep2 = null;
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+				return;
+			}
+			try {
+				const assertion = await navigator.credentials.get({
+					publicKey: {
+						challenge: crypto.getRandomValues(new Uint8Array(32)),
+						rpId: globalThis.location.hostname,
+						allowCredentials: [{ id: pending.credId, type: 'public-key' }],
+						userVerification: 'required',
+						extensions: {
+							prf: {
+								eval: {
+									first: pending.prfSalt,
+								},
+							},
+						},
+					},
+				});
+				const extResults = assertion?.getClientExtensionResults ? assertion.getClientExtensionResults() : null;
+				const prfOutput = extResults?.prf?.results?.first;
+				if (!prfOutput) {
+					this.pendingBiometricStep2 = null;
+					this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+					this.wiki.addTiddler({
+						title: '$:/status/TiddlyPWABiometricNotice',
+						text: 'Authenticator did not return PRF output on confirmation.',
+					});
+					return;
+				}
+				await this._finishPrfEnrollment({
+					credId: pending.credId,
+					prfSalt: pending.prfSalt,
+					prfOutput: new Uint8Array(prfOutput),
+					transports: pending.transports,
+					label: pending.label,
+					synced: pending.synced,
+				});
+			} catch (e) {
+				console.error('Failed to confirm biometrics step 2:', e);
+				this.pendingBiometricStep2 = null;
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'Biometric confirmation failed: ' + (e.message || e),
+				});
+			}
+		}
+
+		/**
+		 * Finalize PRF enrollment: create AAD-bound slot, store locally in IDB, and optionally sync to v2 envelope.
+		 * @param {{ credId: Uint8Array, prfSalt: Uint8Array, prfOutput: Uint8Array, transports?: string[], label?: string, synced?: boolean }} params
+		 * @returns {Promise<void>}
+		 */
+		async _finishPrfEnrollment({ credId, prfSalt, prfOutput, transports = [], label = 'This Device', synced = false }) {
+			const rpId = globalThis.location.hostname;
+			const slot = await cryptoEnvelope.createPrfSlot({
+				dek: this.basebits,
+				credId,
+				prfSalt,
+				prfOutput,
+				rpId,
+				label,
+				transports,
+				synced,
+			});
+			const sessionRecord = {
+				mode: 'biometric_prf',
+				version: 2,
+				slotId: slot.slotId,
+				credId: credId.buffer.slice(credId.byteOffset, credId.byteOffset + credId.byteLength),
+				prfSalt,
+				iv: b64dec(slot.iv),
+				ciphertext: b64dec(slot.wrappedDek).buffer,
+				slot,
+				rpId,
+				createdAt: new Date(slot.createdAt),
+			};
+			if (synced && this.keyEnvelope && this.keyEnvelope.version === 2) {
+				const updatedEnvelope = await cryptoEnvelope.addPrfSlot({
+					envelope: this.keyEnvelope,
+					dek: this.basebits,
+					credId,
+					prfSalt,
+					prfOutput,
+					rpId,
+					label,
+					transports,
+					synced: true,
+					slotId: slot.slotId,
+					createdAt: slot.createdAt,
+				});
+				const confirmedVersion = await this.pushKeyEnvelopeToServers(updatedEnvelope);
+				this.keyEnvelope = updatedEnvelope;
+				this.keyEnvelopeVersion = confirmedVersion;
+				await this.saveMetadata();
+			}
+			const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
+			sessionStore.clear();
+			await adb(sessionStore.put(sessionRecord));
+			this.biometricSession = sessionRecord;
+			this.pendingBiometricStep2 = null;
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+			this.wiki.deleteTiddler('$:/temp/TiddlyPWAPrfSlotLabel');
+			this.sessionChannel.postMessage({ remembered: false, biometric: true });
+			await this.reflectPrfSlots();
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricNotice',
+				text: synced
+					? 'Synced Passkey Unlock is now enabled and saved to your encrypted key envelope.'
+					: 'Biometric Unlock is now enabled on this device.',
+			});
+		}
+
+		/**
+		 * Disable local device biometric unlock session.
+		 * @returns {Promise<void>}
+		 */
+		async handleDisableBiometrics() {
+			const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
+			sessionStore.clear();
+			this.biometricSession = null;
+			this.pendingBiometricStep2 = null;
+			this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
+			this.sessionChannel.postMessage({ remembered: false, biometric: false });
+			this.broadcastTabEvent({ type: 'vault-locked' });
+			await this.reflectPrfSlots();
+			this.wiki.addTiddler({
+				title: '$:/status/TiddlyPWABiometricNotice',
+				text: 'Local Biometric Unlock has been disabled.',
+			});
+		}
+
+		/**
+		 * Remove a specific PRF slot from the v2 key envelope and/or local session.
+		 * @param {string} slotId
+		 * @returns {Promise<void>}
+		 */
+		async handleRemovePrfSlot(slotId) {
+			if (!slotId) return;
+			try {
+				let removedSynced = false;
+				if (this.keyEnvelope?.prfSlots?.some((s) => s.slotId === slotId)) {
+					const updated = cryptoEnvelope.removePrfSlot({ envelope: this.keyEnvelope, slotId });
+					const confirmedVersion = await this.pushKeyEnvelopeToServers(updated);
+					this.keyEnvelope = updated;
+					this.keyEnvelopeVersion = confirmedVersion;
+					await this.saveMetadata();
+					removedSynced = true;
+				}
+				if (
+					this.biometricSession &&
+					(this.biometricSession.slotId === slotId || (!this.biometricSession.slotId && slotId === 'local-legacy'))
+				) {
+					const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
+					sessionStore.clear();
+					this.biometricSession = null;
+					this.sessionChannel.postMessage({ remembered: false, biometric: false });
+				}
+				await this.reflectPrfSlots();
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: removedSynced ? 'Passkey slot removed and synced.' : 'Local biometric slot removed.',
+				});
+			} catch (e) {
+				console.error('Failed to remove PRF slot:', e);
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWABiometricNotice',
+					text: 'Failed to remove passkey slot: ' + (e.message || e),
+				});
+			}
+		}
+
+		/**
+		 * Unlock the wiki using a local WebAuthn PRF-wrapped biometric session record
+		 * (supports v2 AAD-bound slots and silently upgrades legacy v0.5.0 records).
 		 * @param {BiometricSessionRecord} sessionRecord
 		 * @returns {Promise<boolean>}
 		 */
 		async unlockWithBiometrics(sessionRecord) {
+			const rpId = sessionRecord.rpId || globalThis.location.hostname;
 			const assertion = await navigator.credentials.get({
 				publicKey: {
 					challenge: crypto.getRandomValues(new Uint8Array(32)),
-					rpId: globalThis.location.hostname,
+					rpId,
 					allowCredentials: [{
 						id: sessionRecord.credId,
 						type: 'public-key',
@@ -3811,32 +5007,318 @@ Formatted with `deno fmt`.
 			if (!prfOutput) {
 				throw new Error('Authenticator did not return PRF key material');
 			}
-			const prfBaseKey = await crypto.subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveKey']);
-			const wrappingKey = await crypto.subtle.deriveKey(
-				{
-					name: 'HKDF',
-					hash: 'SHA-256',
-					salt: sessionRecord.prfSalt,
-					info: utfenc.encode('tiddlypwa.biometric.kek'),
-				},
-				prfBaseKey,
-				{ name: 'AES-GCM', length: 256 },
-				false,
-				['decrypt'],
-			);
-			const decryptedBuffer = await crypto.subtle.decrypt(
-				{ name: 'AES-GCM', iv: sessionRecord.iv },
-				wrappingKey,
-				sessionRecord.ciphertext,
-			);
-			const basebits = new Uint8Array(decryptedBuffer);
+			const prfBytes = new Uint8Array(prfOutput);
+			let basebits;
+			let isLegacy = false;
+			if (sessionRecord.version === 2 && sessionRecord.slot) {
+				basebits = await cryptoEnvelope.unwrapDekWithPrfSlot({
+					slot: sessionRecord.slot,
+					prfOutput: prfBytes,
+					rpId,
+				});
+			} else {
+				isLegacy = true;
+				basebits = await cryptoEnvelope.unwrapLegacyBiometricPrf({
+					prfOutput: prfBytes,
+					prfSalt: sessionRecord.prfSalt,
+					iv: sessionRecord.iv,
+					ciphertext: sessionRecord.ciphertext,
+				});
+			}
 			this.basebits = basebits;
 			await this.deriveKeysFromBasebits(basebits);
 			const verified = await this.initialRead();
 			if (!verified) {
 				throw new Error('Biometric key verification failed');
 			}
+			if (isLegacy) {
+				try {
+					const credBytes = new Uint8Array(sessionRecord.credId);
+					const upgradedSlot = await cryptoEnvelope.createPrfSlot({
+						dek: basebits,
+						credId: credBytes,
+						prfSalt: sessionRecord.prfSalt,
+						prfOutput: prfBytes,
+						rpId,
+						label: 'This Device',
+						synced: false,
+					});
+					const upgradedRecord = {
+						mode: 'biometric_prf',
+						version: 2,
+						slotId: upgradedSlot.slotId,
+						credId: sessionRecord.credId,
+						prfSalt: sessionRecord.prfSalt,
+						iv: b64dec(upgradedSlot.iv),
+						ciphertext: b64dec(upgradedSlot.wrappedDek).buffer,
+						slot: upgradedSlot,
+						rpId,
+						createdAt: sessionRecord.createdAt || new Date(),
+					};
+					const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
+					sessionStore.clear();
+					await adb(sessionStore.put(upgradedRecord));
+					this.biometricSession = upgradedRecord;
+				} catch (_e) {
+					// Keep legacy session if silent upgrade fails
+				}
+			}
 			return true;
+		}
+
+		/**
+		 * Unlock the wiki using synced `prfSlots[]` from the v2 key envelope.
+		 * @param {Array<object>} prfSlots
+		 * @returns {Promise<boolean>}
+		 */
+		async unlockWithSyncedPrfSlots(prfSlots) {
+			if (!Array.isArray(prfSlots) || prfSlots.length === 0) {
+				throw new Error('No synced passkey slots configured');
+			}
+			const rpId = globalThis.location.hostname;
+			const allowCredentials = [];
+			const evalByCredential = {};
+			const slotByB64Url = new Map();
+			for (const slot of prfSlots) {
+				const credBytes = b64dec(slot.credId);
+				const credIdUrl = b64urlEnc(credBytes);
+				allowCredentials.push({
+					id: credBytes,
+					type: 'public-key',
+					...(Array.isArray(slot.transports) && slot.transports.length > 0 ? { transports: slot.transports } : {}),
+				});
+				evalByCredential[credIdUrl] = { first: b64dec(slot.prfSalt) };
+				slotByB64Url.set(credIdUrl, slot);
+			}
+			const prfExt = prfSlots.length === 1
+				? { eval: { first: b64dec(prfSlots[0].prfSalt) }, evalByCredential }
+				: { evalByCredential };
+			const assertion = await navigator.credentials.get({
+				publicKey: {
+					challenge: crypto.getRandomValues(new Uint8Array(32)),
+					rpId,
+					allowCredentials,
+					userVerification: 'required',
+					extensions: { prf: prfExt },
+				},
+			});
+			const extResults = assertion?.getClientExtensionResults ? assertion.getClientExtensionResults() : null;
+			const prfOutput = extResults?.prf?.results?.first;
+			if (!prfOutput) {
+				throw new Error('Authenticator did not return PRF key material');
+			}
+			const matchedUrl = assertion?.rawId ? b64urlEnc(new Uint8Array(assertion.rawId)) : '';
+			const matchedSlot = slotByB64Url.get(matchedUrl) || prfSlots[0];
+			const basebits = await cryptoEnvelope.unwrapDekWithPrfSlot({
+				slot: matchedSlot,
+				prfOutput: new Uint8Array(prfOutput),
+				rpId,
+			});
+			this.basebits = basebits;
+			await this.deriveKeysFromBasebits(basebits);
+			const verified = await this.initialRead();
+			if (!verified) {
+				throw new Error('Synced passkey verification failed');
+			}
+			try {
+				const credBytes = b64dec(matchedSlot.credId);
+				const cachedRecord = {
+					mode: 'biometric_prf',
+					version: 2,
+					slotId: matchedSlot.slotId,
+					credId: credBytes.buffer.slice(credBytes.byteOffset, credBytes.byteOffset + credBytes.byteLength),
+					prfSalt: b64dec(matchedSlot.prfSalt),
+					iv: b64dec(matchedSlot.iv),
+					ciphertext: b64dec(matchedSlot.wrappedDek).buffer,
+					slot: matchedSlot,
+					rpId,
+					createdAt: new Date(matchedSlot.createdAt || Date.now()),
+				};
+				const sessionStore = this.db.transaction('session', 'readwrite').objectStore('session');
+				sessionStore.clear();
+				await adb(sessionStore.put(cachedRecord));
+				this.biometricSession = cachedRecord;
+			} catch (_e) {
+				// Non-fatal if local cache write fails
+			}
+			return true;
+		}
+
+		/**
+		 * Read Auto-Lock and Privacy Veil configuration from `$:/config/TiddlyPWA/*`.
+		 * @returns {object}
+		 */
+		readAutoLockConfig() {
+			const idleMinutes = this.wiki.getTiddlerText('$:/config/TiddlyPWA/AutoLockIdleMinutes', '0');
+			const backgroundSeconds = this.wiki.getTiddlerText('$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds', 'off');
+			const privacyVeilEnabled = this.wiki.getTiddlerText('$:/config/TiddlyPWA/PrivacyVeilEnabled', 'no');
+			const privacyVeilOnBlur = this.wiki.getTiddlerText('$:/config/TiddlyPWA/PrivacyVeilOnBlur', 'no');
+			if (vaultLockMod) {
+				return vaultLockMod.parseAutoLockConfig({
+					idleMinutes,
+					backgroundSeconds,
+					privacyVeilEnabled,
+					privacyVeilOnBlur,
+				});
+			}
+			return {
+				idleTimeoutMs: 0,
+				backgroundGraceMs: null,
+				privacyVeilEnabled: false,
+				veilOnBlur: false,
+			};
+		}
+
+		/**
+		 * Initialize and start the VaultLockController after unlock.
+		 * @returns {void}
+		 */
+		initVaultLock() {
+			if (!vaultLockMod || typeof vaultLockMod.VaultLockController !== 'function') return;
+			if (this.vaultLock) {
+				this.vaultLock.stop();
+				this.vaultLock = null;
+			}
+			const cfg = this.readAutoLockConfig();
+			this.vaultLock = new vaultLockMod.VaultLockController({
+				...cfg,
+				onLock: (reason) => {
+					this.lockVault({ reason });
+				},
+				onActivity: (at) => {
+					this.broadcastTabEvent({ type: 'vault-activity', at });
+				},
+				isBusy: () => Boolean(this.isSyncing),
+			});
+			this.vaultLock.start();
+			try {
+				const prevReason = globalThis.sessionStorage?.getItem(LOCKED_REASON_SESSION_KEY);
+				if (prevReason) {
+					globalThis.sessionStorage.removeItem(LOCKED_REASON_SESSION_KEY);
+					this.wiki.addTiddler({
+						title: '$:/status/TiddlyPWALockNotice',
+						text: prevReason === 'manual' ? 'Wiki was locked manually.' : `Wiki was auto-locked (${prevReason}).`,
+					});
+				}
+			} catch (_e) {
+				// ignore sessionStorage errors
+			}
+		}
+
+		/**
+		 * Live-update VaultLockController when `$:/config/TiddlyPWA/AutoLock*` or `PrivacyVeil*` change.
+		 * @returns {void}
+		 */
+		syncVaultLockConfig() {
+			if (!this.vaultLock) return;
+			const cfg = this.readAutoLockConfig();
+			this.vaultLock.configure(cfg);
+		}
+
+		/**
+		 * Cryptographically hard-lock the vault: preserve open drafts in encrypted IDB,
+		 * stop SSE, broadcast vault-locked to sibling tabs, zeroize in-memory keys and blobs,
+		 * and reload cleanly to wipe JS heap and DOM.
+		 * @param {{ reason?: string, fromBroadcast?: boolean }} [options]
+		 * @returns {Promise<void>}
+		 */
+		async lockVault({ reason = 'manual', fromBroadcast = false } = {}) {
+			if (this._isLockingVault) return;
+			this._isLockingVault = true;
+			try {
+				if (this.vaultLock) {
+					this.vaultLock.stop();
+				}
+				if (typeof document !== 'undefined' && document.documentElement?.classList) {
+					document.documentElement.classList.add('tiddlypwa-veiled');
+				}
+				try {
+					$tw.syncer?.processTaskQueue?.();
+				} catch (_e) {
+					// ignore syncer flush errors
+				}
+				if (this.db && this.mackey && this.enckeys) {
+					const draftTitles = [];
+					for (const title of this.wiki.allTitles()) {
+						const tid = this.wiki.getTiddler(title);
+						if (tid && isDraftTiddler(tid)) {
+							draftTitles.push(title);
+						}
+					}
+					for (const draftTitle of draftTitles) {
+						const draftTid = this.wiki.getTiddler(draftTitle);
+						if (draftTid) {
+							try {
+								await this._saveTiddler(draftTid);
+							} catch (e) {
+								console.warn('Could not persist draft before lock:', draftTitle, e);
+							}
+						}
+					}
+					const storyListTid = this.wiki.getTiddler('$:/StoryList');
+					if (storyListTid) {
+						try {
+							await this._saveTiddler(storyListTid);
+						} catch (_e) {
+							// ignore storylist save error
+						}
+					}
+				}
+				try {
+					globalThis.sessionStorage?.setItem(PRESERVE_DRAFTS_SESSION_KEY, '1');
+					globalThis.sessionStorage?.setItem(LOCKED_REASON_SESSION_KEY, String(reason));
+				} catch (_e) {
+					// ignore sessionStorage errors
+				}
+				this.stopRealtimeMonitor('paused');
+				if (this.syncAbort) {
+					try {
+						this.syncAbort.abort();
+					} catch (_e) {
+						// ignore abort errors
+					}
+				}
+				if (!fromBroadcast) {
+					this.broadcastTabEvent({ type: 'vault-locked', reason });
+				}
+				if (this.basebits instanceof Uint8Array) {
+					this.basebits.fill(0);
+				}
+				this.basebits = null;
+				this.enckeys = null;
+				this.mackey = null;
+				this.pushKey = null;
+				this.deviceMetaKey = null;
+				this.shareMetaKey = null;
+				this.watcherSignKey = null;
+				this.watcherPubKeyB64 = null;
+				if (this.blobRegistry) {
+					for (const uri of Array.from(this.blobRegistry.keys())) {
+						try {
+							URL.revokeObjectURL(uri);
+						} catch (_e) {
+							// ignore revoke errors
+						}
+					}
+					this.blobRegistry.clear();
+				}
+				this.blobCache?.clear?.();
+				this.appWikiDirty = false;
+				if ($tw.syncer) {
+					$tw.syncer.isDirty = () => false;
+				}
+				if ($tw.saverHandler) {
+					$tw.saverHandler.isDirty = () => false;
+				}
+				if (Array.isArray($tw.unloadTasks)) {
+					$tw.unloadTasks.length = 0;
+				}
+				globalThis.onbeforeunload = null;
+				globalThis.location.reload();
+			} catch (e) {
+				this._isLockingVault = false;
+				console.error('Failed to lock vault:', e);
+			}
 		}
 
 		async updatePairUrl() {
@@ -4217,9 +5699,36 @@ Formatted with `deno fmt`.
 							$tw.wiki.addTiddler({ title: '$:/info/url/hash', text: '' });
 						}
 					}
+					const rawClipz = hashParams.get('clipz');
+					const rawClip = hashParams.get('clip');
+					if (rawClipz || rawClip) {
+						history.replaceState(null, '', location.pathname + location.search);
+						$tw.locationHash = '#';
+						if ($tw.wiki && $tw.wiki.tiddlerExists('$:/info/url/hash')) {
+							$tw.wiki.addTiddler({ title: '$:/info/url/hash', text: '' });
+						}
+						try {
+							await this.stageWebClipFromHashParam(rawClipz || rawClip, Boolean(rawClipz));
+						} catch (clipErr) {
+							console.error('Failed to decode/stage #clipz=/#clip= fragment:', clipErr);
+						}
+					}
 				} catch (e) {
 					console.error('Failed to parse URL hash pairing params', e);
 				}
+			}
+			try {
+				const osLaunch = this.getOsLaunch();
+				if (osLaunch && typeof osLaunch.parseActionFromUrl === 'function') {
+					const earlyAction = osLaunch.parseActionFromUrl(location.search);
+					// Preserve ?action=quick-capture for BootstrapModal scratchpad auto-focus while locked;
+					// os-launch.js captures and scrubs it once mounted/unlocked.
+					if (earlyAction && earlyAction !== 'quick-capture') {
+						osLaunch.captureActionFromLocation(globalThis);
+					}
+				}
+			} catch (e) {
+				console.warn('Failed to capture early OS launch action:', e);
 			}
 			this.wiki.addTiddler({
 				title: '$:/status/TiddlyPWABiometricAvailable',
@@ -4355,7 +5864,8 @@ Formatted with `deno fmt`.
 					this.basebits = null;
 				}
 			}
-			if (this.biometricSession && !this.enckeys) {
+			const hasSyncedPrfSlots = Array.isArray(this.keyEnvelope?.prfSlots) && this.keyEnvelope.prfSlots.length > 0;
+			if ((this.biometricSession || hasSyncedPrfSlots) && !this.enckeys) {
 				let bioUnlocked = false;
 				// Waiting on the user from here on: let the page render behind the prompt meanwhile
 				this.releaseBoot();
@@ -4363,7 +5873,11 @@ Formatted with `deno fmt`.
 					const doBiometric = async () => {
 						this.modal.setProgress(null, 'Authenticating with biometrics…');
 						try {
-							await this.unlockWithBiometrics(this.biometricSession);
+							if (this.biometricSession) {
+								await this.unlockWithBiometrics(this.biometricSession);
+							} else {
+								await this.unlockWithSyncedPrfSlots(this.keyEnvelope.prfSlots);
+							}
 							bioUnlocked = true;
 							this.modal.close();
 							delete this.modal;
@@ -4609,9 +6123,7 @@ Formatted with `deno fmt`.
 				// Waiting on the user from here on: let the page render behind the prompt meanwhile
 				this.releaseBoot();
 				const AW = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js').ArgonWorker;
-				const argon = new AW();
 				try {
-					await argon.ready;
 					let checked = false;
 					while (!checked) {
 						const secret = await this.modal.formSubmitted();
@@ -4637,7 +6149,7 @@ Formatted with `deno fmt`.
 									const slotSalt = b64dec(this.keyEnvelope.passphraseSlot.salt);
 									this.salt = slotSalt;
 									console.time('hash');
-									const kekBytes = await argon.hash(utfenc.encode(secret), slotSalt, {
+									const kekBytes = await AW.hashOnce(utfenc.encode(secret), slotSalt, {
 										m: kdf.m,
 										t: kdf.t,
 										p: kdf.p,
@@ -4650,7 +6162,7 @@ Formatted with `deno fmt`.
 								}
 							} else {
 								console.time('hash');
-								basebits = await argon.hash(utfenc.encode(secret), this.salt, { m: 1 << 17, t: 2 });
+								basebits = await AW.hashOnce(utfenc.encode(secret), this.salt, { m: 1 << 17, t: 2 });
 								console.timeEnd('hash');
 							}
 							this.basebits = basebits;
@@ -4699,7 +6211,7 @@ Formatted with `deno fmt`.
 						}
 					}
 				} finally {
-					argon.terminate();
+					AW.disposePrewarmed?.();
 				}
 				if (freshDb || envelopeUpdatedFromBootstrap) {
 					await this.saveMetadata();
@@ -4731,28 +6243,35 @@ Formatted with `deno fmt`.
 				delete this.modal;
 			}
 			this.releaseBoot();
+			this.initVaultLock();
+			this.syncWakeLockPin();
+			this.syncAppBadge({ clearUnreadPush: true });
 			(async () => {
+				await this.drainStagedCaptures();
+				try {
+					const osLaunch = this.getOsLaunch();
+					if (osLaunch && typeof osLaunch.flushPending === 'function') {
+						await osLaunch.flushPending($tw);
+					}
+				} catch (e) {
+					console.warn('Failed to flush pending OS launch actions:', e);
+				}
+				await this.stripExpiredLocalTrashPayloads();
+				await this.updateTrashCount();
 				await this.reflectSyncServers();
+				await this.updateTrashCount();
 				await this.reflectStorageInfo();
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWASalt',
 					text: await b64enc(this.salt),
 				});
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWABiometricAvailable',
-					text: (typeof globalThis !== 'undefined' && globalThis.PublicKeyCredential && globalThis.isSecureContext)
-						? 'yes'
-						: 'no',
-				});
-				this.wiki.addTiddler({
-					title: '$:/status/TiddlyPWABiometricConfigured',
-					text: this.biometricSession ? 'yes' : 'no',
-				});
+				await this.probeBiometricCapabilities();
 				this.wiki.addTiddler({
 					title: '$:/status/TiddlyPWAMasterKeyInMemory',
 					text: this.basebits ? 'yes' : 'no',
 				});
 				this.reflectCryptoStatus();
+				await this.reflectPrfSlots();
 				await this.updatePairUrl();
 			})().catch((e) => console.error(e));
 			this.ensureSaverHydrationWrapper();
@@ -5137,7 +6656,287 @@ Formatted with `deno fmt`.
 		}
 
 		/**
-		 * Write an encrypted tombstone record for a deleted tiddler in IndexedDB.
+		 * Read `$:/config/TiddlyPWA/TrashRetentionDays` (default 30, 0 disables soft-delete retention, max 90).
+		 * @returns {number}
+		 */
+		getTrashRetentionDays() {
+			const raw = this.wiki.getTiddlerText(
+				'$:/config/TiddlyPWA/TrashRetentionDays',
+				String(DEFAULT_TRASH_RETENTION_DAYS),
+			)
+				.trim();
+			const parsed = Number(raw);
+			if (!Number.isFinite(parsed)) return DEFAULT_TRASH_RETENTION_DAYS;
+			return Math.min(MAX_TRASH_RETENTION_DAYS, Math.max(0, Math.round(parsed)));
+		}
+
+		/**
+		 * Count soft-deleted tiddlers with retained ciphertexts in IndexedDB and update `$:/status/TiddlyPWATrashCount`.
+		 * @returns {Promise<{ count: number, bytes: number }>}
+		 */
+		async updateTrashCount() {
+			if (!this.db) return { count: 0, bytes: 0 };
+			const all = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
+			let count = 0;
+			let bytes = 0;
+			for (const rec of all) {
+				if (rec && rec.deleted && rec.iv && rec.ct) {
+					count += 1;
+					bytes += (rec.ct?.byteLength || 0) + (rec.sbct?.byteLength || 0);
+				}
+			}
+			const nextText = String(count);
+			if (this.wiki.getTiddlerText('$:/status/TiddlyPWATrashCount', '') !== nextText) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWATrashCount', text: nextText });
+			}
+			return { count, bytes };
+		}
+
+		/**
+		 * Strip expired local soft-delete payloads past the configured retention window without bumping mtime.
+		 * @returns {Promise<number>}
+		 */
+		async stripExpiredLocalTrashPayloads() {
+			if (!this.db) return 0;
+			const retentionDays = this.getTrashRetentionDays();
+			const cutoffMs = retentionDays <= 0 ? Date.now() : Date.now() - retentionDays * TRASH_DAY_MS;
+			const all = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
+			const expired = all.filter((rec) => {
+				if (!rec || !rec.deleted || (!rec.ct && !rec.sbct)) return false;
+				const mtimeMs = rec.mtime instanceof Date ? rec.mtime.getTime() : new Date(rec.mtime).getTime();
+				return Number.isFinite(mtimeMs) && mtimeMs < cutoffMs;
+			});
+			if (expired.length === 0) return 0;
+			await this.writeIdbInChunks(expired, (store, rec) => {
+				store.put({
+					...rec,
+					iv: undefined,
+					ct: undefined,
+					sbiv: undefined,
+					sbct: undefined,
+				});
+			});
+			return expired.length;
+		}
+
+		/**
+		 * List all soft-deleted tiddlers currently recoverable from local IndexedDB Trash.
+		 * @returns {Promise<Array<{ thash: Uint8Array, b64thash: string, title: string, tags: string[], type: string, deletedAt: number, expiresAt: number, byteSize: number, hasBody: boolean, bodyStripped: boolean }>>}
+		 */
+		async listTrashItems() {
+			if (!this.db || !this.enckeys) return [];
+			const retentionDays = this.getTrashRetentionDays();
+			const retentionMs = (retentionDays > 0 ? retentionDays : DEFAULT_TRASH_RETENTION_DAYS) * TRASH_DAY_MS;
+			const all = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
+			const trashRecords = all.filter((rec) => rec && rec.deleted && rec.iv && rec.ct);
+			if (trashRecords.length === 0) {
+				if (this.wiki.getTiddlerText('$:/status/TiddlyPWATrashCount', '') !== '0') {
+					this.wiki.addTiddler({ title: '$:/status/TiddlyPWATrashCount', text: '0' });
+				}
+				return [];
+			}
+			const decryptMeta = async (rec) => {
+				try {
+					const tid = await this.parseEncryptedTiddler(rec);
+					const b64thash = await b64enc(rec.thash);
+					const deletedAt = rec.mtime instanceof Date ? rec.mtime.getTime() : new Date(rec.mtime).getTime();
+					const tags = Array.isArray(tid.tags)
+						? tid.tags.filter((t) => typeof t === 'string' && t.length > 0)
+						: (typeof tid.tags === 'string' && tid.tags.trim() ? $tw.utils.parseStringArray(tid.tags) || [] : []);
+					const type = typeof tid.type === 'string' && tid.type ? tid.type : 'text/vnd.tiddlywiki';
+					const byteSize = (rec.ct?.byteLength || 0) + (rec.sbct?.byteLength || 0);
+					const hasBody = Boolean(rec.sbiv && rec.sbct) || (typeof tid.text === 'string' && tid.text.length > 0);
+					const bodyStripped = Boolean(this.isBinaryContentType(type) && !(rec.sbiv && rec.sbct) && !tid.text);
+					return {
+						thash: new Uint8Array(rec.thash),
+						b64thash,
+						title: typeof tid.title === 'string' && tid.title ? tid.title : '(Untitled)',
+						tags,
+						type,
+						deletedAt: Number.isFinite(deletedAt) ? deletedAt : 0,
+						expiresAt: Number.isFinite(deletedAt) ? deletedAt + retentionMs : 0,
+						byteSize,
+						hasBody,
+						bodyStripped,
+					};
+				} catch (_e) {
+					return null;
+				}
+			};
+			const results = await processInChunks(trashRecords, decryptMeta, {
+				chunkSize: 24,
+				concurrency: 6,
+				yieldToEventLoop: true,
+			});
+			const items = results.filter(Boolean);
+			items.sort((a, b) => b.deletedAt - a.deletedAt);
+			const nextCountText = String(items.length);
+			if (this.wiki.getTiddlerText('$:/status/TiddlyPWATrashCount', '') !== nextCountText) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWATrashCount', text: nextCountText });
+			}
+			return items;
+		}
+
+		/**
+		 * Lazily decrypt a single trashed tiddler's metadata and body for preview.
+		 * @param {string} b64thash
+		 * @returns {Promise<{ b64thash: string, title: string, type: string, tags: string[], text: string, fields: Record<string, unknown>, bodyTruncated: boolean } | null>}
+		 */
+		async previewTrashItem(b64thash) {
+			if (!this.db || !this.enckeys || !b64thash) return null;
+			const thashBytes = b64dec(b64thash);
+			if (!thashBytes) return null;
+			const rec = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').get(thashBytes.buffer));
+			if (!rec || !rec.deleted || !rec.iv || !rec.ct) return null;
+			const tid = await this.parseEncryptedTiddler(rec);
+			const type = typeof tid.type === 'string' && tid.type ? tid.type : 'text/vnd.tiddlywiki';
+			let text = typeof tid.text === 'string' ? tid.text : '';
+			let bodyTruncated = false;
+			if (rec.sbiv && rec.sbct) {
+				const decryptedBuf = await crypto.subtle.decrypt(
+					{ name: 'AES-GCM', iv: rec.sbiv },
+					this.enckey(rec.thash),
+					rec.sbct,
+				);
+				if (this.isBinaryContentType(type)) {
+					text = await b64enc(decryptedBuf);
+				} else {
+					text = await decodeData(decryptedBuf);
+				}
+			} else if (this.isBinaryContentType(type) && !text) {
+				bodyTruncated = true;
+			}
+			const tags = Array.isArray(tid.tags)
+				? tid.tags.filter((t) => typeof t === 'string' && t.length > 0)
+				: (typeof tid.tags === 'string' && tid.tags.trim() ? $tw.utils.parseStringArray(tid.tags) || [] : []);
+			return {
+				b64thash,
+				title: typeof tid.title === 'string' && tid.title ? tid.title : '(Untitled)',
+				type,
+				tags,
+				text,
+				fields: { ...tid, text },
+				bodyTruncated,
+			};
+		}
+
+		/**
+		 * Restore a soft-deleted tiddler from Trash back into `$tw.wiki` and IndexedDB.
+		 * @param {string} b64thash
+		 * @param {{ asCopy?: boolean }} [options]
+		 * @returns {Promise<{ ok: boolean, restoredTitle?: string, conflict?: boolean, existingTitle?: string, error?: string }>}
+		 */
+		async restoreTrashItem(b64thash, options = {}) {
+			if (!this.db || !this.enckeys || !b64thash) {
+				return { ok: false, error: 'Storage is not ready.' };
+			}
+			const thashBytes = b64dec(b64thash);
+			if (!thashBytes) return { ok: false, error: 'Invalid trash item identifier.' };
+			const rec = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').get(thashBytes.buffer));
+			if (!rec || !rec.deleted || !rec.iv || !rec.ct) {
+				return { ok: false, error: 'Trash item not found or payload already purged.' };
+			}
+			const tid = await this.parseEncryptedTiddler(rec);
+			const origTitle = typeof tid.title === 'string' && tid.title ? tid.title : 'Restored Tiddler';
+			if (this.wiki.tiddlerExists(origTitle) && !options.asCopy) {
+				return { ok: false, conflict: true, existingTitle: origTitle };
+			}
+			let targetTitle = origTitle;
+			if (options.asCopy) {
+				let candidate = `${origTitle} (Restored)`;
+				let suffix = 2;
+				while (this.wiki.tiddlerExists(candidate)) {
+					candidate = `${origTitle} (Restored ${suffix++})`;
+				}
+				targetTitle = candidate;
+			}
+			const restoredFields = { ...tid, title: targetTitle };
+			delete restoredFields._is_skinny;
+			delete restoredFields._blob_size;
+			if (rec.sbiv && rec.sbct) {
+				const decryptedBuf = await crypto.subtle.decrypt(
+					{ name: 'AES-GCM', iv: rec.sbiv },
+					this.enckey(rec.thash),
+					rec.sbct,
+				);
+				if (this.isBinaryContentType(restoredFields.type)) {
+					const targetThash = await this.titlehash(targetTitle);
+					const targetB64 = await b64enc(targetThash);
+					const blobUrl = await this.registerBinaryBlob(targetTitle, decryptedBuf, restoredFields.type, targetB64);
+					restoredFields._canonical_uri = blobUrl;
+					delete restoredFields.text;
+				} else {
+					restoredFields.text = await decodeData(decryptedBuf);
+				}
+			}
+			const newTiddler = new $tw.Tiddler(restoredFields);
+			this.wiki.addTiddler(newTiddler);
+			await this._saveTiddler(newTiddler);
+			await this.updateTrashCount();
+			if (!this.broadcastTabEvent({ type: 'tiddlers-updated', titles: [targetTitle], deletedTitles: [] })) {
+				this.changesChannel.postMessage({ title: targetTitle });
+			}
+			this.backgroundSync();
+			return { ok: true, restoredTitle: targetTitle };
+		}
+
+		/**
+		 * Permanently purge selected (or all) soft-deleted tiddlers in Trash, stripping ciphertexts
+		 * to bare tombstones and propagating via sync.
+		 * @param {string[]} [b64thashes]
+		 * @returns {Promise<{ purgedCount: number, freedBytes: number }>}
+		 */
+		async purgeTrashItems(b64thashes) {
+			if (!this.db) return { purgedCount: 0, freedBytes: 0 };
+			const targetSet = Array.isArray(b64thashes) ? new Set(b64thashes) : null;
+			const all = await adb(this.db.transaction('tiddlers').objectStore('tiddlers').getAll());
+			const toPurge = [];
+			let freedBytes = 0;
+			for (const rec of all) {
+				if (!rec || !rec.deleted || (!rec.ct && !rec.iv && !rec.sbct && !rec.sbiv)) continue;
+				if (targetSet) {
+					const b64 = await b64enc(rec.thash);
+					if (!targetSet.has(b64)) continue;
+				}
+				freedBytes += (rec.ct?.byteLength || 0) + (rec.sbct?.byteLength || 0);
+				toPurge.push(rec);
+			}
+			if (toPurge.length === 0) {
+				await this.updateTrashCount();
+				return { purgedCount: 0, freedBytes: 0 };
+			}
+			const nowMs = Date.now();
+			await this.writeIdbInChunks(toPurge, (store, rec) => {
+				let minTime = nowMs;
+				const prevMtime = rec.mtime instanceof Date ? rec.mtime.getTime() : new Date(rec.mtime).getTime();
+				if (Number.isFinite(prevMtime) && prevMtime >= minTime) {
+					minTime = prevMtime + 1;
+				}
+				const maxServerBm = this.maxServerBaseMtimeMs(rec);
+				if (maxServerBm >= minTime) {
+					minTime = maxServerBm + 1;
+				}
+				store.put({
+					thash: rec.thash,
+					iv: undefined,
+					ct: undefined,
+					sbiv: undefined,
+					sbct: undefined,
+					mtime: new Date(minTime),
+					deleted: true,
+					baseMtime: rec.baseMtime !== undefined ? rec.baseMtime : rec.mtime,
+					...(rec.serverSyncState ? { serverSyncState: structuredClone(rec.serverSyncState) } : {}),
+				});
+			});
+			await this.updateTrashCount();
+			await this.reflectStorageInfo();
+			await this.refreshUnsyncedCount();
+			this.backgroundSync();
+			return { purgedCount: toPurge.length, freedBytes };
+		}
+
+		/**
+		 * Write an encrypted soft-delete (or bare) tombstone record for a deleted tiddler in IndexedDB.
 		 * @param {string} title
 		 * @returns {Promise<void>}
 		 */
@@ -5149,6 +6948,8 @@ Formatted with `deno fmt`.
 			this.blobCache.delete(b64thash);
 			this.binaryByteSizes.delete(title);
 			this.releaseBlobForTitle(title);
+			const retentionDays = this.getTrashRetentionDays();
+			const allowSoftTrash = retentionDays > 0 && !isEphemeralTitleForTrash(title);
 			await new Promise((resolve, reject) => {
 				const txn = this.db.transaction('tiddlers', 'readwrite');
 				const store = txn.objectStore('tiddlers');
@@ -5169,12 +6970,16 @@ Formatted with `deno fmt`.
 					if (existing?.mtime instanceof Date && existing.mtime.getTime() >= minTime) {
 						minTime = existing.mtime.getTime() + 1;
 					}
+					const retainSoft = allowSoftTrash && Boolean(existing && existing.iv && existing.ct);
+					const retainBody = retainSoft &&
+						Boolean(existing.sbiv && existing.sbct) &&
+						(existing.sbct.byteLength <= TRASH_BINARY_MAX_BYTES);
 					store.put({
 						thash,
-						iv: undefined,
-						ct: undefined,
-						sbiv: undefined,
-						sbct: undefined,
+						iv: retainSoft ? existing.iv : undefined,
+						ct: retainSoft ? existing.ct : undefined,
+						sbiv: retainBody ? existing.sbiv : undefined,
+						sbct: retainBody ? existing.sbct : undefined,
 						mtime: new Date(minTime),
 						deleted: true,
 						baseMtime,
@@ -5185,6 +6990,7 @@ Formatted with `deno fmt`.
 				txn.oncomplete = () => resolve();
 				txn.onerror = () => reject(txn.error);
 			});
+			await this.updateTrashCount();
 			await this.reflectStorageInfo();
 			await this.refreshUnsyncedCount();
 		}
@@ -5361,9 +7167,10 @@ Formatted with `deno fmt`.
 		 * Caller must hold the per-wiki navigator Web Lock.
 		 * @param {SyncServerRecord} server
 		 * @param {boolean} [all=false] When true, push all local records regardless of dirty state.
+		 * @param {{ keepalive?: boolean }} [options]
 		 * @returns {Promise<Date>} Updated sync watermark timestamp.
 		 */
-		async _syncOneUnlocked(server, all = false) {
+		async _syncOneUnlocked(server, all = false, options = {}) {
 			const { url, token, lastSync = new Date(0) } = server;
 			const serverKey = this.getServerSyncKey(server);
 			this.logger.log('sync started', url, lastSync, all);
@@ -5390,6 +7197,7 @@ Formatted with `deno fmt`.
 					sbiv: sbiv && (await b64enc(sbiv)),
 					mtime,
 					deleted,
+					...(deleted && iv && ct ? { retainPayload: true } : {}),
 					baseMtime: serverBaseMtime instanceof Date
 						? serverBaseMtime.toISOString()
 						: (serverBaseMtime ? new Date(serverBaseMtime).toISOString() : null),
@@ -5397,6 +7205,15 @@ Formatted with `deno fmt`.
 				clientChanges.push(tidjson);
 				localChangesByHash.set(b64hash, tid);
 				this.logger.log('local change', tidjson.thash);
+			}
+			const isBulkSync = Boolean(
+				all ||
+					clientChanges.length >= WAKE_LOCK_BULK_SYNC_THRESHOLD ||
+					clientChanges.some((c) => Boolean(c.sbct)),
+			);
+			const acquiredSyncWakeLock = isBulkSync && Boolean(this.wakeLock && wakeLockMod);
+			if (acquiredSyncWakeLock) {
+				this.wakeLock.acquireWakeLock(wakeLockMod.WAKE_LOCK_REASONS.SYNC).catch(() => {});
 			}
 			this.syncAbort = new AbortController();
 			const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : null;
@@ -5410,33 +7227,45 @@ Formatted with `deno fmt`.
 			let resp;
 			let respJson;
 			const ackPatchesPayload = this.ackedPatchIds.size > 0 ? [...this.ackedPatchIds] : undefined;
+			const bodyStr = JSON.stringify({
+				tiddlypwa: 1,
+				op: 'sync',
+				token,
+				browserToken: this.browserToken,
+				authcode: await b64enc(await this.titlehash(token)),
+				salt: await b64enc(this.salt),
+				now: new Date(), // only for a desync check
+				lastSync,
+				clientChanges,
+				ackPatches: ackPatchesPayload,
+			});
+			const bodyBytes = utfenc.encode(bodyStr).byteLength;
+			const wantKeepalive = Boolean(
+				options?.keepalive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'),
+			);
+			const useKeepalive = wantKeepalive && bodyBytes < KEEPALIVE_MAX_BYTES;
 			try {
 				resp = await fetch(url, {
 					signal: syncSignal,
 					method: 'POST',
+					...(useKeepalive ? { keepalive: true } : {}),
 					headers: {
 						'Content-Type': 'application/json',
 						...(this.browserToken ? { 'X-Client-Id': this.browserToken } : {}),
+						...this.getDeviceAuthHeaders(),
 					},
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'sync',
-						token,
-						browserToken: this.browserToken,
-						authcode: await b64enc(await this.titlehash(token)),
-						salt: await b64enc(this.salt),
-						now: new Date(), // only for a desync check
-						lastSync,
-						clientChanges,
-						ackPatches: ackPatchesPayload,
-					}),
+					body: bodyStr,
 				});
 				if (!resp.ok) {
+					const errCode = await resp
+						.json()
+						.then(({ error }) => error)
+						.catch((_e) => null);
+					if (errCode === 'EDEVICEREVOKED') {
+						this.handleDeviceRevoked();
+					}
 					throw new Error(
-						await resp
-							.json()
-							.then(({ error }) => knownErrors[error] || error)
-							.catch((_e) => 'Server returned error ' + resp.status),
+						(errCode && (knownErrors[errCode] || errCode)) || 'Server returned error ' + resp.status,
 					);
 				}
 				respJson = await resp.json();
@@ -5451,6 +7280,9 @@ Formatted with `deno fmt`.
 				throw new FetchError(e); // so silly that fetch throws inconsistent stuff across browsers
 			} finally {
 				if (syncTimeoutTimer) clearTimeout(syncTimeoutTimer);
+				if (acquiredSyncWakeLock) {
+					this.wakeLock?.releaseWakeLock(wakeLockMod.WAKE_LOCK_REASONS.SYNC).catch(() => {});
+				}
 			}
 			const serverTimeHdr = resp.headers.get('x-server-time');
 			const { serverChanges, appEtag, conflicts, successes, pendingPatches, keyEnvelope, keyEnvelopeVersion } =
@@ -5467,6 +7299,7 @@ Formatted with `deno fmt`.
 				await this.saveMetadata();
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(this.salt) });
 				this.reflectCryptoStatus();
+				await this.reflectPrfSlots();
 			}
 			const conflictSet = new Set(conflicts || []);
 			const successMap = new Map();
@@ -5996,9 +7829,10 @@ Formatted with `deno fmt`.
 		/**
 		 * Synchronize with all configured sync servers sequentially while holding the wiki lock.
 		 * @param {boolean} all
+		 * @param {{ keepalive?: boolean }} [options]
 		 * @returns {Promise<void>}
 		 */
-		async _syncManyUnlocked(all) {
+		async _syncManyUnlocked(all, options = {}) {
 			let hadSuccess = false;
 			let lastError = '';
 			try {
@@ -6016,7 +7850,7 @@ Formatted with `deno fmt`.
 				for (const [key, server] of servers) {
 					try {
 						const wasFirstSync = !server.lastSync || new Date(server.lastSync).getTime() === 0;
-						server.lastSync = await this._syncOneUnlocked(server, all);
+						server.lastSync = await this._syncOneUnlocked(server, all, options);
 						await adb(this.db.transaction('syncservers', 'readwrite').objectStore('syncservers').put(server, key));
 						if (wasFirstSync && this.sseClient && !this.monitorUsingHalftoken && this.isRealtimeLeader) {
 							this.sseClient.disconnect();
@@ -6048,6 +7882,7 @@ Formatted with `deno fmt`.
 				}
 				$tw.syncer.syncFromServer(); // "server" being our local DB that we just updated, actually
 				await this.reflectSyncServers();
+				await this.updateTrashCount();
 				await this.reflectStorageInfo();
 				if (this.afterSyncOnceHook && hadSuccess) {
 					this.afterSyncOnceHook();
@@ -6074,9 +7909,10 @@ Formatted with `deno fmt`.
 		/**
 		 * Trigger a full or incremental sync across all configured sync servers.
 		 * @param {boolean} [all]
+		 * @param {{ keepalive?: boolean }} [options]
 		 * @returns {Promise<void>|undefined}
 		 */
-		sync(all) {
+		sync(all, options = {}) {
 			if (this.isSyncing) {
 				this.wantResync = true;
 				return;
@@ -6087,9 +7923,9 @@ Formatted with `deno fmt`.
 			this.updateSyncUiStatus({ syncing: true });
 			const coord = this.ensureTabCoordinator();
 			if (coord && typeof coord.withSyncLock === 'function') {
-				return coord.withSyncLock(() => this._syncManyUnlocked(all));
+				return coord.withSyncLock(() => this._syncManyUnlocked(all, options));
 			}
-			return navigator.locks.request(`tiddlypwa:${location.pathname}`, (_lck) => this._syncManyUnlocked(all));
+			return navigator.locks.request(`tiddlypwa:${location.pathname}`, (_lck) => this._syncManyUnlocked(all, options));
 		}
 
 		backgroundSync() {

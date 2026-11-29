@@ -13,6 +13,7 @@ export interface SseBrokerOptions {
 export interface SseSubscribeOptions {
 	signal?: AbortSignal;
 	clientId?: string;
+	deviceId?: string;
 }
 
 export type SseSubscribeResult =
@@ -20,6 +21,8 @@ export type SseSubscribeResult =
 	| { ok: false; reason: 'per-wiki' | 'total' };
 
 interface SseSubscriber {
+	clientId?: string;
+	deviceId?: string;
 	send: (chunk: Uint8Array) => void;
 	close: () => void;
 }
@@ -124,6 +127,8 @@ export class SseBroker {
 		};
 
 		const subscriber: SseSubscriber = {
+			clientId: options?.clientId,
+			deviceId: options?.deviceId,
 			send(chunk: Uint8Array) {
 				if (cleaned || !controllerRef) return;
 				try {
@@ -197,6 +202,40 @@ export class SseBroker {
 			sub.send(frame);
 		}
 		return nextRev;
+	}
+
+	disconnectClient(wikiId: string, deviceOrClientId: string): number {
+		if (!deviceOrClientId) return 0;
+		const subs = this.#subscribers.get(wikiId);
+		if (!subs || subs.size === 0) return 0;
+		let closed = 0;
+		for (const sub of [...subs]) {
+			if (sub.deviceId === deviceOrClientId || sub.clientId === deviceOrClientId) {
+				sub.close();
+				closed++;
+			}
+		}
+		return closed;
+	}
+
+	isDeviceOnline(wikiId: string, deviceId: string): boolean {
+		if (!deviceId) return false;
+		const subs = this.#subscribers.get(wikiId);
+		if (!subs) return false;
+		for (const sub of subs) {
+			if (sub.deviceId === deviceId) return true;
+		}
+		return false;
+	}
+
+	onlineDeviceIds(wikiId: string): Set<string> {
+		const out = new Set<string>();
+		const subs = this.#subscribers.get(wikiId);
+		if (!subs) return out;
+		for (const sub of subs) {
+			if (sub.deviceId) out.add(sub.deviceId);
+		}
+		return out;
 	}
 
 	closeAll(): void {

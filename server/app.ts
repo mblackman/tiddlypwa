@@ -3,6 +3,7 @@ import { brotliCompress, brotliDecompress, constants as zlibConstants } from 'no
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { renderHomePage } from './pages.ts';
+import { createShareRouteHandlers, ShareDatastore } from './share_routes.ts';
 import { Datastore, Tiddler, Wiki } from './data.d.ts';
 import { SseBroker } from './sse.ts';
 import { broadcastWikiPush, decodeBase64Flexible, getOrCreateVapidKeys, VapidKeys } from './webpush.ts';
@@ -169,7 +170,26 @@ function isValidAuthcode(authcode: unknown): authcode is string {
 	return typeof authcode === 'string' && authcode.length >= 1 && authcode.length <= 256;
 }
 
-const MAX_KEY_ENVELOPE_BYTES = 16 * 1024;
+const MAX_KEY_ENVELOPE_BYTES = 32 * 1024;
+const MAX_PRF_SLOTS = 8;
+const MAX_PRF_CRED_ID_BYTES = 1024;
+const MAX_PRF_LABEL_CT_BYTES = 256;
+const MAX_PRF_TRANSPORTS = 8;
+const PRF_SLOT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const PRF_TRANSPORT_RE = /^[a-z0-9-]{1,32}$/i;
+
+interface CanonicalPrfSlot {
+	slotId: string;
+	credId: string;
+	prfSalt: string;
+	iv: string;
+	wrappedDek: string;
+	transports?: string[];
+	synced?: boolean;
+	labelIv?: string;
+	labelCt?: string;
+	createdAt: number;
+}
 
 function validateEnvelopeSlot(
 	slot: unknown,
@@ -191,6 +211,78 @@ function validateEnvelopeSlot(
 			iv: s.iv,
 			wrappedDek: s.wrappedDek,
 		};
+	} catch (_e) {
+		return null;
+	}
+}
+
+function validatePrfSlot(slot: unknown): CanonicalPrfSlot | null {
+	if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return null;
+	const s = slot as Record<string, unknown>;
+	// Zero-knowledge invariant: never accept plaintext labels on the server
+	if (s.label !== undefined) return null;
+	if (typeof s.slotId !== 'string' || !PRF_SLOT_ID_RE.test(s.slotId)) return null;
+	if (
+		typeof s.credId !== 'string' ||
+		typeof s.prfSalt !== 'string' ||
+		typeof s.iv !== 'string' ||
+		typeof s.wrappedDek !== 'string'
+	) {
+		return null;
+	}
+	if (typeof s.createdAt !== 'number' || !Number.isSafeInteger(s.createdAt) || s.createdAt < 0) {
+		return null;
+	}
+	if (s.synced !== undefined && typeof s.synced !== 'boolean') return null;
+	let transports: string[] | undefined;
+	if (s.transports !== undefined) {
+		if (!Array.isArray(s.transports) || s.transports.length > MAX_PRF_TRANSPORTS) return null;
+		transports = [];
+		for (const t of s.transports) {
+			if (typeof t !== 'string' || !PRF_TRANSPORT_RE.test(t)) return null;
+			transports.push(t);
+		}
+	}
+	const hasLabelIv = s.labelIv !== undefined && s.labelIv !== null;
+	const hasLabelCt = s.labelCt !== undefined && s.labelCt !== null;
+	if (hasLabelIv !== hasLabelCt) return null;
+	try {
+		const credBytes = decodeBase64(s.credId);
+		const saltBytes = decodeBase64(s.prfSalt);
+		const ivBytes = decodeBase64(s.iv);
+		const wrappedBytes = decodeBase64(s.wrappedDek);
+		if (
+			credBytes.byteLength < 1 || credBytes.byteLength > MAX_PRF_CRED_ID_BYTES ||
+			saltBytes.byteLength !== 32 ||
+			ivBytes.byteLength !== 12 ||
+			wrappedBytes.byteLength !== 48
+		) {
+			return null;
+		}
+		const canonical: CanonicalPrfSlot = {
+			slotId: s.slotId,
+			credId: s.credId,
+			prfSalt: s.prfSalt,
+			iv: s.iv,
+			wrappedDek: s.wrappedDek,
+			...(transports !== undefined ? { transports } : {}),
+			...(s.synced !== undefined ? { synced: s.synced } : {}),
+			createdAt: s.createdAt,
+		};
+		if (hasLabelIv && hasLabelCt) {
+			if (typeof s.labelIv !== 'string' || typeof s.labelCt !== 'string') return null;
+			const labelIvBytes = decodeBase64(s.labelIv);
+			const labelCtBytes = decodeBase64(s.labelCt);
+			if (
+				labelIvBytes.byteLength !== 12 ||
+				labelCtBytes.byteLength < 16 || labelCtBytes.byteLength > MAX_PRF_LABEL_CT_BYTES
+			) {
+				return null;
+			}
+			canonical.labelIv = s.labelIv;
+			canonical.labelCt = s.labelCt;
+		}
+		return canonical;
 	} catch (_e) {
 		return null;
 	}
@@ -221,11 +313,28 @@ function validateKeyEnvelopeV2(
 		recoverySlot = validateEnvelopeSlot(env.recoverySlot);
 		if (!recoverySlot) return { valid: false };
 	}
+	let prfSlots: CanonicalPrfSlot[] | undefined;
+	if (env.prfSlots !== undefined) {
+		if (!Array.isArray(env.prfSlots) || env.prfSlots.length > MAX_PRF_SLOTS) {
+			return { valid: false };
+		}
+		prfSlots = [];
+		const seenSlotIds = new Set<string>();
+		for (const item of env.prfSlots) {
+			const validated = validatePrfSlot(item);
+			if (!validated || seenSlotIds.has(validated.slotId)) {
+				return { valid: false };
+			}
+			seenSlotIds.add(validated.slotId);
+			prfSlots.push(validated);
+		}
+	}
 	const canonical = {
 		version: 2,
 		kdf: { alg: 'argon2id', m: kdf.m, t: kdf.t, p: kdf.p },
 		passphraseSlot,
 		recoverySlot,
+		...(prfSlots !== undefined ? { prfSlots } : {}),
 	};
 	const serialized = JSON.stringify(canonical);
 	if (utfenc.encode(serialized).byteLength > MAX_KEY_ENVELOPE_BYTES) {
@@ -258,7 +367,42 @@ function notifyMonitors(token: string, browserToken: string) {
 	chan.close();
 }
 
-const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 'ticket']);
+const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 'ticket', 'deviceid', 'devicesecret']);
+
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const DEVICE_SECRET_MIN_LEN = 16;
+const DEVICE_SECRET_MAX_LEN = 256;
+const MAX_DEVICE_META_CT_BYTES = 2048;
+const DEVICE_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
+function hashDeviceSecret(secret: string): string {
+	return createHash('sha256').update(secret).digest('hex');
+}
+
+function parseDeviceEncryptedMeta(
+	encMetaIv: unknown,
+	encMetaCt: unknown,
+	required: boolean,
+): { ok: true; iv: Uint8Array | null; ct: Uint8Array | null } | { ok: false } {
+	const hasIv = encMetaIv !== undefined && encMetaIv !== null;
+	const hasCt = encMetaCt !== undefined && encMetaCt !== null;
+	if (!hasIv && !hasCt) {
+		return required ? { ok: false } : { ok: true, iv: null, ct: null };
+	}
+	if (!hasIv || !hasCt || typeof encMetaIv !== 'string' || typeof encMetaCt !== 'string') {
+		return { ok: false };
+	}
+	try {
+		const iv = decodeBase64(encMetaIv);
+		const ct = decodeBase64(encMetaCt);
+		if (iv.byteLength !== 12 || ct.byteLength < 16 || ct.byteLength > MAX_DEVICE_META_CT_BYTES) {
+			return { ok: false };
+		}
+		return { ok: true, iv, ct };
+	} catch (_e) {
+		return { ok: false };
+	}
+}
 
 function extractOrigin(headers: Headers | undefined, browserToken: unknown): string {
 	const headerClientId = headers?.get('x-client-id')?.trim();
@@ -280,6 +424,100 @@ const ALLOWED_APP_FILENAMES: Record<string, string> = {
 	'app.html': 'text/html; charset=utf-8',
 	'sw.js': 'application/javascript; charset=utf-8',
 };
+
+const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
+	encodeURIComponent(
+		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+			'<rect width="64" height="64" rx="14" fill="#2a5a9e"/>' +
+			'<path d="M18 22h28M32 22v24" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>' +
+			'</svg>',
+	);
+
+/**
+ * Returns the static, zero-knowledge generic fallback Web App Manifest served at
+ * `GET /:halftoken/manifest.webmanifest`. Contains zero user or wiki metadata.
+ */
+export function getGenericFallbackManifest(): Record<string, unknown> {
+	return {
+		id: './app.html',
+		name: 'TiddlyPWA',
+		short_name: 'TiddlyPWA',
+		start_url: './app.html',
+		scope: './',
+		display: 'standalone',
+		theme_color: '#2a5a9e',
+		background_color: '#ffffff',
+		icons: [
+			{
+				src: DEFAULT_MANIFEST_ICON_DATA_URI,
+				type: 'image/svg+xml',
+				sizes: 'any',
+				purpose: 'any',
+			},
+		],
+		launch_handler: {
+			client_mode: ['focus-existing', 'auto'],
+		},
+		shortcuts: [
+			{
+				name: 'Quick Capture',
+				short_name: 'Capture',
+				description: 'Jot a note immediately into Inbox',
+				url: './app.html?action=quick-capture',
+			},
+			{
+				name: "Today's Journal",
+				short_name: 'Journal',
+				description: "Open or create today's journal tiddler",
+				url: './app.html?action=journal',
+			},
+			{
+				name: 'Voice Memo',
+				short_name: 'Voice',
+				description: 'Trigger voice memo capture plugin',
+				url: './app.html?action=voice-memo',
+			},
+		],
+		share_target: {
+			action: './share-target',
+			method: 'POST',
+			enctype: 'multipart/form-data',
+			params: {
+				title: 'title',
+				text: 'text',
+				url: 'url',
+				files: [
+					{
+						name: 'media',
+						accept: [
+							'image/*',
+							'application/pdf',
+							'audio/*',
+							'text/plain',
+							'text/markdown',
+							'.tid',
+							'.md',
+							'.json',
+						],
+					},
+				],
+			},
+		},
+		file_handlers: [
+			{
+				action: './app.html?action=open-file',
+				accept: {
+					'application/x-tiddler': ['.tid'],
+					'text/markdown': ['.md', '.markdown'],
+					'application/json': ['.json'],
+					'text/plain': ['.txt'],
+				},
+			},
+		],
+	};
+}
+
+const GENERIC_FALLBACK_MANIFEST_JSON = JSON.stringify(getGenericFallbackManifest());
 
 const ADMIN_OPS = new Set(['list', 'create', 'delete', 'reauth', 'resetapp', 'resetallapps']);
 const ADMIN_RATE_LIMIT_MAX = 5;
@@ -303,6 +541,7 @@ export class TiddlyPWASyncApp {
 	maxBodyBytes: number;
 	corsOrigin: string;
 	sseBroker: SseBroker;
+	shareRoutes: ReturnType<typeof createShareRouteHandlers>;
 	defaultAppVersion = '5.4.1';
 	vapidKeys?: VapidKeys;
 	pushFetchFn?: typeof fetch;
@@ -351,6 +590,12 @@ export class TiddlyPWASyncApp {
 			maxPerWiki: options?.maxSsePerWiki,
 			maxTotal: options?.maxSseTotal,
 			heartbeatMs: options?.sseHeartbeatMs,
+		});
+		this.shareRoutes = createShareRouteHandlers({
+			db: this.db as unknown as ShareDatastore,
+			corsHeaders: (extra) => this.corsHeaders(extra),
+			basePath: this.basepath,
+			trustProxyHeaders: this.trustProxy,
 		});
 	}
 
@@ -557,11 +802,81 @@ export class TiddlyPWASyncApp {
 		}
 	}
 
+	#extractDeviceCredentials(
+		data?: Record<string, unknown>,
+		headers?: Headers,
+	): { deviceId: string | undefined; deviceSecret: string | undefined } {
+		const headerId = headers?.get('x-tiddlypwa-device-id')?.trim();
+		const bodyId = typeof data?.deviceId === 'string' ? data.deviceId.trim() : undefined;
+		const headerSecret = headers?.get('x-tiddlypwa-device-secret') ?? undefined;
+		const bodySecret = typeof data?.deviceSecret === 'string' ? data.deviceSecret : undefined;
+		return {
+			deviceId: headerId || bodyId || undefined,
+			deviceSecret: headerSecret || bodySecret || undefined,
+		};
+	}
+
+	#checkDeviceAuth(
+		wiki: Wiki,
+		data?: Record<string, unknown>,
+		headers?: Headers,
+	): { ok: true; deviceId?: string } | { ok: false; response: Response } {
+		const { deviceId, deviceSecret } = this.#extractDeviceCredentials(data, headers);
+		const requireDeviceAuth = Boolean(wiki.require_device_auth);
+
+		if (deviceId) {
+			if (!DEVICE_ID_RE.test(deviceId)) {
+				return {
+					ok: false,
+					response: Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 }),
+				};
+			}
+			const device = this.db.getWikiDevice(wiki.token, deviceId);
+			if (!device) {
+				if (requireDeviceAuth) {
+					return {
+						ok: false,
+						response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+					};
+				}
+				return { ok: true, deviceId };
+			}
+			if (device.revoked_at !== null && device.revoked_at !== undefined) {
+				return {
+					ok: false,
+					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+				};
+			}
+			if (
+				!deviceSecret ||
+				deviceSecret.length < DEVICE_SECRET_MIN_LEN ||
+				deviceSecret.length > DEVICE_SECRET_MAX_LEN ||
+				!constantTimeEqual(hashDeviceSecret(deviceSecret), device.device_secret_hash)
+			) {
+				return {
+					ok: false,
+					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+				};
+			}
+			this.db.touchWikiDeviceLastSeen(wiki.token, deviceId, Date.now(), DEVICE_LAST_SEEN_THROTTLE_MS);
+			return { ok: true, deviceId };
+		}
+
+		if (requireDeviceAuth) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
+			};
+		}
+		return { ok: true };
+	}
+
 	@getWiki('EAUTH')
 	handleSync(
-		{ wiki, token, browserToken, authcode, salt, now, clientChanges, lastSync, ackPatches }: Record<string, unknown>,
+		data: Record<string, unknown>,
 		headers: Headers,
 	) {
+		const { wiki, token, browserToken, authcode, salt, now, clientChanges, lastSync, ackPatches } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) || typeof now !== 'string' ||
 			typeof lastSync !== 'string' ||
@@ -585,6 +900,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 
 		const decodedChanges: Tiddler[] = [];
 		const seenThashes = new Set<string>();
@@ -594,7 +911,7 @@ export class TiddlyPWASyncApp {
 				if (!change || typeof change !== 'object' || typeof change.thash !== 'string') {
 					return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 				}
-				const { thash, iv, ct, sbiv, sbct, mtime, deleted, baseMtime } = change;
+				const { thash, iv, ct, sbiv, sbct, mtime, deleted, baseMtime, retainPayload } = change;
 				const decodedThash = decodeBase64(thash);
 				if (decodedThash.byteLength < 1 || decodedThash.byteLength > 64) {
 					return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
@@ -632,15 +949,18 @@ export class TiddlyPWASyncApp {
 						return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 					}
 				}
+				const isDeleted = Boolean(deleted);
+				const wantRetainPayload = isDeleted && Boolean(retainPayload);
 				decodedChanges.push({
 					thash: decodedThash,
-					iv: decodedIv,
-					ct: decodedCt,
-					sbiv: decodedSbiv,
-					sbct: decodedSbct,
+					iv: isDeleted && !wantRetainPayload ? undefined : decodedIv,
+					ct: isDeleted && !wantRetainPayload ? undefined : decodedCt,
+					sbiv: isDeleted && !wantRetainPayload ? undefined : decodedSbiv,
+					sbct: isDeleted && !wantRetainPayload ? undefined : decodedSbct,
 					mtime: itemMtime,
-					deleted: Boolean(deleted),
+					deleted: isDeleted,
 					baseMtime: itemBaseMtime,
+					retainPayload: wantRetainPayload,
 				});
 			}
 		} catch (_e) {
@@ -832,7 +1152,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleVerifyAuth({ wiki, token, authcode }: Record<string, unknown>) {
+	handleVerifyAuth(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode } = data;
 		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
@@ -840,6 +1161,8 @@ export class TiddlyPWASyncApp {
 		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		return Response.json({ ok: true, hasAuthcode: Boolean(storedAuthcode) }, {
 			headers: this.corsHeaders(),
 			status: 200,
@@ -847,7 +1170,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleGetKeyEnvelope({ wiki, token, authcode }: Record<string, unknown>) {
+	handleGetKeyEnvelope(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode } = data;
 		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
@@ -855,6 +1179,8 @@ export class TiddlyPWASyncApp {
 		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const w = wiki as Wiki;
 		return Response.json(
 			{
@@ -867,9 +1193,10 @@ export class TiddlyPWASyncApp {
 
 	@getWiki('EAUTH')
 	handleUpdateKeyEnvelope(
-		{ wiki, token, authcode, browserToken, keyEnvelope, expectedVersion }: Record<string, unknown>,
+		data: Record<string, unknown>,
 		headers?: Headers,
 	) {
+		const { wiki, token, authcode, browserToken, keyEnvelope, expectedVersion } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion) || expectedVersion < 0
@@ -884,6 +1211,8 @@ export class TiddlyPWASyncApp {
 		if (storedAuthcode && !constantTimeEqual(authcode, storedAuthcode)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		let authFailed = false;
 		let updateResult: ReturnType<Datastore['updateWikiKeyEnvelope']> | null = null;
 		this.db.transaction(() => {
@@ -953,13 +1282,16 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	async handlePushInfo({ wiki, token, authcode, endpoint }: Record<string, unknown>) {
+	async handlePushInfo(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, endpoint } = data;
 		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const vapid = await this.ensureVapidKeys();
 		const subs = this.db.listPushSubscriptions(token);
 		const subscribed = typeof endpoint === 'string' && endpoint.length > 0
@@ -976,7 +1308,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	async handlePushSubscribe({ wiki, token, authcode, subscription, uaHint }: Record<string, unknown>) {
+	async handlePushSubscribe(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, subscription, uaHint } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			typeof subscription !== 'object' || !subscription ||
@@ -987,6 +1320,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const subObj = subscription as Record<string, unknown>;
 		const endpoint = subObj.endpoint;
 		const keys = subObj.keys as Record<string, unknown> | undefined;
@@ -1042,13 +1377,16 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handlePushUnsubscribe({ wiki, token, authcode, endpoint, all }: Record<string, unknown>) {
+	handlePushUnsubscribe(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, endpoint, all } = data;
 		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		if (all === true) {
 			this.db.deleteAllPushSubscriptions(token);
 		} else if (typeof endpoint === 'string' && endpoint.length > 0) {
@@ -1060,7 +1398,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	async handlePushTest({ wiki, token, authcode, endpoint, payload }: Record<string, unknown>) {
+	async handlePushTest(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, endpoint, payload } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			(endpoint !== undefined && typeof endpoint !== 'string')
@@ -1070,6 +1409,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		let envelope: Record<string, unknown>;
 		if (
 			payload && typeof payload === 'object' &&
@@ -1107,7 +1448,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleSyncSchedules({ wiki, token, authcode, upserts, removals }: Record<string, unknown>) {
+	handleSyncSchedules(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, upserts, removals } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			(upserts !== undefined && !Array.isArray(upserts)) ||
@@ -1118,6 +1460,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const upsertList = Array.isArray(upserts) ? upserts : [];
 		const removalList = Array.isArray(removals) ? removals : [];
 		if (upsertList.length > 500 || removalList.length > 500) {
@@ -1215,8 +1559,10 @@ export class TiddlyPWASyncApp {
 
 	@getWiki('EAUTH')
 	async handleSyncWatchers(
-		{ wiki, token, authcode, watcherPubKey, watchers, removedWatcherIds }: Record<string, unknown>,
+		data: Record<string, unknown>,
+		headers?: Headers,
 	) {
+		const { wiki, token, authcode, watcherPubKey, watchers, removedWatcherIds } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			(watcherPubKey !== undefined && typeof watcherPubKey !== 'string') ||
@@ -1228,6 +1574,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 
 		const watcherList = Array.isArray(watchers) ? watchers : [];
 		const removalList = Array.isArray(removedWatcherIds) ? removedWatcherIds : [];
@@ -1409,13 +1757,16 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleListWatchers({ wiki, token, authcode }: Record<string, unknown>) {
+	handleListWatchers(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode } = data;
 		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const rows = this.db.listWatcherModules(token);
 		return Response.json(
 			{
@@ -1435,7 +1786,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	async handleRunWatcher({ wiki, token, authcode, watcherId }: Record<string, unknown>) {
+	async handleRunWatcher(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, watcherId } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			typeof watcherId !== 'string' || watcherId.length === 0
@@ -1445,6 +1797,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 
 		const rows = this.db.listWatcherModules(token);
 		const row = rows.find((r) => r.watcher_id === watcherId);
@@ -1714,7 +2068,8 @@ export class TiddlyPWASyncApp {
 	}
 
 	@getWiki('EAUTH')
-	handleMonitorTicket({ wiki, token, authcode, browserToken }: Record<string, unknown>) {
+	handleMonitorTicket(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, browserToken } = data;
 		if (
 			typeof token !== 'string' || !isValidAuthcode(authcode) ||
 			typeof browserToken !== 'string' || browserToken.length === 0 || browserToken.length > 128
@@ -1724,6 +2079,8 @@ export class TiddlyPWASyncApp {
 		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
 		const now = Date.now();
 		if (this.#monitorTickets.size >= 1000) {
 			for (const [k, v] of this.#monitorTickets) {
@@ -1889,6 +2246,18 @@ export class TiddlyPWASyncApp {
 				keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
 			}, { headers: { ...this.corsHeaders(), 'cache-control': 'no-store' } });
 		}
+		if (filename === 'manifest.webmanifest') {
+			const manifestBytes = utfenc.encode(GENERIC_FALLBACK_MANIFEST_JSON);
+			const headers = new Headers({
+				...this.corsHeaders(),
+				'content-type': 'application/manifest+json; charset=utf-8',
+				'content-length': manifestBytes.byteLength.toString(),
+				'cache-control': 'no-cache',
+				'x-content-type-options': 'nosniff',
+				'referrer-policy': 'no-referrer',
+			});
+			return new Response(req.method === 'HEAD' ? null : manifestBytes, { headers });
+		}
 		let file = this.db.getWikiFile(halftoken, filename);
 		if (!file) {
 			const defaultFile = this.defaultAppFiles.get(filename);
@@ -1935,6 +2304,213 @@ export class TiddlyPWASyncApp {
 		return new Response(body as unknown as BodyInit, { headers });
 	}
 
+	@getWiki('EAUTH')
+	handleDeviceRegister(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, encMetaIv, encMetaCt, pushEndpoint } = data;
+		// Zero-knowledge invariant: never accept plaintext device names or labels on the server
+		if (data.name !== undefined || data.label !== undefined) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const { deviceId, deviceSecret } = this.#extractDeviceCredentials(data, headers);
+		if (
+			typeof token !== 'string' || !isValidAuthcode(authcode) ||
+			!deviceId || !DEVICE_ID_RE.test(deviceId) ||
+			!deviceSecret || deviceSecret.length < DEVICE_SECRET_MIN_LEN || deviceSecret.length > DEVICE_SECRET_MAX_LEN
+		) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if (
+			pushEndpoint !== undefined && pushEndpoint !== null &&
+			(typeof pushEndpoint !== 'string' || pushEndpoint.length === 0 || pushEndpoint.length > 2048 ||
+				(!pushEndpoint.startsWith('https://') && !pushEndpoint.startsWith('http://')))
+		) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
+		if (!meta.ok) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+
+		const nowMs = Date.now();
+		const secretHash = hashDeviceSecret(deviceSecret);
+		let authFailed = false;
+		let upsertRes: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
+		let requireDeviceAuth = false;
+
+		this.db.transaction(() => {
+			const freshWiki = this.db.getWiki(token);
+			if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
+				authFailed = true;
+				return;
+			}
+			if (!freshWiki.authcode) {
+				this.db.bindWikiAuthcodeIfUnset(token, authcode);
+			}
+			requireDeviceAuth = Boolean(freshWiki.require_device_auth);
+			upsertRes = this.db.upsertWikiDevice({
+				token,
+				device_id: deviceId,
+				device_secret_hash: secretHash,
+				enc_meta_iv: meta.iv,
+				enc_meta_ct: meta.ct,
+				push_endpoint: pushEndpoint === undefined ? undefined : (pushEndpoint as string | null),
+				created_at: nowMs,
+				last_seen_at: nowMs,
+			});
+		});
+
+		if (authFailed) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		if (!upsertRes.ok) {
+			if (upsertRes.reason === 'revoked') {
+				return Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 });
+			}
+			return Response.json({ error: 'ELIMIT' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		return Response.json(
+			{ ok: true, deviceId, requireDeviceAuth },
+			{ headers: this.corsHeaders(), status: 200 },
+		);
+	}
+
+	@getWiki('EAUTH')
+	handleDeviceList(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode } = data;
+		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+
+		const onlineIds = this.sseBroker.onlineDeviceIds(token);
+		const devices = this.db.listWikiDevices(token).map((row) => ({
+			deviceId: row.device_id,
+			encMetaIv: row.enc_meta_iv ? encodeBase64(row.enc_meta_iv) : null,
+			encMetaCt: row.enc_meta_ct ? encodeBase64(row.enc_meta_ct) : null,
+			hasPush: Boolean(row.push_endpoint),
+			createdAt: row.created_at,
+			lastSeenAt: row.last_seen_at,
+			revokedAt: row.revoked_at ?? null,
+			isOnline: row.revoked_at == null && onlineIds.has(row.device_id),
+		}));
+		return Response.json(
+			{
+				ok: true,
+				requireDeviceAuth: Boolean((wiki as Wiki).require_device_auth),
+				devices,
+			},
+			{ headers: this.corsHeaders(), status: 200 },
+		);
+	}
+
+	@getWiki('EAUTH')
+	handleDeviceRename(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, targetDeviceId, encMetaIv, encMetaCt } = data;
+		// Zero-knowledge invariant: never accept plaintext device names or labels on the server
+		if (data.name !== undefined || data.label !== undefined) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if (typeof token !== 'string' || !isValidAuthcode(authcode)) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+
+		const resolvedTargetId = typeof targetDeviceId === 'string' && targetDeviceId.trim()
+			? targetDeviceId.trim()
+			: devCheck.deviceId;
+		if (!resolvedTargetId || !DEVICE_ID_RE.test(resolvedTargetId)) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, true);
+		if (!meta.ok) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		const updated = this.db.renameWikiDevice(token, resolvedTargetId, meta.iv, meta.ct);
+		if (!updated) {
+			return Response.json({ error: 'EEXIST' }, { headers: this.corsHeaders(), status: 404 });
+		}
+		return Response.json({ ok: true, deviceId: resolvedTargetId }, { headers: this.corsHeaders(), status: 200 });
+	}
+
+	@getWiki('EAUTH')
+	handleDeviceRevoke(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, targetDeviceId } = data;
+		if (
+			typeof token !== 'string' || !isValidAuthcode(authcode) ||
+			typeof targetDeviceId !== 'string' || !DEVICE_ID_RE.test(targetDeviceId)
+		) {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+
+		const res = this.db.revokeWikiDevice(token, targetDeviceId, Date.now());
+		if (!res.revoked) {
+			return Response.json({ error: 'EEXIST' }, { headers: this.corsHeaders(), status: 404 });
+		}
+		const disconnectedSse = this.sseBroker.disconnectClient(token, targetDeviceId);
+		return Response.json(
+			{
+				ok: true,
+				deviceId: targetDeviceId,
+				pushDeleted: Boolean(res.pushEndpoint),
+				disconnectedSse,
+			},
+			{ headers: this.corsHeaders(), status: 200 },
+		);
+	}
+
+	@getWiki('EAUTH')
+	handleDeviceSetPolicy(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, requireDeviceAuth } = data;
+		if (typeof token !== 'string' || !isValidAuthcode(authcode) || typeof requireDeviceAuth !== 'boolean') {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+
+		if (requireDeviceAuth) {
+			const activeDevices = this.db.listWikiDevices(token).filter((d) => d.revoked_at == null);
+			if (activeDevices.length === 0) {
+				return Response.json({ error: 'ENODEVICES' }, { headers: this.corsHeaders(), status: 400 });
+			}
+		}
+		this.db.setWikiRequireDeviceAuth(token, requireDeviceAuth);
+		return Response.json({ ok: true, requireDeviceAuth }, { headers: this.corsHeaders(), status: 200 });
+	}
+
+	@getWiki('EAUTH')
+	handleShareRpc(data: Record<string, unknown>, headers?: Headers) {
+		const { wiki, token, authcode, op } = data;
+		if (typeof token !== 'string' || !isValidAuthcode(authcode) || typeof op !== 'string') {
+			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+		}
+		if ((wiki as Wiki).authcode && !constantTimeEqual(authcode, (wiki as Wiki).authcode!)) {
+			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
+		}
+		const devCheck = this.#checkDeviceAuth(wiki as Wiki, data, headers);
+		if (!devCheck.ok) return devCheck.response;
+		const resp = this.shareRoutes.handleRpc(op, token, data);
+		return resp ?? Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
+	}
+
 	@route(['GET', 'POST', 'OPTIONS'], '{/:halftoken}?/tid.dly')
 	async handleApiEndpoint(req: Request, _groups?: Record<string, string | undefined>, info?: Deno.ServeHandlerInfo) {
 		if (req.method === 'OPTIONS') {
@@ -1976,19 +2552,27 @@ export class TiddlyPWASyncApp {
 				return resp;
 			}
 			if (data.op === 'sync') return this.handleSync(data, req.headers);
-			if (data.op === 'verify_auth') return this.handleVerifyAuth(data);
-			if (data.op === 'get_key_envelope') return this.handleGetKeyEnvelope(data);
+			if (data.op === 'verify_auth') return this.handleVerifyAuth(data, req.headers);
+			if (data.op === 'get_key_envelope') return this.handleGetKeyEnvelope(data, req.headers);
 			if (data.op === 'update_key_envelope') return this.handleUpdateKeyEnvelope(data, req.headers);
-			if (data.op === 'monitor_ticket') return this.handleMonitorTicket(data);
+			if (data.op === 'monitor_ticket') return this.handleMonitorTicket(data, req.headers);
 			if (data.op === 'uploadapp') return await this.handleUploadApp(data, req.headers);
-			if (data.op === 'push_info') return await this.handlePushInfo(data);
-			if (data.op === 'push_subscribe') return await this.handlePushSubscribe(data);
-			if (data.op === 'push_unsubscribe') return this.handlePushUnsubscribe(data);
-			if (data.op === 'push_test') return await this.handlePushTest(data);
-			if (data.op === 'sync_schedules') return this.handleSyncSchedules(data);
-			if (data.op === 'sync_watchers') return await this.handleSyncWatchers(data);
-			if (data.op === 'list_watchers') return this.handleListWatchers(data);
-			if (data.op === 'run_watcher') return await this.handleRunWatcher(data);
+			if (data.op === 'push_info') return await this.handlePushInfo(data, req.headers);
+			if (data.op === 'push_subscribe') return await this.handlePushSubscribe(data, req.headers);
+			if (data.op === 'push_unsubscribe') return this.handlePushUnsubscribe(data, req.headers);
+			if (data.op === 'push_test') return await this.handlePushTest(data, req.headers);
+			if (data.op === 'sync_schedules') return this.handleSyncSchedules(data, req.headers);
+			if (data.op === 'sync_watchers') return await this.handleSyncWatchers(data, req.headers);
+			if (data.op === 'list_watchers') return this.handleListWatchers(data, req.headers);
+			if (data.op === 'run_watcher') return await this.handleRunWatcher(data, req.headers);
+			if (data.op === 'device_register') return this.handleDeviceRegister(data, req.headers);
+			if (data.op === 'device_list') return this.handleDeviceList(data, req.headers);
+			if (data.op === 'device_rename') return this.handleDeviceRename(data, req.headers);
+			if (data.op === 'device_revoke') return this.handleDeviceRevoke(data, req.headers);
+			if (data.op === 'device_set_policy') return this.handleDeviceSetPolicy(data, req.headers);
+			if (data.op === 'share_create' || data.op === 'share_list' || data.op === 'share_revoke') {
+				return this.handleShareRpc(data, req.headers);
+			}
 		}
 		if (req.method === 'GET') {
 			const query = new URL(req.url).searchParams;
@@ -2011,28 +2595,32 @@ export class TiddlyPWASyncApp {
 		const token = req.headers.get('x-tiddlypwa-token')?.trim() || '';
 		const halftoken = req.headers.get('x-tiddlypwa-halftoken')?.trim() || '';
 		const authcode = req.headers.get('x-tiddlypwa-authcode') ?? '';
-		let wikiToken: string;
+		let wiki: Wiki;
 		if (token) {
-			const wiki = this.db.getWiki(token);
-			if (!wiki) {
+			const found = this.db.getWiki(token);
+			if (!found) {
 				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 			}
-			if (wiki.authcode && (!authcode || !constantTimeEqual(authcode, wiki.authcode))) {
+			if (found.authcode && (!authcode || !constantTimeEqual(authcode, found.authcode))) {
 				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 			}
-			wikiToken = wiki.token;
+			wiki = found;
 		} else if (halftoken) {
 			if (halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken) || !authcode) {
 				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 			}
-			const wiki = this.db.getWikiByPrefix(halftoken);
-			if (!wiki || !wiki.authcode || !constantTimeEqual(authcode, wiki.authcode)) {
+			const found = this.db.getWikiByPrefix(halftoken);
+			if (!found || !found.authcode || !constantTimeEqual(authcode, found.authcode)) {
 				return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 			}
-			wikiToken = wiki.token;
+			wiki = found;
 		} else {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
+		const wikiToken = wiki.token;
+
+		const devCheck = this.#checkDeviceAuth(wiki, undefined, req.headers);
+		if (!devCheck.ok) return devCheck.response;
 
 		const abortSignal = AbortSignal.any([this.#shutdownCtrl.signal, req.signal]);
 		if (abortSignal.aborted) {
@@ -2040,7 +2628,11 @@ export class TiddlyPWASyncApp {
 		}
 
 		const clientId = req.headers.get('x-client-id')?.trim().slice(0, 128) || undefined;
-		const sub = this.sseBroker.subscribe(wikiToken, { signal: abortSignal, clientId });
+		const sub = this.sseBroker.subscribe(wikiToken, {
+			signal: abortSignal,
+			clientId,
+			deviceId: devCheck.deviceId,
+		});
 		if (!sub.ok) {
 			return Response.json(
 				{ error: 'ERATELIMIT' },
@@ -2102,6 +2694,11 @@ export class TiddlyPWASyncApp {
 					return Response.json({ error: 'EEXIST' }, { headers: this.corsHeaders(), status: 404 });
 				}
 			}
+			const shareInfo = info?.remoteAddr && 'hostname' in info.remoteAddr
+				? { remoteAddr: { hostname: info.remoteAddr.hostname } }
+				: undefined;
+			const shareResp = this.shareRoutes.handleHttp(effectiveReq, shareInfo);
+			if (shareResp) return shareResp;
 			return this.handleHealthz(effectiveReq) ||
 				this.handleEvents(effectiveReq) ||
 				(await this.handleAppFile(effectiveReq, {/* XXX: decorators 2 don't affect types.. */})) ||

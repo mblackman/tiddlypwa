@@ -293,19 +293,51 @@ export async function tickWatchers(
 	return { evaluated, succeeded, failed, notificationsSent, patchesStaged };
 }
 
+export const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+export type DailyMaintenanceResult = {
+	strippedTrash: number;
+	prunedTombstones: number;
+	prunedShares: number;
+	prunedPatches: number;
+	prunedFiles: number;
+};
+
+export function pruneExpiredShares(db: Datastore, nowMs = Date.now()): number {
+	const shareDb = db as Datastore & { pruneExpiredShares?: (nowMs: number) => number };
+	return typeof shareDb.pruneExpiredShares === 'function' ? shareDb.pruneExpiredShares(nowMs) : 0;
+}
+
+export function runDailyTombstoneMaintenance(db: Datastore, nowMs = Date.now()): DailyMaintenanceResult {
+	const trashDb = db as Datastore & { stripExpiredTrashPayloads?: (cutoffMs?: number) => number };
+	const strippedTrash = typeof trashDb.stripExpiredTrashPayloads === 'function'
+		? trashDb.stripExpiredTrashPayloads(nowMs - TRASH_RETENTION_MS)
+		: 0;
+	const prunedTombstones = db.pruneTombstones(nowMs - TOMBSTONE_TTL_MS);
+	const prunedShares = pruneExpiredShares(db, nowMs);
+	const maint = db.runMaintenance(nowMs);
+	return {
+		strippedTrash,
+		prunedTombstones,
+		prunedShares,
+		prunedPatches: maint.prunedPatches,
+		prunedFiles: maint.prunedFiles,
+	};
+}
+
 export function startSchedulerLoop(app: TiddlyPWASyncApp, intervalMs = 30_000): { stop: () => void } {
 	let running = false;
 	let lastTombstonePruneMs = 0;
-	const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 	const timer = setInterval(async () => {
 		if (running) return;
 		running = true;
 		try {
 			const nowMs = Date.now();
+			pruneExpiredShares(app.db, nowMs);
 			if (nowMs - lastTombstonePruneMs >= 86_400_000) {
 				lastTombstonePruneMs = nowMs;
-				app.db.pruneTombstones(nowMs - TOMBSTONE_TTL_MS);
-				app.db.runMaintenance(nowMs);
+				runDailyTombstoneMaintenance(app.db, nowMs);
 			}
 			const vapid = await app.ensureVapidKeys();
 			await tickScheduledNotifications(app.db, vapid, {

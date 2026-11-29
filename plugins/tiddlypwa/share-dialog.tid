@@ -1,0 +1,84 @@
+title: $:/plugins/mblackman/tiddlypwa/share-dialog
+subtitle: Share Encrypted Link
+footer: <$button message="tm-close-tiddler">Close</$button>
+
+\define tv-wikilinks() no
+
+<p>
+	Create a zero-knowledge encrypted read-only link for <strong>{{$:/temp/TiddlyPWAShareTarget}}</strong>.
+	The decryption key is placed only in the URL fragment (<code>#k=...</code>) and is never sent to the sync server.
+</p>
+
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAShareError" text="">
+<p class="tiddlypwa-form-error" data-testid="share-error">{{$:/temp/TiddlyPWAShareError}}</p>
+</$reveal>
+
+<p>
+	<label>Expires in:
+		<span data-testid="share-ttl-select">
+			<$select tiddler="$:/temp/TiddlyPWAShareTtl" default="604800">
+				<option value="3600">1 hour</option>
+				<option value="86400">24 hours</option>
+				<option value="604800">7 days</option>
+				<option value="2592000">30 days</option>
+			</$select>
+		</span>
+	</label>
+	&nbsp;
+	<label>View limit:
+		<span data-testid="share-max-views-select">
+			<$select tiddler="$:/temp/TiddlyPWAShareMaxViews" default="">
+				<option value="">Unlimited</option>
+				<option value="1">1 view (burn after read)</option>
+				<option value="5">5 views</option>
+				<option value="25">25 views</option>
+			</$select>
+		</span>
+	</label>
+</p>
+
+<p>
+	<$checkbox tiddler="$:/temp/TiddlyPWAShareIncludeTags" field="text" checked="yes" unchecked="no" default="no">
+		Include tiddler tags in shared snapshot
+	</$checkbox>
+</p>
+
+<p>
+	<span data-testid="share-create-btn">
+		<$button message="tiddlypwa-share-create" class="tc-btn-big">
+			Create Encrypted Link
+		</$button>
+	</span>
+</p>
+
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAShareUrl" text="">
+<div class="tiddlypwa-callout-info" data-testid="share-url-result">
+	<p><strong>Encrypted Share Link:</strong></p>
+	<p><code data-testid="share-url-value" style="word-break: break-all;">{{$:/temp/TiddlyPWAShareUrl}}</code></p>
+	<p>
+		<$button message="tm-copy-to-clipboard" param={{$:/temp/TiddlyPWAShareUrl}}>
+			Copy Link
+		</$button>
+	</p>
+</div>
+</$reveal>
+
+<hr class="tiddlypwa-divider">
+
+<h4>Active Share Links</h4>
+
+<$list filter="[all[tiddlers]tag[$:/temp/TiddlyPWAShareItem]]" emptyMessage="""<p class="tiddlypwa-text-muted">No active share links.</p>""">
+	<div data-testid="share-item-row" style="display: flex; justify-content: space-between; align-items: center; padding: 0.4em 0; border-bottom: 1px solid rgba(128,128,128,0.2);">
+		<div>
+			<strong><$view field="share-title"/></strong>
+			<span class="tiddlypwa-text-muted" style="font-size: 0.85em;">
+				(Views: <$view field="share-views"/> | Expires: <$view field="share-expires"/>)
+			</span>
+		</div>
+		<div>
+			<span data-testid="share-revoke-btn">
+				<$button message="tiddlypwa-share-revoke" param={{!!share-id}}>Revoke</$button>
+			</span>
+		</div>
+	</div>
+</$list>

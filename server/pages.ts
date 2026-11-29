@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const html = String.raw; // For tools/editors
 
 export function renderHomePage(defaultVersion = '5.4.1'): string {
@@ -253,3 +255,549 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 }
 
 export const homePage = renderHomePage('5.4.1');
+
+export type ShareViewerPageOptions = {
+	shareId: string;
+	expiresAt?: number | null;
+	maxViews?: number | null;
+	viewCount?: number | null;
+	basePath?: string;
+};
+
+function escapeHtmlAttr(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/"/g, '&quot;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;');
+}
+
+const SHARE_VIEWER_SCRIPT = `
+(function () {
+	'use strict';
+
+	const viewerEl = document.getElementById('viewer');
+	const statusEl = document.getElementById('status');
+	const gateEl = document.getElementById('gate');
+	const decryptBtn = document.getElementById('decrypt-btn');
+	const contentEl = document.getElementById('content');
+	const titleEl = document.getElementById('note-title');
+	const metaEl = document.getElementById('note-meta');
+	const tagsEl = document.getElementById('note-tags');
+	const frameEl = document.getElementById('note-frame');
+	const footerEl = document.getElementById('share-meta');
+
+	const shareId = viewerEl ? (viewerEl.getAttribute('data-share-id') || '') : '';
+	const apiUrl = viewerEl ? (viewerEl.getAttribute('data-api-url') || '') : '';
+	const maxViewsRaw = viewerEl ? viewerEl.getAttribute('data-max-views') : '';
+	const maxViews = maxViewsRaw ? Number(maxViewsRaw) : null;
+	const expiresAtRaw = viewerEl ? viewerEl.getAttribute('data-expires-at') : '';
+	const expiresAt = expiresAtRaw ? Number(expiresAtRaw) : null;
+
+	const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+	const ALLOWED_TAGS = new Set([
+		'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+		'p', 'br', 'hr', 'div', 'span', 'blockquote', 'pre', 'code',
+		'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+		'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+		'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark',
+		'sub', 'sup', 'small', 'abbr', 'a', 'img', 'figure', 'figcaption',
+		'details', 'summary', 'kbd', 'samp', 'var', 'cite', 'q', 'time',
+	]);
+	const DROP_SUBTREE_TAGS = new Set([
+		'script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed',
+		'applet', 'form', 'input', 'button', 'select', 'textarea', 'meta',
+		'link', 'base', 'title', 'head', 'svg', 'math', 'template', 'noscript',
+		'audio', 'video', 'source', 'track', 'canvas', 'portal',
+	]);
+	const ALLOWED_ATTRS = {
+		'*': new Set(['title', 'lang', 'dir']),
+		a: new Set(['href', 'title']),
+		img: new Set(['src', 'alt', 'title', 'width', 'height']),
+		th: new Set(['colspan', 'rowspan', 'scope']),
+		td: new Set(['colspan', 'rowspan', 'scope']),
+		ol: new Set(['start', 'type']),
+		time: new Set(['datetime']),
+		details: new Set(['open']),
+		abbr: new Set(['title']),
+	};
+	const SAFE_DATA_IMAGE_RE = /^data:image\\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\\s]+$/i;
+
+	function setStatus(msg, isError) {
+		if (!statusEl) return;
+		statusEl.textContent = msg || '';
+		statusEl.className = isError ? 'status error' : 'status';
+		statusEl.hidden = !msg;
+	}
+
+	function extractFragmentKey(hashStr) {
+		const raw = String(hashStr || '').replace(/^#/, '');
+		if (!raw) return null;
+		const params = new URLSearchParams(raw);
+		const k = params.get('k');
+		if (!k || !/^[A-Za-z0-9_-]{40,64}$/.test(k)) return null;
+		return k;
+	}
+
+	function b64dec(input) {
+		const norm = String(input || '').replace(/-/g, '+').replace(/_/g, '/');
+		const padded = norm + '='.repeat((4 - (norm.length % 4)) % 4);
+		const bin = atob(padded);
+		const out = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+		return out;
+	}
+
+	function escapeHtml(text) {
+		return String(text || '')
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;');
+	}
+
+	function sanitizeUrl(url, isImage) {
+		const trimmed = String(url || '').trim();
+		if (!trimmed) return null;
+		if (isImage) {
+			return SAFE_DATA_IMAGE_RE.test(trimmed) ? trimmed : null;
+		}
+		if (trimmed.startsWith('#')) return trimmed;
+		try {
+			const parsed = new URL(trimmed, 'https://invalid.local');
+			if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
+				return trimmed;
+			}
+		} catch (_e) {
+			return null;
+		}
+		return null;
+	}
+
+	function sanitizeNode(node, outDoc) {
+		if (node.nodeType === Node.TEXT_NODE) {
+			return outDoc.createTextNode(node.nodeValue || '');
+		}
+		if (node.nodeType !== Node.ELEMENT_NODE) {
+			return null;
+		}
+		const tag = node.tagName.toLowerCase();
+		if (DROP_SUBTREE_TAGS.has(tag)) {
+			return null;
+		}
+		if (!ALLOWED_TAGS.has(tag)) {
+			const frag = outDoc.createDocumentFragment();
+			for (const child of Array.from(node.childNodes)) {
+				const cleanChild = sanitizeNode(child, outDoc);
+				if (cleanChild) frag.appendChild(cleanChild);
+			}
+			return frag;
+		}
+		const el = outDoc.createElement(tag);
+		const globalAllowed = ALLOWED_ATTRS['*'];
+		const tagAllowed = ALLOWED_ATTRS[tag] || null;
+		for (const attr of Array.from(node.attributes)) {
+			const name = attr.name.toLowerCase();
+			if (name.startsWith('on')) continue;
+			if (!globalAllowed.has(name) && (!tagAllowed || !tagAllowed.has(name))) continue;
+			if (tag === 'a' && name === 'href') {
+				const safeHref = sanitizeUrl(attr.value, false);
+				if (safeHref) el.setAttribute('href', safeHref);
+				continue;
+			}
+			if (tag === 'img' && name === 'src') {
+				const safeSrc = sanitizeUrl(attr.value, true);
+				if (safeSrc) el.setAttribute('src', safeSrc);
+				continue;
+			}
+			el.setAttribute(name, attr.value);
+		}
+		if (tag === 'a' && el.hasAttribute('href')) {
+			el.setAttribute('target', '_blank');
+			el.setAttribute('rel', 'noopener noreferrer');
+		}
+		for (const child of Array.from(node.childNodes)) {
+			const cleanChild = sanitizeNode(child, outDoc);
+			if (cleanChild) el.appendChild(cleanChild);
+		}
+		return el;
+	}
+
+	function sanitizeHtml(rawHtml) {
+		const parser = new DOMParser();
+		const parsed = parser.parseFromString(String(rawHtml || ''), 'text/html');
+		const outDoc = document.implementation.createHTMLDocument('');
+		const container = outDoc.createElement('div');
+		for (const child of Array.from(parsed.body.childNodes)) {
+			const clean = sanitizeNode(child, outDoc);
+			if (clean) container.appendChild(clean);
+		}
+		return container.innerHTML;
+	}
+
+	async function decodePlaintext(bytes) {
+		const dec = new TextDecoder('utf-8');
+		if (bytes.byteLength >= 5 && (bytes[0] === 0 || bytes[0] === 2)) {
+			const dw = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			const flags = dw.getUint8(0);
+			const bodyLen = dw.getUint32(1);
+			if (5 + bodyLen <= bytes.byteLength) {
+				const body = bytes.subarray(5, 5 + bodyLen);
+				if (flags & 2) {
+					if (typeof DecompressionStream === 'undefined') {
+						throw new Error('This browser does not support gzip decompression.');
+					}
+					const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('gzip'));
+					const reader = stream.getReader();
+					let total = 0;
+					let text = '';
+					while (true) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						total += value.byteLength;
+						if (total > MAX_DECOMPRESSED_BYTES) {
+							throw new Error('Shared note exceeds maximum allowed size.');
+						}
+						text += dec.decode(value, { stream: true });
+					}
+					text += dec.decode();
+					return text;
+				}
+				return dec.decode(body);
+			}
+		}
+		return dec.decode(bytes);
+	}
+
+	function buildSandboxSrcdoc(bodyHtml) {
+		return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+			'<meta name="color-scheme" content="light dark">' +
+			'<meta name="referrer" content="no-referrer">' +
+			'<style>' +
+			':root{color-scheme:light dark;}' +
+			'body{margin:0;padding:1.5rem 1.75rem;font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;font-size:16px;line-height:1.65;word-wrap:break-word;color:#1f2328;background:#ffffff;}' +
+			'h1,h2,h3,h4{margin:1.25em 0 0.5em;line-height:1.3;color:inherit;}' +
+			'h1:first-child,h2:first-child,h3:first-child,p:first-child{margin-top:0;}' +
+			'p,ul,ol{margin:0.75em 0;}li{margin:0.3em 0;}' +
+			'a{color:#0969da;text-decoration:underline;}img{max-width:100%;height:auto;border-radius:6px;}' +
+			'pre{padding:0.85rem 1rem;overflow:auto;border-radius:6px;background:#f6f8fa;border:1px solid #d0d7de;color:#1f2328;}' +
+			'code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.9em;padding:0.15em 0.35em;border-radius:4px;background:#f0f3f6;color:#1f2328;}' +
+			'pre code{padding:0;background:transparent;border:none;color:inherit;}' +
+			'blockquote{margin:1rem 0;padding:0.35rem 1rem;border-left:3px solid #d0d7de;color:#57606a;}' +
+			'table{border-collapse:collapse;width:100%;margin:1rem 0;}th,td{border:1px solid #d0d7de;padding:0.45rem 0.65rem;text-align:left;}' +
+			'@media(prefers-color-scheme:dark){' +
+			'body{color:#e6edf3;background:#161b22;}' +
+			'a{color:#58a6ff;}' +
+			'pre{background:#0d1117;border-color:#30363d;color:#e6edf3;}' +
+			'code{background:#21262d;color:#e6edf3;}' +
+			'pre code{background:transparent;}' +
+			'blockquote{border-color:#30363d;color:#9da7b3;}' +
+			'th,td{border-color:#30363d;}' +
+			'}' +
+			'</style></head><body>' + bodyHtml + '</body></html>';
+	}
+
+	// Step 1: Extract #k= key and scrub URL fragment BEFORE any network fetch.
+	const keyB64Url = extractFragmentKey(location.hash);
+	try {
+		if (location.hash) {
+			history.replaceState(null, '', location.pathname + location.search);
+		}
+	} catch (_e) {
+		// Ignore replaceState failures in restricted environments.
+	}
+
+	if (footerEl && expiresAt && Number.isFinite(expiresAt)) {
+		const expText = new Date(expiresAt).toLocaleString();
+		footerEl.textContent = maxViews === 1
+			? 'One-time link - expires ' + expText
+			: 'End-to-end encrypted read-only note - expires ' + expText;
+	}
+
+	if (!keyB64Url) {
+		setStatus('Missing or invalid decryption key in link fragment.', true);
+		if (gateEl) gateEl.hidden = true;
+		return;
+	}
+
+	let keyBytes;
+	try {
+		keyBytes = b64dec(keyB64Url);
+	} catch (_e) {
+		setStatus('Malformed decryption key in link fragment.', true);
+		if (gateEl) gateEl.hidden = true;
+		return;
+	}
+	if (keyBytes.byteLength !== 32) {
+		setStatus('Invalid decryption key length.', true);
+		if (gateEl) gateEl.hidden = true;
+		return;
+	}
+
+	if (!globalThis.crypto || !globalThis.crypto.subtle) {
+		setStatus('WebCrypto is unavailable. Please open this link over HTTPS.', true);
+		if (gateEl) gateEl.hidden = true;
+		return;
+	}
+
+	let started = false;
+	async function fetchAndDecrypt() {
+		if (started) return;
+		started = true;
+		if (decryptBtn) decryptBtn.disabled = true;
+		setStatus('Fetching and decrypting note...', false);
+		try {
+			const resp = await fetch(apiUrl, {
+				method: 'GET',
+				credentials: 'omit',
+				cache: 'no-store',
+				referrerPolicy: 'no-referrer',
+			});
+			if (resp.status === 404) {
+				setStatus('This shared note is no longer available (expired, revoked, or already viewed).', true);
+				if (gateEl) gateEl.hidden = true;
+				return;
+			}
+			if (resp.status === 429) {
+				started = false;
+				if (decryptBtn) decryptBtn.disabled = false;
+				setStatus('Too many requests. Please wait a moment and try again.', true);
+				return;
+			}
+			if (!resp.ok) {
+				setStatus('Failed to load encrypted note (HTTP ' + resp.status + ').', true);
+				return;
+			}
+			const payload = await resp.json();
+			if (!payload || payload.shareId !== shareId || typeof payload.iv !== 'string' || typeof payload.ct !== 'string') {
+				setStatus('Malformed encrypted share payload.', true);
+				return;
+			}
+			const iv = b64dec(payload.iv);
+			const ct = b64dec(payload.ct);
+			const cryptoKey = await crypto.subtle.importKey(
+				'raw',
+				keyBytes,
+				{ name: 'AES-GCM' },
+				false,
+				['decrypt'],
+			);
+			const aad = new TextEncoder().encode('tiddlypwa:share:v1:' + shareId);
+			const plainBuf = await crypto.subtle.decrypt(
+				{ name: 'AES-GCM', iv, additionalData: aad },
+				cryptoKey,
+				ct,
+			);
+			const plainStr = await decodePlaintext(new Uint8Array(plainBuf));
+			const snapshot = JSON.parse(plainStr);
+			if (!snapshot || typeof snapshot !== 'object') {
+				setStatus('Invalid decrypted note structure.', true);
+				return;
+			}
+
+			if (titleEl) {
+				titleEl.textContent = typeof snapshot.title === 'string' && snapshot.title ? snapshot.title : 'Untitled Note';
+			}
+			if (metaEl) {
+				const metaParts = [];
+				if (typeof snapshot.modified === 'string' && snapshot.modified) {
+					metaParts.push('Modified: ' + snapshot.modified);
+				}
+				if (typeof payload.remainingViews === 'number') {
+					metaParts.push(
+						payload.remainingViews === 0
+							? 'One-time copy destroyed on server'
+							: 'Remaining views: ' + payload.remainingViews,
+					);
+				}
+				metaEl.textContent = metaParts.join(' | ');
+			}
+			if (tagsEl) {
+				tagsEl.replaceChildren();
+				if (Array.isArray(snapshot.tags) && snapshot.tags.length > 0) {
+					for (const tag of snapshot.tags) {
+						if (typeof tag !== 'string' || !tag) continue;
+						const pill = document.createElement('span');
+						pill.className = 'tag';
+						pill.textContent = tag;
+						tagsEl.appendChild(pill);
+					}
+					tagsEl.hidden = false;
+				} else {
+					tagsEl.hidden = true;
+				}
+			}
+
+			const renderedHtml = typeof snapshot.html === 'string' && snapshot.html.trim().length > 0
+				? sanitizeHtml(snapshot.html)
+				: '<pre>' + escapeHtml(typeof snapshot.text === 'string' ? snapshot.text : '') + '</pre>';
+
+			if (frameEl) {
+				frameEl.setAttribute('sandbox', '');
+				frameEl.setAttribute('referrerpolicy', 'no-referrer');
+				frameEl.srcdoc = buildSandboxSrcdoc(renderedHtml);
+			}
+			if (gateEl) gateEl.hidden = true;
+			if (contentEl) contentEl.hidden = false;
+			setStatus('', false);
+		} catch (_err) {
+			setStatus('Unable to decrypt note. The link key may be incorrect or the payload was tampered with.', true);
+		}
+	}
+
+	if (maxViews === 1) {
+		if (gateEl) gateEl.hidden = false;
+		if (decryptBtn) {
+			decryptBtn.addEventListener('click', () => {
+				fetchAndDecrypt();
+			});
+		}
+	} else {
+		if (gateEl) gateEl.hidden = true;
+		fetchAndDecrypt();
+	}
+})();
+`;
+
+export const SHARE_VIEWER_SCRIPT_SHA256 = createHash('sha256')
+	.update(SHARE_VIEWER_SCRIPT, 'utf8')
+	.digest('base64');
+
+export function buildShareViewerCsp(scriptSha256 = SHARE_VIEWER_SCRIPT_SHA256): string {
+	return [
+		"default-src 'none'",
+		`script-src 'sha256-${scriptSha256}'`,
+		"style-src 'unsafe-inline'",
+		'img-src data: blob:',
+		"frame-src 'self'",
+		"connect-src 'self'",
+		"base-uri 'none'",
+		"form-action 'none'",
+		"frame-ancestors 'none'",
+	].join('; ') + ';';
+}
+
+export function renderShareViewerPage(options: ShareViewerPageOptions): string {
+	const safeShareId = String(options.shareId || '').replace(/[^A-Za-z0-9_-]/g, '');
+	const normalizedBase = options.basePath ? options.basePath.replace(/\/+$/, '') : '';
+	const apiUrl = `${normalizedBase}/api/shares/${encodeURIComponent(safeShareId)}`;
+	const maxViewsAttr = typeof options.maxViews === 'number' && Number.isFinite(options.maxViews)
+		? String(options.maxViews)
+		: '';
+	const expiresAtAttr = typeof options.expiresAt === 'number' && Number.isFinite(options.expiresAt)
+		? String(options.expiresAt)
+		: '';
+	const isBurnAfterRead = options.maxViews === 1;
+
+	return html`
+		<!doctype html>
+		<html lang="en">
+			<head>
+				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1">
+				<meta name="color-scheme" content="light dark">
+				<meta name="referrer" content="no-referrer">
+				<meta name="robots" content="noindex, nofollow">
+				<title>Shared Encrypted Note - TiddlyPWA</title>
+				<style>
+					* { box-sizing: border-box; }
+					:root { color-scheme: light dark; }
+					body {
+						margin: 0;
+						padding: 1.5rem 1rem 3rem;
+						font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+						background: #f6f8fa;
+						color: #1f2328;
+						line-height: 1.5;
+					}
+					main { max-width: 900px; margin: 0 auto; }
+					.card {
+						background: #ffffff;
+						color: #1f2328;
+						border: 1px solid #d0d7de;
+						border-radius: 10px;
+						padding: 1.25rem;
+						box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+					}
+					h1 { margin: 0 0 0.5rem; font-size: 1.4rem; word-break: break-word; }
+					.meta { font-size: 0.875rem; color: #57606a; margin-bottom: 0.75rem; }
+					.tags { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1rem; }
+					.tag {
+						font-size: 0.8rem;
+						padding: 0.15rem 0.55rem;
+						border-radius: 999px;
+						background: #eef2f6;
+						color: #1f2328;
+						border: 1px solid #d0d7de;
+					}
+					.status {
+						padding: 0.85rem 1rem;
+						border-radius: 8px;
+						margin-bottom: 1rem;
+						background: rgba(9, 105, 218, 0.1);
+					}
+					.status.error {
+						background: rgba(207, 34, 46, 0.12);
+						color: #cf222e;
+					}
+					.gate { text-align: center; padding: 1.5rem 1rem; }
+					.gate button {
+						margin-top: 0.75rem;
+						padding: 0.65rem 1.25rem;
+						font-size: 1rem;
+						font-weight: 600;
+						border-radius: 8px;
+						border: none;
+						background: #1f883d;
+						color: #ffffff;
+						cursor: pointer;
+					}
+					.gate button:disabled { opacity: 0.6; cursor: not-allowed; }
+					iframe#note-frame {
+						width: 100%;
+						min-height: 60vh;
+						border: 1px solid #d0d7de;
+						border-radius: 8px;
+						background: #ffffff;
+					}
+					footer {
+						margin-top: 1.25rem;
+						text-align: center;
+						font-size: 0.8rem;
+						color: #57606a;
+					}
+					@media (prefers-color-scheme: dark) {
+						body { background: #0d1117; color: #e6edf3; }
+						.card { background: #161b22; color: #e6edf3; border-color: #30363d; }
+						.meta, footer { color: #8b949e; }
+						.tag { background: #21262d; color: #c9d1d9; border-color: #30363d; }
+						.status.error { color: #ff7b72; }
+						iframe#note-frame { border-color: #30363d; background: #161b22; }
+					}
+				</style>
+			</head>
+			<body>
+				<main id="viewer" data-share-id="${escapeHtmlAttr(safeShareId)}" data-api-url="${escapeHtmlAttr(
+					apiUrl,
+				)}" data-max-views="${escapeHtmlAttr(maxViewsAttr)}"
+					data-expires-at="${escapeHtmlAttr(expiresAtAttr)}">
+					<noscript><p class="status error">JavaScript is required to decrypt this end-to-end encrypted note locally in your browser.</p></noscript>
+					<div id="status" class="status" role="status" aria-live="polite" hidden></div>
+					<section id="gate" class="card gate" ${isBurnAfterRead ? '' : ' hidden'}>
+						<h1>One-Time Encrypted Note</h1>
+						<p>This shared note can only be decrypted once. Clicking the button below will fetch the ciphertext and permanently delete it from the server.</p>
+						<button id="decrypt-btn" type="button">Decrypt &amp; View (One-Time Link)</button>
+					</section>
+					<article id="content" class="card" hidden>
+						<h1 id="note-title"></h1>
+						<div id="note-meta" class="meta"></div>
+						<div id="note-tags" class="tags" hidden></div>
+						<iframe id="note-frame" sandbox="" referrerpolicy="no-referrer" title="Shared Note Content"></iframe>
+					</article>
+					<footer id="share-meta">End-to-end encrypted read-only note (TiddlyPWA)</footer>
+				</main>
+				<script>${SHARE_VIEWER_SCRIPT}</script>
+			</body>
+		</html>
+	`;
+}

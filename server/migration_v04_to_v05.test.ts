@@ -415,9 +415,9 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		// Open with current v0.5.0 SQLiteDatastore to trigger in-place migration.
 		migratedDb = new SQLiteDatastore(dbPath);
 
-		// Schema upgraded cleanly to user_version = 6 with v0.5.0 columns added.
+		// Schema upgraded cleanly to user_version = 7 with v0.5.0+ columns added.
 		const verAfter = migratedDb.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(verAfter, 6);
+		assertEquals(verAfter, 7);
 		const colsAfter = migratedDb.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
 		assertEquals(colsAfter.includes('key_envelope'), true);
 		assertEquals(colsAfter.includes('key_envelope_version'), true);
@@ -520,7 +520,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		migratedDb.checkpointAndClose();
 		migratedDb = null;
 		reopenedDb = new SQLiteDatastore(dbPath);
-		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 6);
+		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 7);
 		assertEquals(reopenedDb.getTiddler(fx.tokenA, fx.tiddlerWithBlob.thash)?.sbct, fx.tiddlerWithBlob.sbct);
 		assertEquals(reopenedDb.getWiki(fx.tokenA)?.key_envelope_version, 1);
 	} finally {
@@ -697,7 +697,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		// 1. Direct verify on live migrated DB in WAL mode.
 		const verifyLive = runVerify(dbPath);
 		assertEquals(verifyLive.ok, true);
-		assertEquals(verifyLive.schemaVersion, 6);
+		assertEquals(verifyLive.schemaVersion, 7);
 		assertEquals(verifyLive.integrityCheck, ['ok']);
 		assertEquals(verifyLive.foreignKeyViolations.length, 0);
 		assertEquals(verifyLive.wikis.length, 2);
@@ -722,7 +722,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 
 		const verifyBackup = runVerify(backupPath);
 		assertEquals(verifyBackup.ok, true);
-		assertEquals(verifyBackup.schemaVersion, 6);
+		assertEquals(verifyBackup.schemaVersion, 7);
 		assertEquals(verifyBackup.integrityCheck, ['ok']);
 		assertEquals(verifyBackup.foreignKeyViolations.length, 0);
 		assertEquals(verifyBackup.wikis, verifyLive.wikis);
@@ -734,7 +734,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		assertEquals(backupExit, 0);
 		const verifyCliBackup = runVerify(cliBackupPath);
 		assertEquals(verifyCliBackup.ok, true);
-		assertEquals(verifyCliBackup.schemaVersion, 6);
+		assertEquals(verifyCliBackup.schemaVersion, 7);
 		assertEquals(verifyCliBackup.wikis, verifyLive.wikis);
 
 		// 4. Open backup snapshot with SQLiteDatastore and confirm exact data fidelity.
