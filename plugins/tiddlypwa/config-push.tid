@@ -56,6 +56,68 @@ caption: Push Notifications
 
 <hr class="tiddlypwa-divider"/>
 
+<h3>App Icon Badge</h3>
+
+<p class="tiddlypwa-text-muted">
+	Display a numeric badge on the installed home-screen or dock icon for unresolved sync conflicts and unread push notifications.
+</p>
+
+<$reveal type="match" state="$:/status/TiddlyPWABadgeSupported" text="no">
+<p class="tiddlypwa-text-muted" data-testid="badge-unsupported-notice">
+	<em>The App Badging API is not supported in this browser; in-app conflict and sync indicators remain active.</em>
+</p>
+</$reveal>
+
+<div class="tiddlypwa-security-toggles">
+	<span data-testid="badge-enabled-toggle">
+		<$checkbox tiddler="$:/config/TiddlyPWA/BadgeEnabled" field="text" checked="yes" unchecked="no" default="yes">
+			Enable App Icon Badge (conflicts &amp; unread push notifications)
+		</$checkbox>
+	</span>
+	<span data-testid="badge-include-unsynced-toggle">
+		<$checkbox tiddler="$:/config/TiddlyPWA/BadgeIncludeUnsynced" field="text" checked="yes" unchecked="no" default="no">
+			Include unsynced offline edits in badge count
+		</$checkbox>
+	</span>
+</div>
+
+<p class="tiddlypwa-text-muted" data-testid="badge-platform-note">
+	On iOS and iPadOS 16.4+, badges require adding this wiki to the Home Screen and allowing Notifications. On Android, launchers derive notification dots from active OS notifications.
+</p>
+
+<hr class="tiddlypwa-divider"/>
+
+<h3>Screen Wake Lock</h3>
+
+<p class="tiddlypwa-text-muted">
+	Prevents the screen from sleeping during bulk syncs, single-file exports, and QR pairing. You can also pin the screen awake manually below.
+</p>
+
+<div class="tiddlypwa-security-toggles">
+	<span data-testid="wake-lock-pin-toggle">
+		<$checkbox tiddler="$:/state/TiddlyPWA/WakeLockPinned" field="text" checked="yes" unchecked="no" default="no">
+			Keep Screen Awake (useful for recipes, checklists, or hands-free reading)
+		</$checkbox>
+	</span>
+</div>
+
+<p class="tiddlypwa-text-muted" data-testid="wake-lock-status">
+	Screen Wake Lock status:
+	<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="active">
+		<strong>Active</strong> (screen will stay awake while this tab is visible)
+	</$reveal>
+	<$reveal type="match" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
+		<em>Unsupported in this browser</em>
+	</$reveal>
+	<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="active">
+		<$reveal type="nomatch" state="$:/status/TiddlyPWAWakeLock" text="unsupported">
+			<strong>Inactive</strong>
+		</$reveal>
+	</$reveal>
+</p>
+
+<hr class="tiddlypwa-divider"/>
+
 <$tiddlypwa-push-rules/>
 
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">

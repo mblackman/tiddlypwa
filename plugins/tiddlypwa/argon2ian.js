@@ -14,9 +14,13 @@ Formatted with `deno fmt`.
 	if (!$tw.browser) return;
 
 	class n {
+		static #prewarmed = null;
 		#e = 0;
 		#t = new Map();
 		#s;
+		#terminated = false;
+		#readySettled = false;
+		#rejectReady = null;
 		constructor() {
 			const workerUrl = URL.createObjectURL(
 				new Blob([
@@ -28,24 +32,27 @@ Formatted with `deno fmt`.
 			} finally {
 				URL.revokeObjectURL(workerUrl);
 			}
-			let readySettled = false;
 			this.ready = new Promise((resolve, reject) => {
+				this.#rejectReady = reject;
 				const onReadyMsg = (t) => {
-					if ('r' === t.data && !readySettled) {
-						readySettled = true;
+					if ('r' === t.data && !this.#readySettled) {
+						this.#readySettled = true;
 						resolve(!0);
 					}
 				};
 				const onWorkerError = (evt) => {
 					const err = evt?.error instanceof Error ? evt.error : new Error(evt?.message || 'Argon2 worker failed');
-					if (!readySettled) {
-						readySettled = true;
+					if (!this.#readySettled) {
+						this.#readySettled = true;
 						reject(err);
 					}
 					for (const [, rej] of this.#t.values()) {
 						rej(err);
 					}
 					this.#t.clear();
+					if (n.#prewarmed === this) {
+						n.#prewarmed = null;
+					}
 				};
 				this.#s.addEventListener('message', onReadyMsg, { once: !0 });
 				this.#s.addEventListener('error', onWorkerError);
@@ -53,6 +60,7 @@ Formatted with `deno fmt`.
 			});
 			this.ready.then(
 				() => {
+					if (this.#terminated) return;
 					this.#s.onmessage = (e) => {
 						const [t, s, r] = e.data;
 						const entry = this.#t.get(t);
@@ -65,15 +73,111 @@ Formatted with `deno fmt`.
 				() => {},
 			);
 		}
+		get terminated() {
+			return this.#terminated;
+		}
+		/**
+		 * Eagerly spawns and compiles a single pre-warmed ArgonWorker so Argon2id
+		 * key derivation starts immediately when the user submits their passphrase.
+		 * @returns {n} The active pre-warmed ArgonWorker instance.
+		 */
+		static prewarm() {
+			if (n.#prewarmed && !n.#prewarmed.terminated) {
+				return n.#prewarmed;
+			}
+			const worker = new n();
+			n.#prewarmed = worker;
+			worker.ready.catch(() => {
+				if (n.#prewarmed === worker) {
+					n.#prewarmed = null;
+				}
+				worker.terminate();
+			});
+			return worker;
+		}
+		/**
+		 * Returns true if a live pre-warmed ArgonWorker is waiting to be acquired.
+		 * @returns {boolean}
+		 */
+		static hasPrewarmed() {
+			return Boolean(n.#prewarmed && !n.#prewarmed.terminated);
+		}
+		/**
+		 * Claims the pre-warmed ArgonWorker if available, or spawns a new one.
+		 * Caller is responsible for calling terminate() when finished.
+		 * @returns {n}
+		 */
+		static acquire() {
+			const worker = n.#prewarmed;
+			if (worker && !worker.terminated) {
+				n.#prewarmed = null;
+				return worker;
+			}
+			n.#prewarmed = null;
+			return new n();
+		}
+		/**
+		 * Terminates and discards any unused pre-warmed ArgonWorker to free memory.
+		 * @returns {void}
+		 */
+		static disposePrewarmed() {
+			const worker = n.#prewarmed;
+			n.#prewarmed = null;
+			if (worker && !worker.terminated) {
+				worker.terminate();
+			}
+		}
+		/**
+		 * Derives a single Argon2id hash using a pre-warmed (or fresh) worker and
+		 * immediately terminates the worker in finally to release the 128 MiB WASM heap.
+		 * @param {Uint8Array} e - Password bytes.
+		 * @param {Uint8Array} t - Salt bytes.
+		 * @param {object} [s] - Argon2 parameters ({ m, t, p, length, variant }).
+		 * @returns {Promise<Uint8Array>}
+		 */
+		static async hashOnce(e, t, s) {
+			const worker = n.acquire();
+			try {
+				return await worker.hash(e, t, s);
+			} finally {
+				worker.terminate();
+			}
+		}
 		hash(e, t, s) {
-			return new Promise((o, r) => {
-				this.#t.set(this.#e, [o, r]);
-				this.#s.postMessage([this.#e, !1, e, t, s]);
-				this.#e++;
+			if (this.#terminated) {
+				return Promise.reject(new Error('Argon2 worker terminated'));
+			}
+			return this.ready.then(() => {
+				if (this.#terminated) {
+					throw new Error('Argon2 worker terminated');
+				}
+				return new Promise((o, r) => {
+					this.#t.set(this.#e, [o, r]);
+					this.#s.postMessage([this.#e, !1, e, t, s]);
+					this.#e++;
+				});
 			});
 		}
 		terminate() {
-			this.#s.terminate();
+			if (this.#terminated) return;
+			this.#terminated = true;
+			if (n.#prewarmed === this) {
+				n.#prewarmed = null;
+			}
+			try {
+				this.#s.terminate();
+			} catch (_e) {
+				// Ignore errors from already-closed workers
+			}
+			const err = new Error('Argon2 worker terminated');
+			if (!this.#readySettled) {
+				this.#readySettled = true;
+				this.#rejectReady?.(err);
+			}
+			for (const [, rej] of this.#t.values()) {
+				rej(err);
+			}
+			this.#t.clear();
 		}
 	}
 

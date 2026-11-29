@@ -244,34 +244,48 @@ Formatted with `deno fmt`.
 	}
 
 	/**
-	 * Builds initial merged text for the editable textarea from diff hunks.
+	 * Builds merged text for the editable textarea from diff hunks and optional per-hunk choices.
 	 * @param {DiffHunk[]} hunks - Computed diff hunks.
 	 * @param {string} localText - Local text fallback.
+	 * @param {Record<number, 'local' | 'remote'>} [hunkChoices] - Per-conflict-hunk side choices.
 	 * @returns {string}
 	 */
-	function buildInitialMergedText(hunks, localText) {
+	function buildInitialMergedText(hunks, localText, hunkChoices) {
 		if (!Array.isArray(hunks) || hunks.length === 0) {
 			return localText;
 		}
 		/** @type {string[]} */
 		const out = [];
+		let conflictIndex = 0;
 		for (const hunk of hunks) {
 			if (hunk.type === 'context' || hunk.type === 'local' || hunk.type === 'remote' || hunk.type === 'added') {
 				for (const line of hunk.lines || []) {
 					out.push(line);
 				}
 			} else if (hunk.type === 'conflict') {
+				const choice = hunkChoices ? hunkChoices[conflictIndex] : undefined;
+				conflictIndex++;
 				const localLines = Array.isArray(hunk.localLines) ? hunk.localLines : hunk.lines || [];
 				const remoteLines = Array.isArray(hunk.remoteLines) ? hunk.remoteLines : [];
-				out.push('<<<<<<< local');
-				for (const line of localLines) {
-					out.push(line);
+				if (choice === 'local') {
+					for (const line of localLines) {
+						out.push(line);
+					}
+				} else if (choice === 'remote') {
+					for (const line of remoteLines) {
+						out.push(line);
+					}
+				} else {
+					out.push('<<<<<<< local');
+					for (const line of localLines) {
+						out.push(line);
+					}
+					out.push('=======');
+					for (const line of remoteLines) {
+						out.push(line);
+					}
+					out.push('>>>>>>> remote');
 				}
-				out.push('=======');
-				for (const line of remoteLines) {
-					out.push(line);
-				}
-				out.push('>>>>>>> remote');
 			}
 		}
 		return out.join('\n');
@@ -322,6 +336,8 @@ Formatted with `deno fmt`.
 		this.diffMode = 'unified';
 		/** @type {Record<string, 'local' | 'remote'>} */
 		this.fieldChoices = Object.create(null);
+		/** @type {Record<number, 'local' | 'remote'>} */
+		this.hunkChoices = Object.create(null);
 		/** @type {string | null} */
 		this.draftMergedText = null;
 		this.renderedConflictKey = '';
@@ -516,6 +532,7 @@ Formatted with `deno fmt`.
 		if (this.renderedConflictKey !== conflictKey) {
 			this.renderedConflictKey = conflictKey;
 			this.fieldChoices = Object.create(null);
+			this.hunkChoices = Object.create(null);
 			this.draftMergedText = null;
 		}
 
@@ -743,13 +760,83 @@ Formatted with `deno fmt`.
 	};
 
 	/**
+	 * Builds a conflict hunk wrapper with per-hunk "Use Local" / "Use Remote" quick-pick chips.
+	 * @param {Document} doc - Owner document.
+	 * @param {number} conflictIndex - Zero-based index of this colliding hunk.
+	 * @param {(hunkIndex: number, side: 'local' | 'remote') => void} [onPickHunk] - Callback when a chip is picked.
+	 * @returns {HTMLElement}
+	 */
+	ConflictResolverWidget.prototype.buildConflictHunkBlock = function (doc, conflictIndex, onPickHunk) {
+		const block = createEl(doc, 'div', 'tiddlypwa-diff-hunk tiddlypwa-diff-hunk-conflict');
+		block.setAttribute('data-hunk-index', String(conflictIndex));
+
+		const actionBar = createEl(doc, 'div', 'tiddlypwa-diff-hunk-actions');
+		actionBar.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-hunk-label', `Conflict #${conflictIndex + 1}`));
+
+		const chips = createEl(doc, 'div', 'tiddlypwa-diff-hunk-chips');
+		chips.setAttribute('role', 'group');
+		chips.setAttribute('aria-label', `Conflict #${conflictIndex + 1} quick pick`);
+
+		const localBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-local', 'Use Local');
+		localBtn.setAttribute('type', 'button');
+		localBtn.setAttribute('data-hunk-index', String(conflictIndex));
+		localBtn.setAttribute('data-side', 'local');
+
+		const remoteBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-remote', 'Use Remote');
+		remoteBtn.setAttribute('type', 'button');
+		remoteBtn.setAttribute('data-hunk-index', String(conflictIndex));
+		remoteBtn.setAttribute('data-side', 'remote');
+
+		const syncChipState = () => {
+			const chosen = this.hunkChoices[conflictIndex];
+			localBtn.classList.toggle('is-selected', chosen === 'local');
+			localBtn.setAttribute('aria-pressed', String(chosen === 'local'));
+			remoteBtn.classList.toggle('is-selected', chosen === 'remote');
+			remoteBtn.setAttribute('aria-pressed', String(chosen === 'remote'));
+			block.classList.toggle('is-resolved-local', chosen === 'local');
+			block.classList.toggle('is-resolved-remote', chosen === 'remote');
+			if (chosen) {
+				block.setAttribute('data-hunk-choice', chosen);
+			} else {
+				block.removeAttribute('data-hunk-choice');
+			}
+		};
+		syncChipState();
+
+		localBtn.addEventListener('click', () => {
+			if (typeof onPickHunk === 'function') {
+				onPickHunk(conflictIndex, 'local');
+			} else {
+				this.hunkChoices[conflictIndex] = 'local';
+			}
+			syncChipState();
+		});
+
+		remoteBtn.addEventListener('click', () => {
+			if (typeof onPickHunk === 'function') {
+				onPickHunk(conflictIndex, 'remote');
+			} else {
+				this.hunkChoices[conflictIndex] = 'remote';
+			}
+			syncChipState();
+		});
+
+		chips.appendChild(localBtn);
+		chips.appendChild(remoteBtn);
+		actionBar.appendChild(chips);
+		block.appendChild(actionBar);
+		return block;
+	};
+
+	/**
 	 * Populates a `.tiddlypwa-diff-view` container with unified or side-by-side hunks.
 	 * @param {Document} doc - Owner document.
 	 * @param {HTMLElement} container - Diff view container.
 	 * @param {DiffHunk[]} hunks - Computed diff hunks.
 	 * @param {'unified' | 'split'} mode - Display mode.
+	 * @param {(hunkIndex: number, side: 'local' | 'remote') => void} [onPickHunk] - Callback when a conflict hunk chip is clicked.
 	 */
-	ConflictResolverWidget.prototype.populateDiffView = function (doc, container, hunks, mode) {
+	ConflictResolverWidget.prototype.populateDiffView = function (doc, container, hunks, mode, onPickHunk) {
 		container.textContent = '';
 		container.setAttribute('data-diff-mode', mode);
 		if (mode === 'split') {
@@ -762,6 +849,8 @@ Formatted with `deno fmt`.
 			container.appendChild(createEl(doc, 'div', 'tiddlypwa-diff-empty', 'No text differences.'));
 			return;
 		}
+
+		let conflictIndex = 0;
 
 		if (mode === 'split') {
 			const headRow = createEl(doc, 'div', 'tiddlypwa-diff-split-header');
@@ -792,6 +881,8 @@ Formatted with `deno fmt`.
 						container.appendChild(row);
 					}
 				} else if (hunk.type === 'conflict') {
+					const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk);
+					conflictIndex++;
 					const localLines = Array.isArray(hunk.localLines) ? hunk.localLines : hunk.lines || [];
 					const remoteLines = Array.isArray(hunk.remoteLines) ? hunk.remoteLines : [];
 					const maxLen = Math.max(localLines.length, remoteLines.length, 1);
@@ -817,8 +908,9 @@ Formatted with `deno fmt`.
 								i < remoteLines.length ? 'tiddlypwa-diff-line-remote' : '',
 							),
 						);
-						container.appendChild(row);
+						block.appendChild(row);
 					}
+					container.appendChild(block);
 				}
 			}
 			return;
@@ -839,20 +931,23 @@ Formatted with `deno fmt`.
 					container.appendChild(this.buildDiffLine(doc, 'remote', '+R', line));
 				}
 			} else if (hunk.type === 'conflict') {
+				const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk);
+				conflictIndex++;
 				const localLines = Array.isArray(hunk.localLines) ? hunk.localLines : hunk.lines || [];
 				const remoteLines = Array.isArray(hunk.remoteLines) ? hunk.remoteLines : [];
 				if (localLines.length === 0 && remoteLines.length === 0) {
 					for (const line of hunk.lines || []) {
-						container.appendChild(this.buildDiffLine(doc, 'conflict', '!', line));
+						block.appendChild(this.buildDiffLine(doc, 'conflict', '!', line));
 					}
 				} else {
 					for (const line of localLines) {
-						container.appendChild(this.buildDiffLine(doc, 'conflict', 'L', line, 'tiddlypwa-diff-line-local'));
+						block.appendChild(this.buildDiffLine(doc, 'conflict', 'L', line, 'tiddlypwa-diff-line-local'));
 					}
 					for (const line of remoteLines) {
-						container.appendChild(this.buildDiffLine(doc, 'conflict', 'R', line, 'tiddlypwa-diff-line-remote'));
+						block.appendChild(this.buildDiffLine(doc, 'conflict', 'R', line, 'tiddlypwa-diff-line-remote'));
 					}
 				}
+				container.appendChild(block);
 			}
 		}
 	};
@@ -971,14 +1066,25 @@ Formatted with `deno fmt`.
 		diffToolbar.appendChild(toggleBtn);
 		card.appendChild(diffToolbar);
 
+		/** @type {HTMLTextAreaElement | null} */
+		let mergedTextarea = null;
+		const onPickHunk = (hunkIndex, side) => {
+			this.hunkChoices[hunkIndex] = side;
+			const updatedText = buildInitialMergedText(hunks, localText, this.hunkChoices);
+			this.draftMergedText = updatedText;
+			if (mergedTextarea) {
+				mergedTextarea.value = updatedText;
+			}
+		};
+
 		const diffView = createEl(doc, 'div', 'tiddlypwa-diff-view');
-		this.populateDiffView(doc, diffView, hunks, this.diffMode);
+		this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk);
 		card.appendChild(diffView);
 
 		toggleBtn.addEventListener('click', () => {
 			this.diffMode = this.diffMode === 'split' ? 'unified' : 'split';
 			toggleBtn.textContent = this.diffMode === 'split' ? 'Unified View' : 'Side-by-Side';
-			this.populateDiffView(doc, diffView, hunks, this.diffMode);
+			this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk);
 		});
 
 		// Editable merged text area
@@ -989,6 +1095,7 @@ Formatted with `deno fmt`.
 		mergedSection.appendChild(mergedLabel);
 
 		const textarea = doc.createElement('textarea');
+		mergedTextarea = textarea;
 		textarea.id = textareaId;
 		textarea.className = 'tiddlypwa-merged-text';
 		textarea.rows = Math.min(
@@ -996,7 +1103,7 @@ Formatted with `deno fmt`.
 			Math.max(4, Math.max(localText.split('\n').length, remoteText.split('\n').length) + 2),
 		);
 		if (this.draftMergedText === null) {
-			this.draftMergedText = buildInitialMergedText(hunks, localText);
+			this.draftMergedText = buildInitialMergedText(hunks, localText, this.hunkChoices);
 		}
 		textarea.value = this.draftMergedText;
 		textarea.addEventListener('input', () => {

@@ -31,6 +31,53 @@ tags: $:/tags/RawMarkupWikified/TopBody
 	-webkit-font-smoothing: antialiased;
 	overflow: hidden;
 	user-select: none;
+	opacity: 1;
+	transition: opacity 180ms ease-out;
+}
+.tiddlypwa-splash.is-exiting {
+	opacity: 0;
+	pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+	.tiddlypwa-splash,
+	.tiddlypwa-splash.is-exiting {
+		transition: none;
+	}
+}
+.tiddlypwa-splash-shell {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	pointer-events: none;
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	padding: max(env(safe-area-inset-top, 0px), 1rem) 1rem max(env(safe-area-inset-bottom, 0px), 1rem);
+	opacity: 0.28;
+}
+.tiddlypwa-splash-shell-bar {
+	inline-size: 100%;
+	max-inline-size: 46rem;
+	margin-inline: auto;
+	block-size: 2.5rem;
+	border-radius: var(--suite-radius-md, 10px);
+	background: var(--tpwa-surface);
+	border: 1px solid var(--tpwa-border);
+}
+.tiddlypwa-splash-shell-sheet {
+	flex: 1;
+	inline-size: 100%;
+	max-inline-size: 46rem;
+	margin-inline: auto;
+	border-radius: var(--suite-radius-lg, 16px);
+	background: var(--tpwa-surface);
+	border: 1px solid var(--tpwa-border);
+	opacity: 0.7;
+}
+@media (min-width: 721px) {
+	.tiddlypwa-splash:not([data-tpwa-layout="mobile"]) .tiddlypwa-splash-shell {
+		opacity: 0.16;
+	}
 }
 .tiddlypwa-splash::before,
 .tiddlypwa-splash::after {
@@ -225,17 +272,31 @@ tags: $:/tags/RawMarkupWikified/TopBody
 }
 .tiddlypwa-splash-actions {
 	inline-size: 100%;
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
 }
 .tiddlypwa-splash-actions:not(:empty) {
 	margin-block-start: 0.875rem;
+}
+.tiddlypwa-splash-biometric {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	inline-size: 100%;
+}
+.tiddlypwa-splash-biometric-hint {
+	margin: 0 0 0.15rem;
+	font-size: 0.78rem;
+	color: var(--tpwa-muted);
 }
 .tiddlypwa-splash-actions button {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	inline-size: 100%;
-	min-block-size: 2.5rem;
-	padding-block: 0.45rem;
+	min-block-size: 2.75rem;
+	padding-block: 0.5rem;
 	padding-inline: 1rem;
 	border-radius: var(--suite-radius-sm, 8px);
 	border: 1px solid color-mix(in oklab, var(--tpwa-fg) 46%, var(--tpwa-surface));
@@ -246,8 +307,22 @@ tags: $:/tags/RawMarkupWikified/TopBody
 	font-weight: 500;
 	cursor: pointer;
 }
+.tiddlypwa-splash-actions button.tiddlypwa-btn-primary {
+	background: var(--tpwa-accent);
+	color: #ffffff;
+	border-color: transparent;
+	font-weight: 600;
+}
+.tiddlypwa-splash-actions button.tiddlypwa-btn-primary:hover:not(:disabled) {
+	filter: brightness(1.06);
+	background: var(--tpwa-accent);
+}
 .tiddlypwa-splash-actions button:hover:not(:disabled) {
 	background: color-mix(in oklab, var(--tpwa-fg) 7%, var(--tpwa-surface));
+}
+.tiddlypwa-splash-actions button:disabled {
+	opacity: 0.65;
+	cursor: default;
 }
 .tiddlypwa-splash-actions button:focus-visible {
 	outline: 2px solid var(--tpwa-accent);
@@ -270,6 +345,131 @@ tags: $:/tags/RawMarkupWikified/TopBody
 	stroke-linecap: round;
 	stroke-linejoin: round;
 	opacity: 0.85;
+}
+.tiddlypwa-splash-quicknote {
+	gap: 0.45rem;
+}
+.tiddlypwa-scratchpad-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-inline-size: 1.25rem;
+	block-size: 1.25rem;
+	padding-inline: 0.35rem;
+	border-radius: 9999px;
+	background: var(--tpwa-accent);
+	color: #ffffff;
+	font-size: 0.72rem;
+	font-weight: 700;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+.tiddlypwa-scratchpad-tabs {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 0.35rem;
+	padding: 0.25rem;
+	margin-block-end: 1rem;
+	border-radius: var(--suite-radius-sm, 10px);
+	background: var(--tpwa-subtle-bg);
+	border: 1px solid var(--tpwa-border);
+}
+.tiddlypwa-scratchpad-tab {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.4rem;
+	min-block-size: 2.4rem;
+	padding-block: 0.35rem;
+	padding-inline: 0.65rem;
+	border: 1px solid transparent;
+	border-radius: calc(var(--suite-radius-sm, 8px) - 2px);
+	background: transparent;
+	color: var(--tpwa-muted);
+	font-family: inherit;
+	font-size: 0.84rem;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.tiddlypwa-scratchpad-tab:hover {
+	color: var(--tpwa-fg);
+}
+.tiddlypwa-scratchpad-tab.is-active {
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	border-color: var(--tpwa-border);
+	box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.tiddlypwa-scratchpad-tab:focus-visible {
+	outline: 2px solid var(--tpwa-accent);
+	outline-offset: 2px;
+}
+.tiddlypwa-scratchpad-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 0.65rem;
+}
+.tiddlypwa-scratchpad-hint {
+	margin: 0;
+	font-size: 0.82rem;
+	color: var(--tpwa-muted);
+	line-height: 1.4;
+}
+.tiddlypwa-scratchpad-form {
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+}
+.tiddlypwa-scratchpad-input,
+.tiddlypwa-scratchpad-textarea {
+	display: block;
+	inline-size: 100%;
+	box-sizing: border-box;
+	padding-block: 0.55rem;
+	padding-inline: 0.75rem;
+	border-radius: var(--suite-radius-sm, 8px);
+	border: 1px solid var(--tpwa-border-control, color-mix(in oklab, var(--tpwa-fg) 46%, var(--tpwa-surface)));
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	font-family: inherit;
+	font-size: 1rem;
+	line-height: 1.45;
+}
+.tiddlypwa-scratchpad-textarea {
+	min-block-size: 6.5rem;
+	resize: vertical;
+}
+.tiddlypwa-scratchpad-input:focus-visible,
+.tiddlypwa-scratchpad-textarea:focus-visible {
+	outline: 2px solid var(--tpwa-accent);
+	outline-offset: 2px;
+	border-color: var(--tpwa-accent);
+}
+.tiddlypwa-scratchpad-status {
+	margin: 0;
+	font-size: 0.82rem;
+	line-height: 1.4;
+	border-radius: var(--suite-radius-sm, 8px);
+}
+.tiddlypwa-scratchpad-status:not(:empty) {
+	padding-block: 0.5rem;
+	padding-inline: 0.7rem;
+}
+.tiddlypwa-scratchpad-status.is-success {
+	background: var(--tpwa-success-bg, color-mix(in oklab, #10b981 14%, var(--tpwa-surface)));
+	color: var(--tpwa-success-fg, color-mix(in oklab, #10b981 74%, var(--tpwa-fg)));
+	border: 1px solid var(--tpwa-success-border, color-mix(in oklab, #10b981 34%, transparent));
+}
+.tiddlypwa-scratchpad-status.is-error {
+	background: var(--tpwa-danger-bg, color-mix(in oklab, #ef4444 12%, var(--tpwa-surface)));
+	color: var(--tpwa-danger-fg, color-mix(in oklab, #ef4444 78%, var(--tpwa-fg)));
+	border: 1px solid var(--tpwa-danger-border, color-mix(in oklab, #ef4444 32%, transparent));
+}
+@media (prefers-reduced-motion: reduce) {
+	.tiddlypwa-scratchpad-tab {
+		transition: none;
+	}
 }
 @keyframes tpwa-card-enter {
 	from {
@@ -308,6 +508,10 @@ tags: $:/tags/RawMarkupWikified/TopBody
 	}
 }
 </style>
+<div class="tiddlypwa-splash-shell" aria-hidden="true">
+	<div class="tiddlypwa-splash-shell-bar"></div>
+	<div class="tiddlypwa-splash-shell-sheet"></div>
+</div>
 <div class="tiddlypwa-splash-card">
 	<div class="tiddlypwa-splash-emblem" aria-hidden="true">
 		<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
@@ -361,6 +565,8 @@ tags: $:/tags/RawMarkupWikified/TopBody
 			if (data.muted) root.style.setProperty("--tpwa-muted-raw", data.muted);
 			if (data.accent) root.style.setProperty("--tpwa-accent", data.accent);
 			if (data.colorScheme) root.style.setProperty("color-scheme", data.colorScheme);
+			if (data.layout) root.setAttribute("data-tpwa-layout", data.layout);
+			if (data.hasBiometric) root.setAttribute("data-tpwa-has-biometric", "true");
 		}
 		if (data && data.title) {
 			var tEl = document.getElementById("tiddlypwa-splash-title");

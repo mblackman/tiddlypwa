@@ -32,7 +32,86 @@ Formatted with `deno fmt`.
 	 * @property {string} [colorScheme] - CSS color-scheme value ('light' or 'dark').
 	 * @property {string} [title] - Cached wiki title.
 	 * @property {string} [subtitle] - Cached wiki subtitle.
+	 * @property {'mobile' | 'desktop'} [layout] - Cached viewport layout hint.
+	 * @property {boolean} [hasBiometric] - Cached flag indicating biometric unlock availability.
 	 */
+
+	/**
+	 * Removes the TW5 synchronous removal class so splash crossfade can complete cleanly.
+	 * @param {HTMLElement | null} splashEl
+	 * @returns {void}
+	 */
+	function stripSyncRemovalClass(splashEl) {
+		if (!splashEl) return;
+		if (splashEl.classList && typeof splashEl.classList.remove === 'function') {
+			splashEl.classList.remove('tc-remove-when-wiki-loaded');
+		} else if (typeof splashEl.className === 'string') {
+			splashEl.className = splashEl.className.replace(/\btc-remove-when-wiki-loaded\b/g, '').trim();
+		}
+	}
+
+	/**
+	 * Smoothly crossfades and removes #tiddlypwa-splash (or removes immediately when
+	 * requested or when prefers-reduced-motion: reduce is active).
+	 * @param {{ immediate?: boolean, force?: boolean }} [options]
+	 * @returns {void}
+	 */
+	function dismissSplash(options = {}) {
+		const { immediate = false, force = false } = options;
+		const splashEl = typeof document !== 'undefined' ? document.getElementById('tiddlypwa-splash') : null;
+		if (!splashEl || !splashEl.parentNode) return;
+		if (!force && splashEl.getAttribute?.('data-tpwa-splash-hold') === 'true') return;
+
+		stripSyncRemovalClass(splashEl);
+		if (force) {
+			splashEl.removeAttribute?.('data-tpwa-splash-hold');
+		}
+
+		const prefersReducedMotion = typeof globalThis.matchMedia === 'function' &&
+			globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (immediate || prefersReducedMotion) {
+			if (splashEl.parentNode) {
+				splashEl.parentNode.removeChild(splashEl);
+			}
+			return;
+		}
+
+		if (splashEl.getAttribute?.('data-tpwa-exiting') === '1') return;
+		splashEl.setAttribute?.('data-tpwa-exiting', '1');
+		splashEl.setAttribute?.('aria-busy', 'false');
+
+		const scheduleFrame = typeof globalThis.requestAnimationFrame === 'function'
+			? globalThis.requestAnimationFrame
+			: (fn) => setTimeout(fn, 0);
+
+		scheduleFrame(() => {
+			if (!splashEl.parentNode) return;
+			let finished = false;
+			const finish = () => {
+				if (finished) return;
+				finished = true;
+				clearTimeout(fallbackTimer);
+				splashEl.removeEventListener?.('transitionend', onTransitionEnd);
+				if (splashEl.parentNode) {
+					splashEl.parentNode.removeChild(splashEl);
+				}
+			};
+			const onTransitionEnd = (evt) => {
+				if (evt && evt.target !== splashEl) return;
+				if (evt && evt.propertyName && evt.propertyName !== 'opacity') return;
+				finish();
+			};
+			const fallbackTimer = setTimeout(finish, 250);
+			splashEl.addEventListener?.('transitionend', onTransitionEnd);
+			if (splashEl.classList && typeof splashEl.classList.add === 'function') {
+				splashEl.classList.add('is-exiting');
+			} else if (typeof splashEl.className === 'string' && !splashEl.className.includes('is-exiting')) {
+				splashEl.className = `${splashEl.className} is-exiting`.trim();
+			}
+		});
+	}
+
+	module.exports.dismissSplash = dismissSplash;
 
 	/**
 	 * Returns a time-of-day greeting string for the splash and unlock modal.
@@ -58,6 +137,394 @@ Formatted with `deno fmt`.
 			return null;
 		}
 	}
+
+	const CAPTURE_DB_PREFIX = 'tiddlypwa-capture:';
+	const CAPTURE_DB_VERSION = 1;
+	const CAPTURE_STORE_NAME = 'items';
+	const ALLOW_LOCKED_CAPTURE_PREFIX = 'tiddlypwa-allow-locked-capture:';
+	const SCRATCHPAD_STYLE_ID = 'tiddlypwa-scratchpad-styles';
+
+	const SCRATCHPAD_STYLES_CSS = `
+.tiddlypwa-scratchpad-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-inline-size: 1.25rem;
+	block-size: 1.25rem;
+	padding-inline: 0.35rem;
+	border-radius: 9999px;
+	background: var(--tpwa-accent);
+	color: #ffffff;
+	font-size: 0.72rem;
+	font-weight: 700;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+.tiddlypwa-scratchpad-tabs {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 0.35rem;
+	padding: 0.25rem;
+	margin-block-end: 1rem;
+	border-radius: var(--suite-radius-sm, 10px);
+	background: var(--tpwa-subtle-bg);
+	border: 1px solid var(--tpwa-border);
+}
+.tiddlypwa-scratchpad-tab {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.4rem;
+	min-block-size: 2.5rem;
+	padding-block: 0.35rem;
+	padding-inline: 0.65rem;
+	border: 1px solid transparent;
+	border-radius: calc(var(--suite-radius-sm, 8px) - 2px);
+	background: transparent;
+	color: var(--tpwa-muted);
+	font-family: inherit;
+	font-size: 0.84rem;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.tiddlypwa-scratchpad-tab:hover {
+	color: var(--tpwa-fg);
+}
+.tiddlypwa-scratchpad-tab.is-active {
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	border-color: var(--tpwa-border);
+	box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.tiddlypwa-scratchpad-tab:focus-visible {
+	outline: 2px solid var(--tpwa-accent);
+	outline-offset: 2px;
+}
+.tiddlypwa-scratchpad-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 0.65rem;
+}
+.tiddlypwa-scratchpad-hint {
+	margin: 0;
+	font-size: 0.82rem;
+	color: var(--tpwa-muted);
+	line-height: 1.4;
+}
+.tiddlypwa-scratchpad-form {
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+}
+.tiddlypwa-scratchpad-input,
+.tiddlypwa-scratchpad-textarea {
+	display: block;
+	inline-size: 100%;
+	box-sizing: border-box;
+	padding-block: 0.55rem;
+	padding-inline: 0.75rem;
+	border-radius: var(--suite-radius-sm, 8px);
+	border: 1px solid var(--tpwa-border-control, color-mix(in oklab, var(--tpwa-fg) 46%, var(--tpwa-surface)));
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	font-family: inherit;
+	font-size: 1rem;
+	line-height: 1.45;
+}
+.tiddlypwa-scratchpad-textarea {
+	min-block-size: 6.5rem;
+	resize: vertical;
+}
+.tiddlypwa-scratchpad-input:focus-visible,
+.tiddlypwa-scratchpad-textarea:focus-visible {
+	outline: 2px solid var(--tpwa-accent);
+	outline-offset: 2px;
+	border-color: var(--tpwa-accent);
+}
+.tiddlypwa-scratchpad-status {
+	margin: 0;
+	font-size: 0.82rem;
+	line-height: 1.4;
+	border-radius: var(--suite-radius-sm, 8px);
+}
+.tiddlypwa-scratchpad-status:not(:empty) {
+	padding-block: 0.5rem;
+	padding-inline: 0.7rem;
+}
+.tiddlypwa-scratchpad-status.is-success {
+	background: var(--tpwa-success-bg, color-mix(in oklab, #10b981 14%, var(--tpwa-surface)));
+	color: var(--tpwa-success-fg, color-mix(in oklab, #10b981 74%, var(--tpwa-fg)));
+	border: 1px solid var(--tpwa-success-border, color-mix(in oklab, #10b981 34%, transparent));
+}
+.tiddlypwa-scratchpad-status.is-error {
+	background: var(--tpwa-danger-bg, color-mix(in oklab, #ef4444 12%, var(--tpwa-surface)));
+	color: var(--tpwa-danger-fg, color-mix(in oklab, #ef4444 78%, var(--tpwa-fg)));
+	border: 1px solid var(--tpwa-danger-border, color-mix(in oklab, #ef4444 32%, transparent));
+}
+@media (prefers-reduced-motion: reduce) {
+	.tiddlypwa-scratchpad-tab {
+		transition: none;
+	}
+}
+`;
+
+	/**
+	 * Injects scratchpad modal styles into document.head (or a fallback container) once so
+	 * styling persists after #tiddlypwa-splash is removed.
+	 * @param {HTMLElement | null} [fallbackContainer]
+	 * @returns {void}
+	 */
+	function ensureScratchpadStyles(fallbackContainer) {
+		try {
+			if (typeof document === 'undefined') return;
+			if (typeof document.getElementById === 'function' && document.getElementById(SCRATCHPAD_STYLE_ID)) return;
+			const target = document.head || fallbackContainer || document.body;
+			if (!target || typeof target.appendChild !== 'function') return;
+			const styleEl = dm('style', {
+				attributes: { id: SCRATCHPAD_STYLE_ID },
+				text: SCRATCHPAD_STYLES_CSS,
+			});
+			target.appendChild(styleEl);
+		} catch (_e) {
+			// Ignore style injection failures in minimal test environments
+		}
+	}
+
+	/**
+	 * Computes the directory scope pathname for the current wiki URL.
+	 * Matches Service Worker registration scope (`new URL('.', location.href).pathname`).
+	 * @returns {string}
+	 */
+	function getCaptureScopePathname() {
+		try {
+			if (typeof location !== 'undefined') {
+				if (location.href) {
+					return new URL('.', location.href).pathname;
+				}
+				if (location.pathname) {
+					const idx = location.pathname.lastIndexOf('/');
+					return idx >= 0 ? location.pathname.slice(0, idx + 1) : '/';
+				}
+			}
+		} catch (_e) {
+			// Fall back to root scope
+		}
+		return '/';
+	}
+
+	/**
+	 * Returns the scope-isolated capture staging IndexedDB name for this wiki.
+	 * @returns {string}
+	 */
+	function getCaptureDbName() {
+		return `${CAPTURE_DB_PREFIX}${getCaptureScopePathname()}`;
+	}
+
+	/**
+	 * Checks whether the pre-boot locked scratchpad is enabled.
+	 * Defaults to true unless explicitly disabled via localStorage
+	 * (`tiddlypwa-allow-locked-capture:<pathname>`) or cached splash config.
+	 * @returns {boolean}
+	 */
+	function isLockedCaptureAllowed() {
+		try {
+			if (typeof localStorage !== 'undefined' && typeof location !== 'undefined' && location.pathname) {
+				const raw = localStorage.getItem(`${ALLOW_LOCKED_CAPTURE_PREFIX}${location.pathname}`);
+				if (raw !== null) {
+					const normalized = String(raw).trim().toLowerCase();
+					if (normalized === 'no' || normalized === 'false' || normalized === '0') {
+						return false;
+					}
+					return true;
+				}
+			}
+		} catch (_e) {
+			// Ignore localStorage access errors
+		}
+		const cached = getCachedSplashData();
+		if (cached && cached.allowLockedCapture === false) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Returns true when the current URL was launched with `?action=quick-capture`.
+	 * @returns {boolean}
+	 */
+	function isQuickCaptureLaunch() {
+		try {
+			if (typeof location !== 'undefined' && typeof location.search === 'string' && location.search) {
+				const params = new URLSearchParams(location.search);
+				return params.get('action') === 'quick-capture';
+			}
+		} catch (_e) {
+			// Ignore malformed search query
+		}
+		return false;
+	}
+
+	/**
+	 * Parses a space-separated (or `[[bracketed]]`) tag string into an array of tag names.
+	 * @param {string | string[]} raw
+	 * @returns {string[]}
+	 */
+	function parseTagInput(raw) {
+		if (Array.isArray(raw)) {
+			return raw.map((t) => String(t).trim()).filter(Boolean);
+		}
+		if (typeof raw !== 'string' || !raw.trim()) return [];
+		const tags = [];
+		const re = /\[\[([^\]]+)\]\]|(\S+)/g;
+		let m;
+		while ((m = re.exec(raw)) !== null) {
+			const val = (m[1] || m[2] || '').trim();
+			if (val) tags.push(val);
+		}
+		return tags;
+	}
+
+	/**
+	 * Generates a unique capture record identifier without external dependencies.
+	 * @returns {string}
+	 */
+	function generateCaptureId() {
+		if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+			return crypto.randomUUID();
+		}
+		return `scratchpad-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+	}
+
+	/**
+	 * Returns the shared capture_store adapter if already loaded in the environment.
+	 * @returns {{ stageCaptureItem: Function, listCaptureItems?: Function, getCaptureStats?: Function } | null}
+	 */
+	function getCaptureStoreAdapter() {
+		if (globalThis.TiddlyPWACaptureStore && typeof globalThis.TiddlyPWACaptureStore.stageCaptureItem === 'function') {
+			return globalThis.TiddlyPWACaptureStore;
+		}
+		try {
+			if (typeof require === 'function') {
+				const mod = require('$:/plugins/mblackman/tiddlypwa/capture_store.js');
+				if (mod && typeof mod.stageCaptureItem === 'function') {
+					return mod;
+				}
+			}
+		} catch (_e) {
+			// capture_store.js not loaded yet; fall back to inline IndexedDB helper
+		}
+		return null;
+	}
+
+	/**
+	 * Opens the scope-isolated capture IndexedDB directly without TiddlyWiki dependencies.
+	 * @returns {Promise<IDBDatabase>}
+	 */
+	function openCaptureDbInline() {
+		return new Promise((resolve, reject) => {
+			if (typeof indexedDB === 'undefined') {
+				reject(new Error('IndexedDB is unavailable'));
+				return;
+			}
+			const req = indexedDB.open(getCaptureDbName(), CAPTURE_DB_VERSION);
+			req.onupgradeneeded = (evt) => {
+				const db = evt.target.result;
+				if (!db.objectStoreNames.contains(CAPTURE_STORE_NAME)) {
+					db.createObjectStore(CAPTURE_STORE_NAME, { keyPath: 'id' });
+				}
+			};
+			req.onsuccess = () => resolve(req.result);
+			req.onerror = () => reject(req.error || new Error('Failed to open capture database'));
+		});
+	}
+
+	/**
+	 * Resolves the object store name inside an opened capture database.
+	 * Prefers `items` (and falls back to `staged` if created by an older/alternate store).
+	 * @param {IDBDatabase} db
+	 * @returns {string}
+	 */
+	function resolveCaptureStoreName(db) {
+		if (db.objectStoreNames.contains(CAPTURE_STORE_NAME)) return CAPTURE_STORE_NAME;
+		if (db.objectStoreNames.contains('staged')) return 'staged';
+		return CAPTURE_STORE_NAME;
+	}
+
+	/**
+	 * Stages a locked scratchpad note into `tiddlypwa-capture:<scopePathname>`.
+	 * Delegates to `globalThis.TiddlyPWACaptureStore` / `capture_store.js` when available,
+	 * otherwise writes directly to IndexedDB.
+	 * @param {{ title?: string, text: string, tags?: string | string[] }} note
+	 * @returns {Promise<{ id: string, source: string, title: string, text: string, tags: string[], createdAt: number, status: string }>}
+	 */
+	async function stageScratchpadNote(note) {
+		const record = {
+			id: generateCaptureId(),
+			source: 'scratchpad',
+			title: String(note?.title || '').trim(),
+			text: String(note?.text || ''),
+			tags: parseTagInput(note?.tags || []),
+			createdAt: Date.now(),
+			status: 'pending',
+		};
+		const adapter = getCaptureStoreAdapter();
+		if (adapter) {
+			const staged = await adapter.stageCaptureItem(record);
+			return staged || record;
+		}
+		const db = await openCaptureDbInline();
+		try {
+			const storeName = resolveCaptureStoreName(db);
+			await new Promise((resolve, reject) => {
+				const tx = db.transaction(storeName, 'readwrite');
+				tx.objectStore(storeName).put(record);
+				tx.oncomplete = () => resolve();
+				tx.onerror = () => reject(tx.error || new Error('Failed to stage scratchpad note'));
+				tx.onabort = () => reject(tx.error || new Error('Capture staging transaction aborted'));
+			});
+			return record;
+		} finally {
+			db.close();
+		}
+	}
+
+	/**
+	 * Counts currently queued capture records in `tiddlypwa-capture:<scopePathname>`.
+	 * @returns {Promise<number>}
+	 */
+	async function countPendingScratchpadNotes() {
+		const adapter = getCaptureStoreAdapter();
+		if (adapter) {
+			if (typeof adapter.getCaptureStats === 'function') {
+				const stats = await adapter.getCaptureStats();
+				if (stats && typeof stats.count === 'number') return stats.count;
+			}
+			if (typeof adapter.listCaptureItems === 'function') {
+				const items = await adapter.listCaptureItems();
+				return Array.isArray(items) ? items.length : 0;
+			}
+		}
+		if (typeof indexedDB === 'undefined') return 0;
+		const db = await openCaptureDbInline();
+		try {
+			const storeName = resolveCaptureStoreName(db);
+			return await new Promise((resolve, reject) => {
+				const tx = db.transaction(storeName, 'readonly');
+				const req = tx.objectStore(storeName).count();
+				req.onsuccess = () => resolve(typeof req.result === 'number' ? req.result : 0);
+				req.onerror = () => reject(req.error || new Error('Failed to count staged notes'));
+			});
+		} finally {
+			db.close();
+		}
+	}
+
+	module.exports.getCaptureDbName = getCaptureDbName;
+	module.exports.isLockedCaptureAllowed = isLockedCaptureAllowed;
+	module.exports.isQuickCaptureLaunch = isQuickCaptureLaunch;
+	module.exports.stageScratchpadNote = stageScratchpadNote;
+	module.exports.countPendingScratchpadNotes = countPendingScratchpadNotes;
 
 	/**
 	 * Manages the pre-boot splash screen and interactive unlock / pairing modal.
@@ -120,6 +587,8 @@ Formatted with `deno fmt`.
 			if (data.muted) targetEl.style.setProperty('--tpwa-muted-raw', data.muted);
 			if (data.accent) targetEl.style.setProperty('--tpwa-accent', data.accent);
 			if (data.colorScheme) targetEl.style.setProperty('color-scheme', data.colorScheme);
+			if (data.layout) targetEl.setAttribute?.('data-tpwa-layout', data.layout);
+			if (data.hasBiometric) targetEl.setAttribute?.('data-tpwa-has-biometric', 'true');
 			if (data.title) {
 				const tEl = targetEl.querySelector('#tiddlypwa-splash-title');
 				if (tEl) tEl.textContent = data.title;
@@ -131,14 +600,45 @@ Formatted with `deno fmt`.
 		}
 
 		/**
-		 * Removes the splash screen element from the document if present.
+		 * Eagerly spawns and compiles a pre-warmed ArgonWorker when the password modal mounts.
+		 * Safe no-op if Worker or argon2ian.js is unavailable.
 		 * @returns {void}
 		 */
-		removeSplash() {
-			const splashEl = document.getElementById('tiddlypwa-splash');
-			if (splashEl && splashEl.parentNode) {
-				splashEl.parentNode.removeChild(splashEl);
+		prewarmArgonWorker() {
+			try {
+				if (typeof require !== 'function') return;
+				const mod = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js');
+				if (mod?.ArgonWorker && typeof mod.ArgonWorker.prewarm === 'function') {
+					mod.ArgonWorker.prewarm();
+				}
+			} catch (_e) {
+				// Ignore pre-warm errors; unlock flow will instantiate a fresh worker on submit
 			}
+		}
+
+		/**
+		 * Terminates any unused pre-warmed ArgonWorker to free WASM memory on modal close/cancel.
+		 * @returns {void}
+		 */
+		disposePrewarmedArgonWorker() {
+			try {
+				if (typeof require !== 'function') return;
+				const mod = require('$:/plugins/mblackman/tiddlypwa/argon2ian.js');
+				if (mod?.ArgonWorker && typeof mod.ArgonWorker.disposePrewarmed === 'function') {
+					mod.ArgonWorker.disposePrewarmed();
+				}
+			} catch (_e) {
+				// Ignore disposal errors
+			}
+		}
+
+		/**
+		 * Removes the splash screen element from the document, using a smooth crossfade unless immediate.
+		 * @param {boolean} [immediate=false] - When true, removes synchronously without crossfade.
+		 * @returns {void}
+		 */
+		removeSplash(immediate = false) {
+			dismissSplash({ immediate: Boolean(immediate), force: true });
 		}
 
 		/**
@@ -149,7 +649,7 @@ Formatted with `deno fmt`.
 			if (this.modalShown) return;
 			this.modalShown = true;
 			clearTimeout(this.modalTimeout);
-			this.removeSplash();
+			this.removeSplash(true);
 
 			const cached = getCachedSplashData();
 			this.applySplashPersonalization(this.wrapper);
@@ -184,22 +684,25 @@ Formatted with `deno fmt`.
 		}
 
 		/**
-		 * Closes the bootstrap modal and cleans up timers and splash elements.
+		 * Closes the bootstrap modal and cleans up timers, pre-warmed workers, and splash elements.
 		 * @returns {void}
 		 */
 		close() {
 			clearTimeout(this.modalTimeout);
+			this.scratchpadMode = false;
+			this.pendingQuickCapture = false;
 			this.abortGiveUpButton();
+			this.clearBiometricPrompt();
+			this.disposePrewarmedArgonWorker();
 			if (this.wrapper.parentNode) {
 				this.wrapper.parentNode.removeChild(this.wrapper);
 			}
 			$tw.utils.removeClass(document.body, 'tc-modal-prevent-scroll');
 			if (document.querySelector('.tc-page-container-wrapper')) {
-				this.removeSplash();
+				this.removeSplash(false);
 			} else {
-				// Let render.js remove .tc-remove-when-wiki-loaded synchronously after mainRender,
-				// with a fallback timer so it never lingers if render already ran.
-				setTimeout(() => this.removeSplash(), 300);
+				// Let boot-gate crossfade after mainRender, with a fallback timer so it never lingers.
+				setTimeout(() => this.removeSplash(false), 300);
 			}
 		}
 
@@ -357,16 +860,456 @@ Formatted with `deno fmt`.
 		}
 
 		biometricBox = null;
+		scratchpadMode = false;
+		scratchpadMounted = false;
+		pendingQuickCapture = false;
+		scratchpadQueueCount = 0;
+		scratchpadTabs = null;
+		scratchpadUnlockTabBtn = null;
+		scratchpadCaptureTabBtn = null;
+		scratchpadBadge = null;
+		splashQuickNoteBadge = null;
+		scratchpadPanel = null;
+		scratchpadForm = null;
+		scratchpadTitleInput = null;
+		scratchpadTextInput = null;
+		scratchpadTagsInput = null;
+		scratchpadSaveBtn = null;
+		scratchpadStatus = null;
+		scratchpadBackBtn = null;
+
+		/**
+		 * Returns true when the modal is currently showing the locked Quick Note scratchpad.
+		 * @returns {boolean}
+		 */
+		isScratchpadMode() {
+			return Boolean(this.scratchpadMode);
+		}
+
+		/**
+		 * Updates the queued-note count badge on both the modal tab and splash shortcut button.
+		 * @param {number} count
+		 * @returns {void}
+		 */
+		updateScratchpadBadge(count) {
+			const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+			this.scratchpadQueueCount = safeCount;
+			const targets = [this.scratchpadBadge, this.splashQuickNoteBadge];
+			for (const badge of targets) {
+				if (!badge) continue;
+				badge.textContent = safeCount > 0 ? String(safeCount) : '';
+				badge.style.display = safeCount > 0 ? '' : 'none';
+				badge.setAttribute('aria-label', `${safeCount} queued notes`);
+			}
+		}
+
+		/**
+		 * Asynchronously refreshes the queued-note badge from IndexedDB.
+		 * @returns {void}
+		 */
+		refreshScratchpadQueueCount() {
+			countPendingScratchpadNotes()
+				.then((count) => this.updateScratchpadBadge(count))
+				.catch(() => {
+					// Ignore IDB read failures in restricted or mock environments
+				});
+		}
+
+		/**
+		 * Lazily mounts the locked Quick Note scratchpad tabs and panel inside the modal body.
+		 * @returns {void}
+		 */
+		ensureScratchpadMounted() {
+			if (this.scratchpadMounted || this.isFresh || !isLockedCaptureAllowed()) return;
+			this.scratchpadMounted = true;
+			ensureScratchpadStyles(this.wrapper);
+
+			this.scratchpadTabs = dm('div', {
+				class: 'tiddlypwa-scratchpad-tabs',
+				attributes: {
+					role: 'tablist',
+					'aria-label': 'Unlock or Quick Note',
+					'data-testid': 'scratchpad-mode-tabs',
+				},
+			});
+
+			this.scratchpadUnlockTabBtn = dm('button', {
+				class: 'tiddlypwa-scratchpad-tab is-active',
+				attributes: {
+					type: 'button',
+					role: 'tab',
+					'aria-selected': 'true',
+					'aria-pressed': 'true',
+					'data-testid': 'scratchpad-mode-unlock',
+				},
+				text: 'Unlock',
+				eventListeners: [{
+					name: 'click',
+					handlerFunction: () => this.setScratchpadMode(false),
+				}],
+			});
+
+			this.scratchpadCaptureTabBtn = dm('button', {
+				class: 'tiddlypwa-scratchpad-tab',
+				attributes: {
+					type: 'button',
+					role: 'tab',
+					'aria-selected': 'false',
+					'aria-pressed': 'false',
+					'data-testid': 'scratchpad-mode-capture',
+				},
+				eventListeners: [{
+					name: 'click',
+					handlerFunction: () => this.setScratchpadMode(true),
+				}],
+			});
+			const captureLabel = dm('span', { text: 'Quick Note' });
+			this.scratchpadBadge = dm('span', {
+				class: 'tiddlypwa-scratchpad-badge',
+				style: { display: 'none' },
+				attributes: {
+					'data-testid': 'scratchpad-queue-badge',
+					'aria-label': '0 queued notes',
+				},
+			});
+			this.scratchpadCaptureTabBtn.appendChild(captureLabel);
+			this.scratchpadCaptureTabBtn.appendChild(this.scratchpadBadge);
+
+			this.scratchpadTabs.appendChild(this.scratchpadUnlockTabBtn);
+			this.scratchpadTabs.appendChild(this.scratchpadCaptureTabBtn);
+
+			this.scratchpadPanel = dm('div', {
+				class: 'tiddlypwa-scratchpad-panel',
+				style: { display: 'none' },
+				attributes: {
+					'data-testid': 'locked-scratchpad',
+				},
+			});
+
+			const hint = dm('p', {
+				class: 'tiddlypwa-scratchpad-hint',
+				text: 'Capture a note immediately while locked. Queued notes import automatically after unlock.',
+			});
+
+			this.scratchpadForm = dm('form', {
+				class: 'tiddlypwa-scratchpad-form',
+				attributes: { 'data-testid': 'scratchpad-form' },
+			});
+
+			this.scratchpadTitleInput = dm('input', {
+				class: 'tiddlypwa-scratchpad-input',
+				attributes: {
+					id: 'tiddlypwa-scratchpad-title',
+					type: 'text',
+					name: 'scratchpad-title',
+					placeholder: 'Title (optional)',
+					autocomplete: 'off',
+					enterkeyhint: 'next',
+					'data-testid': 'scratchpad-title-input',
+				},
+			});
+
+			this.scratchpadTextInput = dm('textarea', {
+				class: 'tiddlypwa-scratchpad-textarea',
+				attributes: {
+					id: 'tiddlypwa-scratchpad-text',
+					name: 'scratchpad-text',
+					rows: '4',
+					placeholder: 'Jot a quick note...',
+					'aria-label': 'Quick note text',
+					'data-testid': 'scratchpad-text-input',
+				},
+				eventListeners: [{
+					name: 'keydown',
+					handlerFunction: (evt) => {
+						if ((evt.metaKey || evt.ctrlKey) && evt.key === 'Enter') {
+							evt.preventDefault?.();
+							this.submitScratchpadNote();
+						}
+					},
+				}],
+			});
+			this.scratchpadTextInput.required = true;
+
+			this.scratchpadTagsInput = dm('input', {
+				class: 'tiddlypwa-scratchpad-input',
+				attributes: {
+					id: 'tiddlypwa-scratchpad-tags',
+					type: 'text',
+					name: 'scratchpad-tags',
+					placeholder: 'Tags (optional, space-separated)',
+					autocomplete: 'off',
+					enterkeyhint: 'done',
+					'data-testid': 'scratchpad-tags-input',
+				},
+			});
+
+			this.scratchpadSaveBtn = dm('button', {
+				class: 'tiddlypwa-btn-primary',
+				attributes: {
+					type: 'submit',
+					'data-testid': 'scratchpad-save-btn',
+				},
+				text: 'Save Quick Note',
+			});
+
+			this.scratchpadStatus = dm('div', {
+				class: 'tiddlypwa-scratchpad-status',
+				attributes: {
+					role: 'status',
+					'aria-live': 'polite',
+					'data-testid': 'scratchpad-status',
+				},
+			});
+
+			this.scratchpadBackBtn = dm('button', {
+				class: 'tiddlypwa-btn-secondary',
+				attributes: {
+					type: 'button',
+					'data-testid': 'scratchpad-back-to-unlock',
+				},
+				text: 'Unlock Wiki',
+				eventListeners: [{
+					name: 'click',
+					handlerFunction: () => this.setScratchpadMode(false),
+				}],
+			});
+
+			this.scratchpadForm.onsubmit = (evt) => {
+				evt.preventDefault?.();
+				this.submitScratchpadNote();
+			};
+
+			this.scratchpadForm.appendChild(this.scratchpadTitleInput);
+			this.scratchpadForm.appendChild(this.scratchpadTextInput);
+			this.scratchpadForm.appendChild(this.scratchpadTagsInput);
+			this.scratchpadForm.appendChild(this.scratchpadSaveBtn);
+
+			this.scratchpadPanel.appendChild(hint);
+			this.scratchpadPanel.appendChild(this.scratchpadForm);
+			this.scratchpadPanel.appendChild(this.scratchpadStatus);
+			this.scratchpadPanel.appendChild(this.scratchpadBackBtn);
+
+			if (typeof this.modalBody.insertBefore === 'function' && this.modalBody.firstChild) {
+				this.modalBody.insertBefore(this.scratchpadTabs, this.modalBody.firstChild);
+			} else {
+				this.modalBody.appendChild(this.scratchpadTabs);
+			}
+			this.modalBody.appendChild(this.scratchpadPanel);
+			this.updateScratchpadBadge(this.scratchpadQueueCount);
+		}
+
+		/**
+		 * Validates and stages the current scratchpad note into IndexedDB.
+		 * @returns {Promise<boolean>} True if the note was staged successfully.
+		 */
+		async submitScratchpadNote() {
+			if (!this.scratchpadTextInput || !this.scratchpadSaveBtn) return false;
+			const text = String(this.scratchpadTextInput.value || '').trim();
+			const title = String(this.scratchpadTitleInput?.value || '').trim();
+			const tags = String(this.scratchpadTagsInput?.value || '').trim();
+			if (!text) {
+				if (this.scratchpadStatus) {
+					this.scratchpadStatus.className = 'tiddlypwa-scratchpad-status is-error';
+					this.scratchpadStatus.textContent = 'Enter a note before saving.';
+				}
+				this.scratchpadTextInput.focus?.();
+				return false;
+			}
+			this.scratchpadSaveBtn.disabled = true;
+			try {
+				await stageScratchpadNote({ title, text, tags });
+				if (this.scratchpadTitleInput) this.scratchpadTitleInput.value = '';
+				this.scratchpadTextInput.value = '';
+				if (this.scratchpadTagsInput) this.scratchpadTagsInput.value = '';
+				this.updateScratchpadBadge(this.scratchpadQueueCount + 1);
+				this.refreshScratchpadQueueCount();
+				if (this.scratchpadStatus) {
+					this.scratchpadStatus.className = 'tiddlypwa-scratchpad-status is-success';
+					this.scratchpadStatus.textContent = 'Saved to encrypted queue - will import on unlock';
+				}
+				this.scratchpadTextInput.focus?.();
+				return true;
+			} catch (err) {
+				if (this.scratchpadStatus) {
+					this.scratchpadStatus.className = 'tiddlypwa-scratchpad-status is-error';
+					this.scratchpadStatus.textContent = `Could not save note: ${err?.message || 'storage unavailable'}`;
+				}
+				return false;
+			} finally {
+				this.scratchpadSaveBtn.disabled = false;
+			}
+		}
+
+		/**
+		 * Toggles the modal between the Unlock form and the locked Quick Note scratchpad.
+		 * @param {boolean} enabled - True to show scratchpad, false to show unlock form.
+		 * @returns {void}
+		 */
+		setScratchpadMode(enabled) {
+			if (enabled && (this.isFresh || !isLockedCaptureAllowed())) return;
+			if (enabled) this.ensureScratchpadMounted();
+			if (!this.scratchpadMounted) return;
+			this.scratchpadMode = Boolean(enabled);
+			if (this.scratchpadMode) {
+				this.bodyContent.style.display = 'none';
+				this.form.style.display = 'none';
+				if (this.scratchpadPanel) this.scratchpadPanel.style.display = '';
+				if (this.scratchpadUnlockTabBtn) {
+					this.scratchpadUnlockTabBtn.className = 'tiddlypwa-scratchpad-tab';
+					this.scratchpadUnlockTabBtn.setAttribute('aria-selected', 'false');
+					this.scratchpadUnlockTabBtn.setAttribute('aria-pressed', 'false');
+				}
+				if (this.scratchpadCaptureTabBtn) {
+					this.scratchpadCaptureTabBtn.className = 'tiddlypwa-scratchpad-tab is-active';
+					this.scratchpadCaptureTabBtn.setAttribute('aria-selected', 'true');
+					this.scratchpadCaptureTabBtn.setAttribute('aria-pressed', 'true');
+				}
+				this.scratchpadTextInput?.focus?.();
+			} else {
+				this.bodyContent.style.display = '';
+				this.form.style.display = '';
+				if (this.scratchpadPanel) this.scratchpadPanel.style.display = 'none';
+				if (this.scratchpadUnlockTabBtn) {
+					this.scratchpadUnlockTabBtn.className = 'tiddlypwa-scratchpad-tab is-active';
+					this.scratchpadUnlockTabBtn.setAttribute('aria-selected', 'true');
+					this.scratchpadUnlockTabBtn.setAttribute('aria-pressed', 'true');
+				}
+				if (this.scratchpadCaptureTabBtn) {
+					this.scratchpadCaptureTabBtn.className = 'tiddlypwa-scratchpad-tab';
+					this.scratchpadCaptureTabBtn.setAttribute('aria-selected', 'false');
+					this.scratchpadCaptureTabBtn.setAttribute('aria-pressed', 'false');
+				}
+				if (this.recoveryMode && this.recoveryInput) {
+					this.recoveryInput.focus?.();
+				} else {
+					this.passInput?.focus?.();
+				}
+			}
+		}
+
+		/**
+		 * Opens the modal directly into the locked Quick Note scratchpad if allowed.
+		 * @returns {boolean} True when the scratchpad was opened.
+		 */
+		showScratchpad() {
+			if (this.isFresh || !isLockedCaptureAllowed()) return false;
+			this.pendingQuickCapture = true;
+			if (!this.formShown) {
+				this.showForm(false);
+			}
+			this.setScratchpadMode(true);
+			return true;
+		}
 
 		/**
 		 * Displays the biometric unlock prompt with a master password fallback button.
+		 * Renders inline inside #tiddlypwa-splash-actions when the splash screen is active
+		 * (avoiding a jarring splash-to-modal swap), falling back to the modal body otherwise.
 		 * @param {(evt: Event) => void} onBiometricClick - Handler for the biometric unlock button.
 		 * @param {() => void} [onPasswordFallbackClick] - Optional handler for switching to password unlock.
 		 * @returns {void}
 		 */
 		showBiometricPrompt(onBiometricClick, onPasswordFallbackClick) {
-			this.showModal();
 			if (this.biometricBox) return;
+
+			const openScratchpadFromBiometric = () => {
+				this.pendingQuickCapture = true;
+				this.clearBiometricPrompt();
+				if (onPasswordFallbackClick) {
+					onPasswordFallbackClick();
+				} else {
+					this.showForm(false);
+				}
+				this.setScratchpadMode(true);
+			};
+
+			if (!this.isFresh && isLockedCaptureAllowed() && isQuickCaptureLaunch()) {
+				openScratchpadFromBiometric();
+				return;
+			}
+
+			const makeQuickNoteBtn = () => {
+				const btn = dm('button', {
+					class: 'tiddlypwa-btn-secondary tiddlypwa-splash-quicknote',
+					attributes: {
+						type: 'button',
+						'data-testid': 'splash-quick-note',
+					},
+					eventListeners: [{
+						name: 'click',
+						handlerFunction: openScratchpadFromBiometric,
+					}],
+				});
+				btn.appendChild(dm('span', { text: 'Quick Note' }));
+				this.splashQuickNoteBadge = dm('span', {
+					class: 'tiddlypwa-scratchpad-badge',
+					style: { display: 'none' },
+					attributes: {
+						'data-testid': 'splash-quick-note-badge',
+						'aria-label': '0 queued notes',
+					},
+				});
+				btn.appendChild(this.splashQuickNoteBadge);
+				this.refreshScratchpadQueueCount();
+				return btn;
+			};
+
+			const splashEl = !this.modalShown ? document.getElementById('tiddlypwa-splash') : null;
+			const splashActions = splashEl ? document.getElementById('tiddlypwa-splash-actions') : null;
+			if (splashEl && splashActions) {
+				stripSyncRemovalClass(splashEl);
+				splashEl.setAttribute?.('data-tpwa-splash-hold', 'true');
+				const splashStatus = document.getElementById('tiddlypwa-splash-status');
+				if (splashStatus) {
+					splashStatus.textContent = 'Ready to unlock with biometrics';
+				}
+				this.biometricBox = dm('div', { class: 'tiddlypwa-splash-biometric' });
+				const hint = dm('p', {
+					class: 'tiddlypwa-splash-biometric-hint',
+					text: 'Touch ID, Face ID, or Windows Hello',
+				});
+				const bioBtn = dm('button', {
+					class: 'tiddlypwa-btn-primary',
+					attributes: {
+						type: 'button',
+						'data-testid': 'splash-biometric-unlock',
+					},
+					text: 'Unlock with Biometrics',
+					eventListeners: [{
+						name: 'click',
+						handlerFunction: (evt) => {
+							bioBtn.disabled = true;
+							onBiometricClick(evt);
+						},
+					}],
+				});
+				const passBtn = dm('button', {
+					class: 'tiddlypwa-btn-secondary',
+					attributes: {
+						type: 'button',
+						'data-testid': 'splash-password-fallback',
+					},
+					text: 'Enter Master Password instead',
+					eventListeners: [{
+						name: 'click',
+						handlerFunction: () => {
+							this.clearBiometricPrompt();
+							if (onPasswordFallbackClick) onPasswordFallbackClick();
+						},
+					}],
+				});
+				this.biometricBox.appendChild(hint);
+				this.biometricBox.appendChild(bioBtn);
+				this.biometricBox.appendChild(passBtn);
+				if (!this.isFresh && isLockedCaptureAllowed()) {
+					this.biometricBox.appendChild(makeQuickNoteBtn());
+				}
+				splashActions.appendChild(this.biometricBox);
+				return;
+			}
+
+			this.showModal();
 			this.biometricBox = dm('div', { class: 'tiddlypwa-biometric-box' });
 			this.biometricBox.innerHTML = `
 				<div class="tiddlypwa-biometric-icon" aria-hidden="true">
@@ -396,18 +1339,23 @@ Formatted with `deno fmt`.
 			});
 			this.biometricBox.appendChild(bioBtn);
 			this.biometricBox.appendChild(passBtn);
+			if (!this.isFresh && isLockedCaptureAllowed()) {
+				this.biometricBox.appendChild(makeQuickNoteBtn());
+			}
 			this.modalBody.insertBefore(this.biometricBox, this.bodyContent.nextSibling);
 		}
 
 		/**
-		 * Removes the biometric prompt container from the modal if present.
+		 * Removes the biometric prompt container from the splash or modal if present.
 		 * @returns {void}
 		 */
 		clearBiometricPrompt() {
 			if (this.biometricBox && this.biometricBox.parentNode) {
 				this.biometricBox.parentNode.removeChild(this.biometricBox);
-				this.biometricBox = null;
 			}
+			this.biometricBox = null;
+			const splashEl = typeof document !== 'undefined' ? document.getElementById('tiddlypwa-splash') : null;
+			splashEl?.removeAttribute?.('data-tpwa-splash-hold');
 		}
 
 		/**
@@ -528,8 +1476,10 @@ Formatted with `deno fmt`.
 		showForm(empty) {
 			if (this.formShown) return;
 			this.formShown = true;
+			this.clearBiometricPrompt();
 			this.showModal();
 			if (!empty) {
+				this.prewarmArgonWorker();
 				this.setInputsEnabled(false);
 				this.passLbl.appendChild(this.makePasswordField(this.passInput));
 				this.form.appendChild(this.passLbl);
@@ -576,6 +1526,14 @@ Formatted with `deno fmt`.
 			}
 			this.form.appendChild(this.feedback);
 			this.modalBody.appendChild(this.form);
+			if (!empty && !this.isFresh && isLockedCaptureAllowed()) {
+				this.ensureScratchpadMounted();
+				this.refreshScratchpadQueueCount();
+				if (this.pendingQuickCapture || isQuickCaptureLaunch()) {
+					this.pendingQuickCapture = false;
+					this.setScratchpadMode(true);
+				}
+			}
 		}
 
 		/**
@@ -603,7 +1561,9 @@ Formatted with `deno fmt`.
 		 */
 		formSubmitted() {
 			this.setInputsEnabled(true);
-			if (this.recoveryMode && this.recoveryInput) {
+			if (this.scratchpadMode && this.scratchpadTextInput) {
+				this.scratchpadTextInput.focus?.();
+			} else if (this.recoveryMode && this.recoveryInput) {
 				this.recoveryInput.focus();
 			} else {
 				this.form.querySelector('input')?.focus();

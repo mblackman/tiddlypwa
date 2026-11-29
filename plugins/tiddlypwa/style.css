@@ -466,7 +466,7 @@
 	color: var(--tpwa-fg);
 	box-sizing: border-box;
 	max-inline-size: 100%;
-	overflow-x: hidden;
+	overflow-x: clip;
 }
 
 .tiddlypwa-conflict-header {
@@ -697,6 +697,90 @@
 	background: color-mix(in oklab, var(--tpwa-danger-bg) 55%, var(--tpwa-info-bg));
 }
 
+.tiddlypwa-diff-hunk-conflict {
+	border-block: 1px solid var(--tpwa-danger-border);
+	margin-block: 0.25rem;
+}
+
+.tiddlypwa-diff-hunk-conflict.is-resolved-local {
+	border-block-color: var(--tpwa-success-border);
+}
+
+.tiddlypwa-diff-hunk-conflict.is-resolved-remote {
+	border-block-color: var(--tpwa-info-border);
+}
+
+.tiddlypwa-diff-hunk-conflict.is-resolved-local .tiddlypwa-diff-line-remote {
+	opacity: 0.45;
+}
+
+.tiddlypwa-diff-hunk-conflict.is-resolved-remote .tiddlypwa-diff-line-local {
+	opacity: 0.45;
+}
+
+.tiddlypwa-diff-hunk-actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+	padding: 0.35rem 0.55rem;
+	background: var(--tpwa-subtle-bg);
+	border-block-end: 1px solid var(--tpwa-border);
+	font-family: var(--suite-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif);
+}
+
+.tiddlypwa-diff-hunk-label {
+	font-size: 0.75rem;
+	font-weight: 600;
+	color: var(--tpwa-muted);
+}
+
+.tiddlypwa-diff-hunk-chips {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+}
+
+.tiddlypwa-hunk-pick-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-block-size: 1.75rem;
+	padding: 0.2rem 0.6rem;
+	border-radius: 9999px;
+	border: 1px solid var(--tpwa-border-control);
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	font-family: inherit;
+	font-size: 0.76rem;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.tiddlypwa-hunk-pick-btn:hover {
+	background: color-mix(in oklab, var(--tpwa-fg) 6%, var(--tpwa-surface));
+}
+
+.tiddlypwa-hunk-pick-btn:focus-visible {
+	outline: 2px solid var(--tpwa-accent);
+	outline-offset: 2px;
+}
+
+.tiddlypwa-hunk-pick-local.is-selected {
+	background: var(--tpwa-success-bg);
+	color: var(--tpwa-success-fg);
+	border-color: var(--tpwa-success-border);
+	box-shadow: 0 0 0 1px var(--tpwa-success-border);
+}
+
+.tiddlypwa-hunk-pick-remote.is-selected {
+	background: var(--tpwa-info-bg);
+	color: var(--tpwa-info-fg);
+	border-color: var(--tpwa-info-border);
+	box-shadow: 0 0 0 1px var(--tpwa-info-border);
+}
+
 .tiddlypwa-diff-split-header,
 .tiddlypwa-diff-split-row {
 	display: grid;
@@ -924,9 +1008,27 @@
 	.tiddlypwa-diff-split-row > .tiddlypwa-diff-line:first-child {
 		border-inline-end: none;
 	}
+	.tiddlypwa-conflict-actions {
+		position: sticky;
+		bottom: env(safe-area-inset-bottom, 0px);
+		z-index: 20;
+		margin-inline: -0.75rem;
+		margin-block-end: -0.75rem;
+		padding: 0.65rem 0.75rem;
+		background: color-mix(in oklab, var(--tpwa-card-bg) 88%, transparent);
+		backdrop-filter: blur(10px);
+		-webkit-backdrop-filter: blur(10px);
+		border-block-start: 1px solid var(--tpwa-border);
+		border-end-start-radius: var(--suite-radius-md, 10px);
+		border-end-end-radius: var(--suite-radius-md, 10px);
+	}
 	.tiddlypwa-conflict-actions button,
-	.tiddlypwa-field-picker-btn {
+	.tiddlypwa-field-picker-btn,
+	.tiddlypwa-hunk-pick-btn {
 		min-block-size: 44px;
+	}
+	.tiddlypwa-conflict-actions button {
+		flex: 1 1 auto;
 	}
 	.tiddlypwa-merged-text {
 		font-size: max(1rem, 16px);
@@ -1764,13 +1866,214 @@ html {
 	scroll-padding-bottom: calc(3.5rem + env(safe-area-inset-bottom, 0px));
 }
 
+/* App-switcher privacy veil (RFC-02) */
+#tiddlypwa-privacy-veil {
+	display: none;
+	position: fixed;
+	inset: 0;
+	z-index: 2147483647;
+	align-items: center;
+	justify-content: center;
+	padding: 1.5rem;
+	background: var(--tpwa-bg, #0f172a);
+	background: color-mix(in oklab, var(--tpwa-bg, #0f172a) 96%, transparent);
+	backdrop-filter: blur(24px);
+	-webkit-backdrop-filter: blur(24px);
+	color: var(--tpwa-fg, #f8fafc);
+	font-family: var(--suite-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif);
+	pointer-events: all;
+	user-select: none;
+}
+
+html.tiddlypwa-veiled #tiddlypwa-privacy-veil {
+	display: flex;
+}
+
+html.tiddlypwa-veiled .tc-page-container {
+	visibility: hidden;
+}
+
+.tiddlypwa-privacy-veil-card {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 0.75rem;
+	padding: 1.5rem 2rem;
+	border-radius: var(--suite-radius-lg, 16px);
+	background: var(--tpwa-card-bg, rgba(15, 23, 42, 0.92));
+	border: 1px solid var(--tpwa-border, rgba(148, 163, 184, 0.25));
+	box-shadow: 0 20px 48px -12px rgba(15, 23, 42, 0.35);
+	text-align: center;
+}
+
+.tiddlypwa-privacy-veil-icon {
+	inline-size: 3.25rem;
+	block-size: 3.25rem;
+	border-radius: 9999px;
+	background: color-mix(in oklab, var(--tpwa-accent, #3b82f6) 16%, var(--tpwa-surface, #1e293b));
+	border: 1px solid color-mix(in oklab, var(--tpwa-accent, #3b82f6) 32%, transparent);
+	color: var(--tpwa-accent, #3b82f6);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.tiddlypwa-privacy-veil-icon svg {
+	inline-size: 1.5rem;
+	block-size: 1.5rem;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.tiddlypwa-privacy-veil-title {
+	font-size: 1rem;
+	font-weight: 700;
+	letter-spacing: -0.01em;
+	color: var(--tpwa-fg, #f8fafc);
+}
+
+/* Security settings: Auto-Lock, Privacy Veil & Passkey PRF slots */
+.tiddlypwa-security-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+	gap: 0.75rem 1rem;
+	margin-block: 0.65rem 0.9rem;
+}
+
+.tiddlypwa-security-field {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	min-inline-size: 0;
+}
+
+.tiddlypwa-security-field label {
+	font-size: 0.85rem;
+	font-weight: 600;
+	color: var(--tpwa-fg);
+}
+
+.tiddlypwa-security-field select,
+.tiddlypwa-security-field input {
+	min-block-size: 2.35rem;
+	padding: 0.4rem 0.65rem;
+	border-radius: var(--suite-radius-sm, 8px);
+	border: 1px solid var(--tpwa-border-control);
+	background: var(--tpwa-surface);
+	color: var(--tpwa-fg);
+	font-family: inherit;
+	font-size: 0.9rem;
+}
+
+.tiddlypwa-security-toggles {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	margin-block: 0.65rem 0.9rem;
+}
+
+.tiddlypwa-security-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.6rem;
+	margin-block: 0.75rem;
+}
+
+.tiddlypwa-prf-slot-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+	margin-block: 0.75rem 1rem;
+}
+
+.tiddlypwa-prf-slot-card {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 0.65rem;
+	padding: 0.7rem 0.85rem;
+	border-radius: var(--suite-radius-md, 10px);
+	background: var(--tpwa-card-bg);
+	border: 1px solid var(--tpwa-border);
+}
+
+.tiddlypwa-prf-slot-info {
+	display: flex;
+	flex-direction: column;
+	gap: 0.2rem;
+	min-inline-size: 0;
+	flex: 1 1 12rem;
+}
+
+.tiddlypwa-prf-slot-head {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 0.45rem;
+}
+
+.tiddlypwa-prf-slot-label {
+	font-weight: 600;
+	color: var(--tpwa-fg);
+	overflow-wrap: anywhere;
+}
+
+.tiddlypwa-prf-slot-meta {
+	font-size: 0.8rem;
+	color: var(--tpwa-muted);
+}
+
+.tiddlypwa-prf-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 0.12rem 0.5rem;
+	border-radius: 9999px;
+	font-size: 0.72rem;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	border: 1px solid var(--tpwa-border);
+	background: var(--tpwa-subtle-bg);
+	color: var(--tpwa-fg);
+}
+
+.tiddlypwa-prf-badge-synced {
+	background: var(--tpwa-info-bg);
+	color: var(--tpwa-info-fg);
+	border-color: var(--tpwa-info-border);
+}
+
+.tiddlypwa-prf-badge-local {
+	background: var(--tpwa-success-bg);
+	color: var(--tpwa-success-fg);
+	border-color: var(--tpwa-success-border);
+}
+
+.tiddlypwa-prf-enroll-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	gap: 0.65rem;
+	margin-block: 0.65rem 0.85rem;
+}
+
 @media (pointer: coarse) {
 	.tiddlypwa-form input,
-	.tiddlypwa-form textarea {
+	.tiddlypwa-form textarea,
+	.tiddlypwa-security-field select,
+	.tiddlypwa-security-field input {
 		font-size: max(1rem, 16px);
 	}
 	.tiddlypwa-modal button,
-	.tiddlypwa-form .tiddlypwa-password-toggle {
+	.tiddlypwa-form .tiddlypwa-password-toggle,
+	.tiddlypwa-security-field select,
+	.tiddlypwa-security-field input,
+	.tiddlypwa-security-actions button,
+	.tiddlypwa-prf-slot-card button {
 		min-block-size: 44px;
 		min-inline-size: 44px;
 	}

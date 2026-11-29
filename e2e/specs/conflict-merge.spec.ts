@@ -362,4 +362,113 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 			await closeAll();
 		}
 	});
+
+	test('supports per-hunk Use Local / Use Remote quick-pick chips and sticky mobile action footer', async ({ browser, server }) => {
+		const wiki = await server.createWiki('conflict-merge-mobile-hunk-pick');
+		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
+
+		try {
+			const title = 'SharedMobileHunkNote';
+			const baselineText = [
+				'Header line',
+				'First colliding line: baseline',
+				'Middle shared line',
+				'Second colliding line: baseline',
+				'Footer line',
+			].join('\n');
+			const deviceAText = [
+				'Header line',
+				'First colliding line: remote A',
+				'Middle shared line',
+				'Second colliding line: remote A',
+				'Footer line',
+			].join('\n');
+			const deviceBText = [
+				'Header line',
+				'First colliding line: local B',
+				'Middle shared line',
+				'Second colliding line: local B',
+				'Footer line',
+			].join('\n');
+			const expectedMergedText = [
+				'Header line',
+				'First colliding line: local B',
+				'Middle shared line',
+				'Second colliding line: remote A',
+				'Footer line',
+			].join('\n');
+
+			await putTiddler(deviceA.page, { title, text: baselineText });
+			expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+
+			await triggerSync(deviceB.page);
+			await waitForTiddlerText(deviceB.page, title, baselineText);
+
+			// Take Device B offline and create a two-hunk colliding edit
+			await deviceB.context.setOffline(true);
+			await waitForOnlineStatus(deviceB.page, false);
+
+			await putTiddler(deviceA.page, { title, text: deviceAText });
+			expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+
+			await putTiddler(deviceB.page, { title, text: deviceBText });
+			expect(await waitForSyncIdle(deviceB.page, { allowOffline: true })).toBe('offline');
+
+			// Switch Device B to a mobile viewport (<= 720px) and reconnect
+			await deviceB.page.setViewportSize({ width: 390, height: 844 });
+			await deviceB.context.setOffline(false);
+			await waitForOnlineStatus(deviceB.page, true);
+			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
+
+			const conflictBanner = deviceB.page.locator('.tiddlypwa-banner-warning');
+			await expect(conflictBanner).toBeVisible();
+			await conflictBanner.getByRole('button', { name: 'Review Conflicts' }).click();
+
+			const conflictCard = deviceB.page.locator(
+				'.tiddlypwa-conflict-card[data-conflict-kind="field-conflict"]',
+			);
+			await expect(conflictCard).toBeVisible();
+
+			// Verify mobile sticky footer & overflow-x: clip on conflict card
+			const layoutStyles = await conflictCard.evaluate((card) => {
+				const cardStyle = getComputedStyle(card);
+				const actions = card.querySelector('.tiddlypwa-conflict-actions');
+				const actionsStyle = actions ? getComputedStyle(actions) : null;
+				return {
+					cardOverflowX: cardStyle.overflowX,
+					actionsPosition: actionsStyle?.position ?? null,
+				};
+			});
+			expect(layoutStyles.cardOverflowX).toBe('clip');
+			expect(layoutStyles.actionsPosition).toBe('sticky');
+
+			// Pick "Use Local" on first colliding hunk and "Use Remote" on second colliding hunk
+			const localChips = conflictCard.locator('button.tiddlypwa-hunk-pick-local');
+			const remoteChips = conflictCard.locator('button.tiddlypwa-hunk-pick-remote');
+			await expect(localChips).toHaveCount(2);
+			await expect(remoteChips).toHaveCount(2);
+
+			await localChips.nth(0).click();
+			await expect(localChips.nth(0)).toHaveAttribute('aria-pressed', 'true');
+			await remoteChips.nth(1).click();
+			await expect(remoteChips.nth(1)).toHaveAttribute('aria-pressed', 'true');
+
+			const mergedTextarea = conflictCard.locator('textarea.tiddlypwa-merged-text');
+			await expect(mergedTextarea).toHaveValue(expectedMergedText);
+
+			// Save merged resolution and verify convergence
+			await conflictCard.locator('button.tiddlypwa-btn-save-merged').click();
+			await expect(conflictBanner).toBeHidden();
+			await expect(conflictCard).toBeHidden();
+
+			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
+			await triggerSync(deviceB.page);
+			await triggerSync(deviceA.page);
+
+			await waitForTiddlerText(deviceB.page, title, expectedMergedText);
+			await waitForTiddlerText(deviceA.page, title, expectedMergedText);
+		} finally {
+			await closeAll();
+		}
+	});
 });
