@@ -16,10 +16,13 @@ Formatted with `deno fmt`.
 
 	const LAZY_ENABLED_TITLE = '$:/config/TiddlyPWA/LazyBlobEnabled';
 	const LAZY_THRESHOLD_TITLE = '$:/config/TiddlyPWA/LazyBlobThresholdKB';
+	const TRASH_RETENTION_DAYS_TITLE = '$:/config/TiddlyPWA/TrashRetentionDays';
 	const STATUS_PERSISTED_TITLE = '$:/status/TiddlyPWAStoragePersisted';
 	const STATUS_QUOTA_TITLE = '$:/status/TiddlyPWAStorageQuota';
+	const STATUS_TRASH_COUNT_TITLE = '$:/status/TiddlyPWATrashCount';
 
 	const DEFAULT_THRESHOLD_KB = 64;
+	const DEFAULT_TRASH_RETENTION_DAYS = 30;
 	const DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 	const QUOTA_WARNING_PERCENT = 80;
 	const TOP_TIDDLER_LIMIT = 10;
@@ -45,6 +48,12 @@ Formatted with `deno fmt`.
 	 * @property {number} bytes
 	 * @property {number} lazyCount
 	 * @property {number} hydratedCount
+	 */
+
+	/**
+	 * @typedef {Object} StorageCategoryTrash
+	 * @property {number} count
+	 * @property {number} bytes
 	 */
 
 	/**
@@ -74,7 +83,8 @@ Formatted with `deno fmt`.
 	/**
 	 * @typedef {Object} StorageStatsSnapshot
 	 * @property {StorageQuotaStats} quota
-	 * @property {{ text: StorageCategoryText, binary: StorageCategoryBinary }} categories
+	 * @property {{ text: StorageCategoryText, binary: StorageCategoryBinary, trash?: StorageCategoryTrash }} categories
+	 * @property {StorageCategoryTrash} [trash]
 	 * @property {BlobCacheStats} blobCache
 	 * @property {LargestTiddlerItem[]} largestTiddlers
 	 * @property {LazyConfigStats} lazyConfig
@@ -87,9 +97,17 @@ Formatted with `deno fmt`.
 	 */
 
 	/**
+	 * @typedef {Object} PurgeTrashResult
+	 * @property {number} [purgedCount]
+	 * @property {number} [freedBytes]
+	 */
+
+	/**
 	 * @typedef {Object} SyncAdaptorStorageApi
 	 * @property {() => Promise<StorageStatsSnapshot> | StorageStatsSnapshot} [getStorageStats]
 	 * @property {() => Promise<PurgeCacheResult> | PurgeCacheResult} [purgeBlobCache]
+	 * @property {() => Promise<Array<{ byteSize?: number }>>} [listTrashItems]
+	 * @property {(b64thashes?: string[]) => Promise<PurgeTrashResult>} [purgeTrashItems]
 	 */
 
 	/**
@@ -162,6 +180,24 @@ Formatted with `deno fmt`.
 			thresholdKB,
 			thresholdBytes: thresholdKB * 1024,
 		};
+	}
+
+	/**
+	 * Reads Trash status count and retention days from wiki tiddlers.
+	 * @param {$tw.Wiki} wiki - TiddlyWiki store.
+	 * @returns {{ trashCount: number, retentionDays: number }}
+	 */
+	function readTrashConfig(wiki) {
+		const countRaw = wiki.getTiddlerText(STATUS_TRASH_COUNT_TITLE, '0').trim();
+		const parsedCount = Number(countRaw);
+		const trashCount = Number.isFinite(parsedCount) && parsedCount >= 0 ? Math.round(parsedCount) : 0;
+
+		const daysRaw = wiki.getTiddlerText(TRASH_RETENTION_DAYS_TITLE, String(DEFAULT_TRASH_RETENTION_DAYS)).trim();
+		const parsedDays = Number(daysRaw);
+		const retentionDays = Number.isFinite(parsedDays)
+			? Math.min(90, Math.max(0, Math.round(parsedDays)))
+			: DEFAULT_TRASH_RETENTION_DAYS;
+		return { trashCount, retentionDays };
 	}
 
 	/**
@@ -287,6 +323,8 @@ Formatted with `deno fmt`.
 
 		allItems.sort((a, b) => b.bytes - a.bytes);
 
+		const { trashCount } = readTrashConfig(wiki);
+
 		return {
 			quota: {
 				usage,
@@ -298,6 +336,7 @@ Formatted with `deno fmt`.
 			categories: {
 				text: { count: textCount, bytes: textBytes },
 				binary: { count: binaryCount, bytes: binaryBytes, lazyCount, hydratedCount },
+				trash: { count: trashCount, bytes: 0 },
 			},
 			blobCache: {
 				entries: 0,
@@ -343,6 +382,8 @@ Formatted with `deno fmt`.
 		this.feedbackKind = 'info';
 		/** @type {boolean} */
 		this.isLoading = false;
+		/** @type {boolean} */
+		this.confirmEmptyTrash = false;
 	}
 
 	StorageStatsWidget.prototype = new Widget();
@@ -377,17 +418,73 @@ Formatted with `deno fmt`.
 	 */
 	StorageStatsWidget.prototype.fetchStorageStats = async function () {
 		const adaptor = getSyncAdaptor();
+		/** @type {StorageStatsSnapshot | null} */
+		let stats = null;
 		if (adaptor && typeof adaptor.getStorageStats === 'function') {
 			try {
-				const stats = await adaptor.getStorageStats();
-				if (stats && typeof stats === 'object') {
-					return stats;
+				const raw = await adaptor.getStorageStats();
+				if (raw && typeof raw === 'object') {
+					stats = raw;
 				}
 			} catch (_err) {
 				// Fall through to local fallback computation.
 			}
 		}
-		return computeFallbackStats(this.wiki);
+		if (!stats) {
+			stats = await computeFallbackStats(this.wiki);
+		}
+		const hasTrash = Boolean(stats.categories && stats.categories.trash) || Boolean(stats.trash);
+		if (!hasTrash && adaptor && typeof adaptor.listTrashItems === 'function') {
+			try {
+				const trashItems = await adaptor.listTrashItems();
+				if (Array.isArray(trashItems)) {
+					const bytes = trashItems.reduce(
+						(sum, item) =>
+							sum + (typeof item.byteSize === 'number' && Number.isFinite(item.byteSize) ? item.byteSize : 0),
+						0,
+					);
+					stats = {
+						...stats,
+						categories: {
+							...stats.categories,
+							trash: { count: trashItems.length, bytes },
+						},
+					};
+				}
+			} catch (_err) {
+				// Ignore trash listing errors in storage telemetry.
+			}
+		}
+		return stats;
+	};
+
+	/**
+	 * Permanently empties all soft-deleted items from Trash to reclaim storage quota.
+	 */
+	StorageStatsWidget.prototype.handleEmptyTrash = async function () {
+		const adaptor = getSyncAdaptor();
+		this.confirmEmptyTrash = false;
+		if (adaptor && typeof adaptor.purgeTrashItems === 'function') {
+			try {
+				const result = await adaptor.purgeTrashItems();
+				const purged = result && typeof result.purgedCount === 'number' ? result.purgedCount : 0;
+				const freed = result && typeof result.freedBytes === 'number' ? result.freedBytes : 0;
+				this.feedbackKind = 'success';
+				this.feedbackMessage = purged > 0
+					? `Emptied Trash: permanently deleted ${purged} item${purged === 1 ? '' : 's'}${
+						freed > 0 ? ` (${formatBytes(freed)} freed)` : ''
+					}.`
+					: 'Trash is already empty.';
+			} catch (_err) {
+				this.feedbackKind = 'warning';
+				this.feedbackMessage = 'Could not empty Trash.';
+			}
+		} else {
+			this.dispatchEvent({ type: 'tiddlypwa-empty-trash' });
+			this.feedbackKind = 'info';
+			this.feedbackMessage = 'Requested Trash cleanup.';
+		}
+		await this.loadAndRenderStats();
 	};
 
 	/**
@@ -451,6 +548,8 @@ Formatted with `deno fmt`.
 			text: { count: 0, bytes: 0 },
 			binary: { count: 0, bytes: 0, lazyCount: 0, hydratedCount: 0 },
 		};
+		const { trashCount: statusTrashCount, retentionDays } = readTrashConfig(this.wiki);
+		const trash = categories.trash || stats.trash || { count: statusTrashCount, bytes: 0 };
 		const blobCache = stats.blobCache || {
 			entries: 0,
 			totalBytes: 0,
@@ -494,14 +593,52 @@ Formatted with `deno fmt`.
 			(percentVal !== null && percentVal > QUOTA_WARNING_PERCENT);
 
 		if (isOverWarning) {
-			const warn = createEl(
-				doc,
-				'div',
-				'tiddlypwa-callout-warning tiddlypwa-storage-warning',
-				'Storage quota warning: browser storage usage exceeds 80% of available quota. Clear the in-memory blob cache or archive large attachments to avoid write failures.',
-			);
+			const warn = createEl(doc, 'div', 'tiddlypwa-callout-warning tiddlypwa-storage-warning');
 			warn.setAttribute('data-testid', 'storage-quota-warning');
 			warn.setAttribute('role', 'alert');
+			warn.appendChild(
+				createEl(
+					doc,
+					'span',
+					'',
+					'Storage quota warning: browser storage usage exceeds 80% of available quota. Clear the in-memory blob cache, empty Trash, or archive large attachments to avoid write failures.',
+				),
+			);
+			if (trash.count > 0 || trash.bytes > 0) {
+				const warnActions = createEl(doc, 'div', 'tiddlypwa-storage-warning-actions');
+				if (this.confirmEmptyTrash) {
+					const confirmBtn = createEl(doc, 'button', 'tiddlypwa-btn-danger', 'Confirm Empty Trash');
+					confirmBtn.setAttribute('type', 'button');
+					confirmBtn.setAttribute('data-testid', 'storage-warning-empty-trash-confirm-btn');
+					confirmBtn.addEventListener('click', () => {
+						this.handleEmptyTrash();
+					});
+					warnActions.appendChild(confirmBtn);
+
+					const cancelBtn = createEl(doc, 'button', 'tiddlypwa-btn-secondary', 'Cancel');
+					cancelBtn.setAttribute('type', 'button');
+					cancelBtn.addEventListener('click', () => {
+						this.confirmEmptyTrash = false;
+						this.renderStatsContent(stats);
+					});
+					warnActions.appendChild(cancelBtn);
+				} else {
+					const emptyTrashBtn = createEl(
+						doc,
+						'button',
+						'tiddlypwa-btn-danger tiddlypwa-storage-empty-trash-btn',
+						`Empty Trash (${formatBytes(trash.bytes)})`,
+					);
+					emptyTrashBtn.setAttribute('type', 'button');
+					emptyTrashBtn.setAttribute('data-testid', 'storage-warning-empty-trash-btn');
+					emptyTrashBtn.addEventListener('click', () => {
+						this.confirmEmptyTrash = true;
+						this.renderStatsContent(stats);
+					});
+					warnActions.appendChild(emptyTrashBtn);
+				}
+				warn.appendChild(warnActions);
+			}
 			root.appendChild(warn);
 		}
 
@@ -604,6 +741,22 @@ Formatted with `deno fmt`.
 			),
 		);
 		grid.appendChild(cacheCard);
+
+		// 4. Trash (soft-deleted recycle bin) card
+		const trashCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
+		trashCard.setAttribute('data-testid', 'storage-category-trash');
+		trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Trash (Recycle Bin)'));
+		trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(trash.bytes)));
+		const retentionNote = retentionDays > 0 ? `${retentionDays}d retention` : 'retention disabled';
+		trashCard.appendChild(
+			createEl(
+				doc,
+				'div',
+				'tiddlypwa-storage-card-meta',
+				`${trash.count} deleted tiddler${trash.count === 1 ? '' : 's'} (${retentionNote})`,
+			),
+		);
+		grid.appendChild(trashCard);
 
 		root.appendChild(grid);
 
@@ -779,8 +932,10 @@ Formatted with `deno fmt`.
 		if (
 			changedTiddlers[STATUS_PERSISTED_TITLE] ||
 			changedTiddlers[STATUS_QUOTA_TITLE] ||
+			changedTiddlers[STATUS_TRASH_COUNT_TITLE] ||
 			changedTiddlers[LAZY_ENABLED_TITLE] ||
-			changedTiddlers[LAZY_THRESHOLD_TITLE]
+			changedTiddlers[LAZY_THRESHOLD_TITLE] ||
+			changedTiddlers[TRASH_RETENTION_DAYS_TITLE]
 		) {
 			if (this.rootEl) {
 				this.loadAndRenderStats();

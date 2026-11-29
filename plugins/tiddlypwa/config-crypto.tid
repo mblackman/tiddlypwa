@@ -104,33 +104,164 @@ caption: Password Protection
 
 <hr class="tiddlypwa-divider">
 
-<h3>🔐 Biometric Unlock (Touch ID / Face ID)</h3>
+<h3>Auto-Lock &amp; Privacy Veil</h3>
+
+<p class="tiddlypwa-text-muted">
+	Automatically lock this wiki after inactivity or when switching apps, and obscure wiki content in the OS app switcher.
+</p>
+
+<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
+<p class="tiddlypwa-callout-warning" data-testid="autolock-remembered-warning">
+	<strong>Auto-lock is incompatible with Legacy "Remember Password".</strong> Click <strong>Forget it</strong> below and use Biometric / Passkey Unlock or session-only mode so locking requires re-authentication.
+</p>
+</$reveal>
+
+<div class="tiddlypwa-security-grid">
+	<div class="tiddlypwa-security-field">
+		<label for="tpwa-autolock-idle">Auto-lock after inactivity:</label>
+		<span data-testid="autolock-idle-select">
+			<$select tiddler="$:/config/TiddlyPWA/AutoLockIdleMinutes" default="0">
+				<option value="0">Off</option>
+				<option value="1">1 minute</option>
+				<option value="5">5 minutes</option>
+				<option value="15">15 minutes</option>
+				<option value="30">30 minutes</option>
+				<option value="60">1 hour</option>
+			</$select>
+		</span>
+	</div>
+	<div class="tiddlypwa-security-field">
+		<label for="tpwa-autolock-bg">Auto-lock when backgrounded:</label>
+		<span data-testid="autolock-background-select">
+			<$select tiddler="$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds" default="off">
+				<option value="off">Off</option>
+				<option value="0">Immediately</option>
+				<option value="30">After 30 seconds</option>
+				<option value="60">After 1 minute</option>
+				<option value="300">After 5 minutes</option>
+			</$select>
+		</span>
+	</div>
+</div>
+
+<div class="tiddlypwa-security-toggles">
+	<span data-testid="privacy-veil-toggle">
+		<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilEnabled" field="text" checked="yes" unchecked="no" default="no">
+			Enable Privacy Veil (obscure wiki in iOS/Android/OS app switcher)
+		</$checkbox>
+	</span>
+	<span data-testid="privacy-veil-blur-toggle">
+		<$checkbox tiddler="$:/config/TiddlyPWA/PrivacyVeilOnBlur" field="text" checked="yes" unchecked="no" default="no">
+			Also apply Privacy Veil when window loses focus (desktop)
+		</$checkbox>
+	</span>
+</div>
+
+<div class="tiddlypwa-security-actions">
+	<$button message="tiddlypwa-lock-now" class="tc-btn-big tc-btn-primary" data-testid="lock-now-btn">Lock Now</$button>
+</div>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWALockNotice" text="">
+<p class="tiddlypwa-text-muted" data-testid="lock-notice">{{$:/status/TiddlyPWALockNotice}}</p>
+</$reveal>
+
+<hr class="tiddlypwa-divider">
+
+<h3>Passkey &amp; Biometric Unlock (Touch ID / Face ID / FIDO2)</h3>
 
 <$reveal type="match" state="$:/status/TiddlyPWABiometricAvailable" text="yes">
 
-<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
-<p class="tiddlypwa-callout-success">
-	<strong>✅ Biometric Unlock is active on this device.</strong> You can unlock this wiki instantly with Touch ID, Face ID, or Windows Hello.
+<$reveal type="match" state="$:/status/TiddlyPWABiometricPrfSupported" text="no">
+<p class="tiddlypwa-callout-warning" data-testid="biometric-prf-unsupported">
+	This browser does not support the WebAuthn PRF extension required for passkey vault encryption. Use your master passphrase or a browser with WebAuthn PRF support (Safari 18+, Chrome 116+, Edge).
 </p>
-<p>
-	<$button message="tiddlypwa-disable-biometrics">Disable Biometric Unlock</$button>
+</$reveal>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricPrfSupported" text="no">
+
+<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
+<p class="tiddlypwa-callout-success" data-testid="biometric-active-banner">
+	<strong>Biometric / Passkey Unlock is active on this device.</strong> You can unlock this wiki instantly with Touch ID, Face ID, Windows Hello, or a registered passkey.
 </p>
 </$reveal>
 
 <$reveal type="nomatch" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
-<p>Unlock your wiki instantly without typing your master passphrase every time. Your master key is hardware-encrypted on this device using WebAuthn platform biometrics.</p>
+<p>Unlock your wiki instantly without typing your master passphrase every time. Your master key is wrapped using WebAuthn PRF hardware biometrics or a synced passkey.</p>
+</$reveal>
+
 <$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no">
 <p class="tiddlypwa-callout-warning">
-	To enable Biometric Unlock, click <strong>Forget it</strong> below and unlock once with your master password.
-</p>
-</$reveal>
-<p>
-	<$button message="tiddlypwa-enable-biometrics" class="tc-btn-big tc-btn-primary">Enable Touch ID / Face ID Unlock</$button>
+	To add a passkey or enable Biometric Unlock, click <strong>Forget it</strong> below and unlock once with your master password.
 </p>
 </$reveal>
 
+<$reveal type="match" state="$:/status/TiddlyPWABiometricPendingStep2" text="yes">
+<div class="tiddlypwa-callout-info" data-testid="biometric-step2-callout">
+	<p><strong>One more tap required:</strong> Your authenticator created the passkey and needs a second verification tap to derive the encryption key.</p>
+	<p>
+		<$button message="tiddlypwa-confirm-biometrics-step2" class="tc-btn-big tc-btn-primary" data-testid="biometric-step2-btn">Tap Again to Finish Activation</$button>
+	</p>
+</div>
+</$reveal>
+
+<div class="tiddlypwa-prf-enroll-row">
+	<div class="tiddlypwa-security-field">
+		<label>Passkey / Device Label (optional, encrypted):</label>
+		<span data-testid="prf-slot-label-input">
+			<$edit-text tiddler="$:/temp/TiddlyPWAPrfSlotLabel" tag="input" type="text" placeholder="e.g. MacBook Touch ID or iCloud Passkey" />
+		</span>
+	</div>
+</div>
+
+<$reveal type="match" state="$:/status/TiddlyPWAEncryptionVersion" text="v2">
+<p data-testid="prf-slot-synced-toggle">
+	<$checkbox tiddler="$:/temp/TiddlyPWAPrfSlotSynced" field="text" checked="yes" unchecked="no" default="no">
+		Sync this passkey slot in encrypted key envelope (allows unlocking across your Apple / Google passkey devices; max 8 slots)
+	</$checkbox>
+</p>
+</$reveal>
+
+<div class="tiddlypwa-security-actions">
+	<$button message="tiddlypwa-enable-biometrics" class="tc-btn-big tc-btn-primary" data-testid="enable-biometrics-btn">
+		<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Add Passkey / Biometric Slot</$reveal>
+		<$reveal type="nomatch" state="$:/status/TiddlyPWABiometricConfigured" text="yes">Enable Touch ID / Face ID Unlock</$reveal>
+	</$button>
+	<$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes">
+		<$button message="tiddlypwa-disable-biometrics" data-testid="disable-biometrics-btn">Disable Local Biometric Unlock</$button>
+	</$reveal>
+</div>
+
+<div class="tiddlypwa-prf-slot-list" data-testid="prf-slot-list">
+	<$list filter="[tag[$:/temp/TiddlyPWAPrfSlot]sort[created-at]]">
+		<div class="tiddlypwa-prf-slot-card" data-testid="prf-slot-card">
+			<div class="tiddlypwa-prf-slot-info">
+				<div class="tiddlypwa-prf-slot-head">
+					<span class="tiddlypwa-prf-slot-label">{{!!label}}</span>
+					<$reveal type="match" state="!!synced" text="yes">
+						<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-synced">Synced Passkey</span>
+					</$reveal>
+					<$reveal type="nomatch" state="!!synced" text="yes">
+						<span class="tiddlypwa-prf-badge tiddlypwa-prf-badge-local">Device-Only</span>
+					</$reveal>
+				</div>
+				<div class="tiddlypwa-prf-slot-meta">
+					Added: {{!!created-display}}
+				</div>
+			</div>
+			<div>
+				<$button data-testid="remove-prf-slot-btn">
+					<$action-sendmessage $message="tiddlypwa-remove-prf-slot" slotId={{!!slot-id}} />
+					Remove
+				</$button>
+			</div>
+		</div>
+	</$list>
+</div>
+
+</$reveal>
+
 <$reveal type="nomatch" state="$:/status/TiddlyPWABiometricNotice" text="">
-<p class="tiddlypwa-text-muted">{{$:/status/TiddlyPWABiometricNotice}}</p>
+<p class="tiddlypwa-text-muted" data-testid="biometric-notice">{{$:/status/TiddlyPWABiometricNotice}}</p>
 </$reveal>
 
 </$reveal>

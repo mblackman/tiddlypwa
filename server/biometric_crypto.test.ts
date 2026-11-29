@@ -108,3 +108,76 @@ Deno.test('Biometric Crypto: wrong PRF secret fails authenticated decryption', a
 		DOMException,
 	);
 });
+
+Deno.test('Biometric Crypto v2: legacy biometric_prf read-compat unwrap and silent re-wrap into AAD-bound PrfKeySlot', async () => {
+	const envelopeSource = Deno.readTextFileSync('./plugins/tiddlypwa/crypto_envelope.js');
+	// deno-lint-ignore no-explicit-any
+	const mod: { exports: any } = { exports: {} };
+	new Function('module', 'exports', envelopeSource)(mod, mod.exports);
+	const envMod = mod.exports;
+
+	const originalBasebits = crypto.getRandomValues(new Uint8Array(32));
+	const prfSecret = crypto.getRandomValues(new Uint8Array(32));
+	const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+	const credId = crypto.getRandomValues(new Uint8Array(32));
+	const rpId = 'wiki.example.com';
+
+	// 1. Wrap using legacy v0.5.0 scheme (info: "tiddlypwa.biometric.kek", no AAD)
+	const legacyKey = await derivePrfWrappingKey(prfSecret, prfSalt);
+	const { iv, ciphertext } = await wrapBasebits(legacyKey, originalBasebits);
+
+	// 2. Unwrap via crypto_envelope.js legacy read-compat path
+	const legacyUnwrapped = await envMod.unwrapLegacyBiometricPrf({
+		prfOutput: prfSecret,
+		prfSalt,
+		iv,
+		ciphertext,
+	});
+	assertEquals(legacyUnwrapped, originalBasebits);
+
+	// 3. Re-wrap into hardened v2 AAD-bound PrfKeySlot (HKDF info "tiddlypwa:prf-kek:v2")
+	const v2Slot = await envMod.createPrfSlot({
+		dek: legacyUnwrapped,
+		credId,
+		prfSalt,
+		prfOutput: prfSecret,
+		rpId,
+		label: 'iPhone Face ID',
+		transports: ['internal'],
+		synced: true,
+	});
+	assertEquals(envMod.validatePrfSlot(v2Slot).valid, true);
+
+	// 4. Unwrap v2 slot succeeds with matching rpId, credId, prfSalt, prfSecret
+	const v2Unwrapped = await envMod.unwrapDekWithPrfSlot({
+		slot: v2Slot,
+		prfOutput: prfSecret,
+		rpId,
+	});
+	assertEquals(v2Unwrapped, originalBasebits);
+
+	// 5. Domain separation: legacy key cannot decrypt v2 slot ciphertext even with v2 AAD
+	const v2Iv = Uint8Array.from(atob(v2Slot.iv), (c) => c.charCodeAt(0));
+	const v2Ct = Uint8Array.from(atob(v2Slot.wrappedDek), (c) => c.charCodeAt(0));
+	const v2Aad = envMod.buildPrfSlotAad(v2Slot.credId, v2Slot.prfSalt, rpId);
+	await assertRejects(
+		() =>
+			crypto.subtle.decrypt(
+				{ name: 'AES-GCM', iv: v2Iv, additionalData: v2Aad },
+				legacyKey,
+				v2Ct,
+			),
+		DOMException,
+	);
+
+	// 6. AAD mismatch (wrong rpId) rejects decryption
+	await assertRejects(
+		() =>
+			envMod.unwrapDekWithPrfSlot({
+				slot: v2Slot,
+				prfOutput: prfSecret,
+				rpId: 'other-origin.example.com',
+			}),
+		DOMException,
+	);
+});

@@ -19,16 +19,33 @@ interface KeySlot {
 	wrappedDek: string;
 }
 
+interface PrfKeySlot {
+	slotId: string;
+	credId: string;
+	prfSalt: string;
+	iv: string;
+	wrappedDek: string;
+	transports?: string[];
+	synced?: boolean;
+	labelIv?: string;
+	labelCt?: string;
+	createdAt: number;
+}
+
 interface KeyEnvelopeV2 {
 	version: 2;
 	kdf: KdfParams;
 	passphraseSlot: KeySlot;
 	recoverySlot: KeySlot | null;
+	prfSlots?: PrfKeySlot[];
 }
 
 interface CryptoEnvelopeExports {
 	ENVELOPE_VERSION: number;
 	DEFAULT_KDF_PARAMS: KdfParams;
+	MAX_PRF_SLOTS: number;
+	PRF_HKDF_INFO: string;
+	LEGACY_PRF_HKDF_INFO: string;
 	createV2Envelope(params: {
 		dek: Uint8Array;
 		kekBytes: Uint8Array;
@@ -55,6 +72,58 @@ interface CryptoEnvelopeExports {
 		envelope: KeyEnvelopeV2;
 		recoveryKey: string | Uint8Array;
 	}): Promise<Uint8Array>;
+	derivePrfKek(
+		prfOutput: Uint8Array,
+		prfSalt: Uint8Array | string,
+		usages?: KeyUsage[],
+	): Promise<CryptoKey>;
+	buildPrfSlotAad(credIdB64: string, prfSaltB64: string, rpId: string): Uint8Array;
+	encryptPrfSlotLabel(params: {
+		dek: Uint8Array;
+		slotId: string;
+		label: string;
+	}): Promise<{ labelIv: string; labelCt: string }>;
+	decryptPrfSlotLabel(params: { dek: Uint8Array; slot: PrfKeySlot }): Promise<string>;
+	createPrfSlot(params: {
+		dek: Uint8Array;
+		credId: Uint8Array | string;
+		prfSalt: Uint8Array | string;
+		prfOutput: Uint8Array;
+		rpId: string;
+		label?: string;
+		transports?: string[];
+		synced?: boolean;
+		slotId?: string;
+		createdAt?: number;
+	}): Promise<PrfKeySlot>;
+	addPrfSlot(params: {
+		envelope: KeyEnvelopeV2;
+		dek: Uint8Array;
+		credId: Uint8Array | string;
+		prfSalt: Uint8Array | string;
+		prfOutput: Uint8Array;
+		rpId: string;
+		label?: string;
+		transports?: string[];
+		synced?: boolean;
+		slotId?: string;
+		createdAt?: number;
+	}): Promise<KeyEnvelopeV2>;
+	removePrfSlot(params: { envelope: KeyEnvelopeV2; slotId: string }): KeyEnvelopeV2;
+	unwrapDekWithPrfSlot(params: {
+		envelope?: KeyEnvelopeV2;
+		slotId?: string;
+		slot?: PrfKeySlot;
+		prfOutput: Uint8Array;
+		rpId: string;
+	}): Promise<Uint8Array>;
+	unwrapLegacyBiometricPrf(params: {
+		prfOutput: Uint8Array;
+		prfSalt: Uint8Array | string;
+		iv: Uint8Array | string;
+		ciphertext: Uint8Array | string;
+	}): Promise<Uint8Array>;
+	validatePrfSlot(slot: unknown, name?: string): { valid: boolean; error?: string };
 	validateEnvelopeStructure(envelope: unknown): { valid: boolean; error?: string };
 }
 
@@ -338,8 +407,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	const halftoken = token.slice(0, 22);
 	db.createWiki(token, 'envelope-test');
 
-	// Verify user_version is 6 and initial bootstrap.json is fresh with null envelope
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 6);
+	// Verify user_version is 7 and initial bootstrap.json is fresh with null envelope
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 7);
 	const freshBoot = await server.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
 	assertEquals(freshBoot.status, 200);
 	const freshBootJson = await freshBoot.json();
@@ -631,4 +700,335 @@ Deno.test('BootstrapModal: recovery key toggle switches form mode and submits re
 	modal.recoveryInput.value = 'AAAA-BBBB-CCCC-DDDD';
 	modal.form.dispatchEvent({ type: 'submit' });
 	assertEquals(await sub, 'AAAA-BBBB-CCCC-DDDD');
+});
+
+Deno.test('crypto_envelope: prfSlots round-trip wrap/unwrap, encrypted labels, AAD mismatch, and slot preservation', async () => {
+	const envMod = loadEnvelopeModule();
+	assertEquals(envMod.MAX_PRF_SLOTS, 8);
+	assertEquals(envMod.PRF_HKDF_INFO, 'tiddlypwa:prf-kek:v2');
+
+	const dek = crypto.getRandomValues(new Uint8Array(32));
+	const passSalt = crypto.getRandomValues(new Uint8Array(32));
+	const passKek = await mockKdf('master-pass', passSalt);
+	let envelope = await envMod.createV2Envelope({ dek, kekBytes: passKek, passphraseSalt: passSalt });
+
+	const credId = crypto.getRandomValues(new Uint8Array(32));
+	const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+	const prfOutput = crypto.getRandomValues(new Uint8Array(32));
+	const rpId = 'wiki.example.com';
+
+	envelope = await envMod.addPrfSlot({
+		envelope,
+		dek,
+		credId,
+		prfSalt,
+		prfOutput,
+		rpId,
+		label: 'MacBook Touch ID',
+		transports: ['internal', 'hybrid'],
+		synced: true,
+	});
+
+	assertEquals(envMod.validateEnvelopeStructure(envelope).valid, true);
+	assertEquals(envelope.prfSlots?.length, 1);
+	const slot = envelope.prfSlots![0];
+	assertEquals(slot.synced, true);
+	assertEquals(slot.transports, ['internal', 'hybrid']);
+	assert(typeof slot.labelIv === 'string' && typeof slot.labelCt === 'string');
+
+	// Zero-Knowledge check: plaintext label must never appear in serialized envelope
+	const serialized = JSON.stringify(envelope);
+	assertEquals(serialized.includes('MacBook Touch ID'), false);
+	assertEquals('label' in slot, false);
+
+	// Encrypted label round-trip
+	const decryptedLabel = await envMod.decryptPrfSlotLabel({ dek, slot });
+	assertEquals(decryptedLabel, 'MacBook Touch ID');
+
+	// Label decryption rejects wrong DEK or mutated slotId (AAD mismatch)
+	const wrongDek = crypto.getRandomValues(new Uint8Array(32));
+	await assertRejects(() => envMod.decryptPrfSlotLabel({ dek: wrongDek, slot }));
+	await assertRejects(() => envMod.decryptPrfSlotLabel({ dek, slot: { ...slot, slotId: 'different-slot-id' } }));
+
+	// Unwrap DEK via envelope + slotId and via direct slot
+	const unwrappedByEnv = await envMod.unwrapDekWithPrfSlot({
+		envelope,
+		slotId: slot.slotId,
+		prfOutput,
+		rpId,
+	});
+	assertEquals(unwrappedByEnv, dek);
+
+	const unwrappedDirect = await envMod.unwrapDekWithPrfSlot({
+		slot,
+		prfOutput,
+		rpId,
+	});
+	assertEquals(unwrappedDirect, dek);
+
+	// AAD mismatch rejections: wrong rpId, mutated credId, mutated prfSalt, wrong prfOutput, tampered wrappedDek
+	await assertRejects(() =>
+		envMod.unwrapDekWithPrfSlot({ envelope, slotId: slot.slotId, prfOutput, rpId: 'evil.example.com' })
+	);
+	await assertRejects(() =>
+		envMod.unwrapDekWithPrfSlot({
+			slot: { ...slot, credId: encodeBase64(crypto.getRandomValues(new Uint8Array(32))) },
+			prfOutput,
+			rpId,
+		})
+	);
+	await assertRejects(() =>
+		envMod.unwrapDekWithPrfSlot({
+			slot: { ...slot, prfSalt: encodeBase64(crypto.getRandomValues(new Uint8Array(32))) },
+			prfOutput,
+			rpId,
+		})
+	);
+	await assertRejects(() =>
+		envMod.unwrapDekWithPrfSlot({
+			envelope,
+			slotId: slot.slotId,
+			prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+			rpId,
+		})
+	);
+	const tamperedWrapped = Uint8Array.from(atob(slot.wrappedDek), (c) => c.charCodeAt(0));
+	tamperedWrapped[0] ^= 0x80;
+	await assertRejects(() =>
+		envMod.unwrapDekWithPrfSlot({
+			slot: { ...slot, wrappedDek: encodeBase64(tamperedWrapped) },
+			prfOutput,
+			rpId,
+		})
+	);
+
+	// rotatePassphraseSlot and addRecoverySlot preserve prfSlots
+	const newPassSalt = crypto.getRandomValues(new Uint8Array(32));
+	const newPassKek = await mockKdf('rotated-pass', newPassSalt);
+	const rotated = await envMod.rotatePassphraseSlot({
+		envelope,
+		dek,
+		newKekBytes: newPassKek,
+		newPassphraseSalt: newPassSalt,
+	});
+	assertEquals(rotated.prfSlots, envelope.prfSlots);
+
+	const rec = envMod.generateRecoveryKey();
+	const withRec = await envMod.addRecoverySlot({
+		envelope: rotated,
+		dek,
+		recoveryKeyBytes: rec.bytes,
+	});
+	assertEquals(withRec.prfSlots, envelope.prfSlots);
+	assertEquals(
+		await envMod.unwrapDekWithPrfSlot({ envelope: withRec, slotId: slot.slotId, prfOutput, rpId }),
+		dek,
+	);
+});
+
+Deno.test('crypto_envelope: prfSlots enforces max 8 slots, unique slotId, label bounds, and removePrfSlot', async () => {
+	const envMod = loadEnvelopeModule();
+	const dek = crypto.getRandomValues(new Uint8Array(32));
+	const passSalt = crypto.getRandomValues(new Uint8Array(32));
+	const passKek = await mockKdf('pass', passSalt);
+	let envelope = await envMod.createV2Envelope({ dek, kekBytes: passKek, passphraseSalt: passSalt });
+	const rpId = 'notes.example.org';
+
+	for (let i = 0; i < 8; i++) {
+		envelope = await envMod.addPrfSlot({
+			envelope,
+			dek,
+			credId: crypto.getRandomValues(new Uint8Array(24)),
+			prfSalt: crypto.getRandomValues(new Uint8Array(32)),
+			prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+			rpId,
+			label: i === 0 ? undefined : `Device ${i + 1}`,
+			synced: i % 2 === 0,
+		});
+	}
+	assertEquals(envelope.prfSlots?.length, 8);
+	assertEquals(envMod.validateEnvelopeStructure(envelope).valid, true);
+	// Slot 0 had no label
+	assertEquals(await envMod.decryptPrfSlotLabel({ dek, slot: envelope.prfSlots![0] }), '');
+
+	// 9th slot must be rejected
+	await assertRejects(
+		() =>
+			envMod.addPrfSlot({
+				envelope,
+				dek,
+				credId: crypto.getRandomValues(new Uint8Array(24)),
+				prfSalt: crypto.getRandomValues(new Uint8Array(32)),
+				prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+				rpId,
+				label: 'Ninth Device',
+			}),
+		Error,
+		'Maximum number of PRF slots (8) reached',
+	);
+
+	// Remove one slot -> can add again
+	const removedId = envelope.prfSlots![2].slotId;
+	const afterRemove = envMod.removePrfSlot({ envelope, slotId: removedId });
+	assertEquals(afterRemove.prfSlots?.length, 7);
+	assertEquals(afterRemove.prfSlots?.some((s) => s.slotId === removedId), false);
+
+	// Duplicate slotId rejected
+	const dupId = afterRemove.prfSlots![0].slotId;
+	await assertRejects(
+		() =>
+			envMod.addPrfSlot({
+				envelope: afterRemove,
+				dek,
+				credId: crypto.getRandomValues(new Uint8Array(24)),
+				prfSalt: crypto.getRandomValues(new Uint8Array(32)),
+				prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+				rpId,
+				slotId: dupId,
+			}),
+		Error,
+		'Duplicate PRF slotId',
+	);
+
+	// Overlong label (> 240 UTF-8 bytes) rejected
+	await assertRejects(
+		() =>
+			envMod.addPrfSlot({
+				envelope: afterRemove,
+				dek,
+				credId: crypto.getRandomValues(new Uint8Array(24)),
+				prfSalt: crypto.getRandomValues(new Uint8Array(32)),
+				prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+				rpId,
+				label: 'A'.repeat(241),
+			}),
+		Error,
+		'maximum',
+	);
+
+	// validateEnvelopeStructure rejects plaintext label field
+	const withPlaintextLabel = {
+		...afterRemove,
+		prfSlots: [{ ...afterRemove.prfSlots![0], label: 'leaked-plaintext' }],
+	};
+	assertEquals(envMod.validateEnvelopeStructure(withPlaintextLabel).valid, false);
+});
+
+Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up to 32 KiB) and rejects invalid slots', async () => {
+	const envMod = loadEnvelopeModule();
+	const db = new SQLiteDatastore(':memory:');
+	const server = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	const token = 'prfSlotsTestToken1234567890ABCDEFGHIJKLMNOP';
+	const halftoken = token.slice(0, 22);
+	db.createWiki(token, 'prf-envelope-test');
+
+	// Verify SQLite schema version is 7
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 7);
+
+	const dek = crypto.getRandomValues(new Uint8Array(32));
+	const passSalt = crypto.getRandomValues(new Uint8Array(32));
+	const passKek = await mockKdf('pass-prf', passSalt);
+	const authcode = await deriveAuthcodeFromBasebits(dek, token);
+	const rpId = 'localhost';
+
+	let envelope = await envMod.createV2Envelope({ dek, kekBytes: passKek, passphraseSalt: passSalt });
+
+	// Build 8 slots with large credIds (1024B each) to test >16 KiB and <=32 KiB envelope acceptance
+	for (let i = 0; i < 8; i++) {
+		envelope = await envMod.addPrfSlot({
+			envelope,
+			dek,
+			credId: crypto.getRandomValues(new Uint8Array(1024)),
+			prfSalt: crypto.getRandomValues(new Uint8Array(32)),
+			prfOutput: crypto.getRandomValues(new Uint8Array(32)),
+			rpId,
+			label: `Passkey #${i + 1} (${'x'.repeat(220)})`,
+			transports: [
+				'internal',
+				'hybrid',
+				'usb',
+				'nfc',
+				'ble',
+				'smart-card',
+				'transport-padding-aaaaaaa',
+				'transport-padding-bbbbbbb',
+			],
+			synced: true,
+		});
+	}
+	const serializedBytes = utfenc.encode(JSON.stringify(envelope)).byteLength;
+	assert(serializedBytes > 16 * 1024 && serializedBytes <= 32 * 1024);
+
+	const postEnvelope = (keyEnvelope: unknown, expectedVersion = 0) =>
+		server.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'update_key_envelope',
+					token,
+					authcode,
+					keyEnvelope,
+					expectedVersion,
+				}),
+			}),
+		);
+
+	// 1. Valid 8-slot envelope (>16 KiB, <=32 KiB) succeeds
+	const okResp = await postEnvelope(envelope, 0);
+	assertEquals(okResp.status, 200);
+	assertEquals((await okResp.json()).keyEnvelopeVersion, 1);
+
+	// bootstrap.json returns prfSlots intact
+	const bootResp = await server.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
+	assertEquals(bootResp.status, 200);
+	const bootJson = await bootResp.json();
+	assertEquals(bootJson.keyEnvelope.prfSlots.length, 8);
+	assertEquals(bootJson.keyEnvelope, envelope);
+
+	// 2. Reject 9 prfSlots (400)
+	const nineSlots = {
+		...envelope,
+		prfSlots: [...envelope.prfSlots!, { ...envelope.prfSlots![0], slotId: 'extra-ninth-slot' }],
+	};
+	assertEquals((await postEnvelope(nineSlots, 1)).status, 400);
+
+	// 3. Reject duplicate slotId (400)
+	const dupSlot = {
+		...envelope,
+		prfSlots: [envelope.prfSlots![0], { ...envelope.prfSlots![1], slotId: envelope.prfSlots![0].slotId }],
+	};
+	assertEquals((await postEnvelope(dupSlot, 1)).status, 400);
+
+	// 4. Reject plaintext label on server (Zero-Knowledge guard, 400)
+	const plaintextLabel = {
+		...envelope,
+		prfSlots: [{ ...envelope.prfSlots![0], label: 'My Phone' }],
+	};
+	assertEquals((await postEnvelope(plaintextLabel, 1)).status, 400);
+
+	// 5. Reject bad prfSalt length, bad iv length, bad wrappedDek length, credId > 1024B, labelCt > 256B, unpaired labelIv
+	const baseSlot = envelope.prfSlots![0];
+	const badVariants = [
+		{ ...baseSlot, prfSalt: encodeBase64(new Uint8Array(16)) },
+		{ ...baseSlot, iv: encodeBase64(new Uint8Array(8)) },
+		{ ...baseSlot, wrappedDek: encodeBase64(new Uint8Array(32)) },
+		{ ...baseSlot, credId: encodeBase64(new Uint8Array(1025)) },
+		{ ...baseSlot, labelCt: encodeBase64(new Uint8Array(257)) },
+		{ ...baseSlot, labelCt: undefined },
+		{ ...baseSlot, slotId: 'bad slot id!' },
+		{ ...baseSlot, createdAt: -1 },
+		{ ...baseSlot, transports: ['internal', 'bad transport!'] },
+	];
+	for (const badSlot of badVariants) {
+		const resp = await postEnvelope({ ...envelope, prfSlots: [badSlot] }, 1);
+		assertEquals(resp.status, 400);
+	}
+
+	db.close();
 });

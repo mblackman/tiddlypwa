@@ -1,0 +1,8 @@
+title: $:/plugins/mblackman/tiddlypwa/config-trash
+tags: $:/tags/ControlPanel/TiddlyPWA
+caption: Trash
+list-after: $:/plugins/mblackman/tiddlypwa/config-storage
+
+\define tv-wikilinks() no
+
+<$tiddlypwa-trash/>

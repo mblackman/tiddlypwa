@@ -21,7 +21,7 @@ Formatted with `deno fmt`.
 	]);
 
 	/**
-	 * @typedef {'tiddlers-updated' | 'sync-status' | 'vault-locked' | 'conflicts-updated'} BroadcastEventType
+	 * @typedef {'tiddlers-updated' | 'sync-status' | 'vault-locked' | 'vault-activity' | 'conflicts-updated'} BroadcastEventType
 	 */
 
 	/**
@@ -31,6 +31,8 @@ Formatted with `deno fmt`.
 	 * @property {string[]} [deletedTitles] - Deleted tiddler titles.
 	 * @property {string} [status] - Sync status string.
 	 * @property {string} [state] - State string.
+	 * @property {string} [reason] - Optional lock reason ('idle' | 'background' | 'manual' | 'auto').
+	 * @property {number} [at] - Optional activity timestamp in ms since epoch.
 	 * @property {string} [origin] - Originating tab clientId.
 	 */
 
