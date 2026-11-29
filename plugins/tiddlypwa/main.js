@@ -722,6 +722,8 @@ Formatted with `deno fmt`.
 					enckeys: this.enckeys,
 					mackey: this.mackey,
 					pushKey: this.pushKey,
+					deviceMetaKey: this.deviceMetaKey,
+					shareMetaKey: this.shareMetaKey,
 					watcherSignKey: this.watcherSignKey,
 					watcherPubKeyB64: this.watcherPubKeyB64,
 				})
@@ -3047,11 +3049,20 @@ Formatted with `deno fmt`.
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: 'Enter a device name first.' });
 				return;
 			}
+			if (!this.deviceMetaKey) {
+				this.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text:
+						'Device encryption key is missing from this older remembered session. Lock and unlock once with your passphrase (then re-enable Remember Password) to upgrade your session keys.',
+				});
+				return;
+			}
 			const id = this.ensureLocalDeviceIdentity();
 			const targetId = targetDeviceId || id.deviceId;
 			const platform = id.platform || this.detectDefaultDevicePlatform();
 			const { encMetaIv, encMetaCt } = await this.encryptDeviceMeta(newName, platform);
 			try {
+				await this.ensureDeviceRegistered(server);
 				await this.rpcToServer(server, {
 					op: 'device_rename',
 					targetDeviceId: targetId,
@@ -5776,6 +5787,8 @@ Formatted with `deno fmt`.
 						this.enckeys = lastSession.enckeys;
 						this.mackey = lastSession.mackey;
 						this.pushKey = lastSession.pushKey || null;
+						this.deviceMetaKey = lastSession.deviceMetaKey || null;
+						this.shareMetaKey = lastSession.shareMetaKey || null;
 						this.watcherSignKey = lastSession.watcherSignKey || null;
 						this.watcherPubKeyB64 = lastSession.watcherPubKeyB64 || null;
 					}
