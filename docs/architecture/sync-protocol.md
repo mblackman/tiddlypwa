@@ -334,3 +334,20 @@ Tabs within the same browser origin exchange instant local notifications over `B
 | `vault-locked`      | `origin: string`                                | Propagates vault lock / session forget state to sibling tabs                                                               |
 
 Auxiliary channels `tiddlypwa-servers:<path>` and `tiddlypwa-session:<path>` continue to mirror sync-server list edits and remembered/biometric session flags across tabs.
+
+---
+
+## 6. Paired Device Authentication, Remote Revocation & Zero-Knowledge Sharing
+
+### 6.1 Device Registry RPCs & `EDEVICEREVOKED` Enforcement
+
+Clients persist a per-browser `deviceId` and `deviceSecret` locally and send `X-TiddlyPWA-Device-Id` and `X-TiddlyPWA-Device-Secret` headers on `POST /tid.dly` sync/RPC calls and `GET /api/events` SSE streams.
+
+- **`device_register`**, **`device_list`**, **`device_rename`**, **`device_revoke`**, **`device_set_policy`**: Authenticated RPC operations on `POST /tid.dly`. Device names are encrypted client-side with `deviceMetaKey`; plaintext `name`/`label` fields are rejected with `400 EPROTO`.
+- **Revocation**: `device_revoke` atomically marks the device revoked in SQLite, deletes any linked Web Push subscription, and disconnects active SSE streams for that `deviceId`. Any subsequent sync, RPC, or SSE request from the revoked device receives `403 EDEVICEREVOKED`.
+
+### 6.2 Zero-Knowledge Single-Tiddler Sharing Routes
+
+- **Authenticated RPCs (`POST /tid.dly`)**: `share_create` (enforces 4 MiB ciphertext cap, TTL bounds, active share limit, and rejects plaintext fields), `share_list`, and `share_revoke`.
+- **Public Viewer (`GET|HEAD /s/:shareId`)**: Returns a standalone HTML page with a hash-pinned CSP, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`. Never consumes a view count; scrubs `#k=` from the URL before fetching ciphertext, requires an explicit click gate when `max_views = 1`, and renders sanitized HTML inside an opaque-origin `<iframe sandbox="">`.
+- **Public Ciphertext Fetch (`GET /api/shares/:shareId`)**: Rate-limited per IP and atomically increments `views_used` (deleting the row in the same SQLite transaction when burn-after-read reaches `max_views`, so subsequent requests return `404`). Both `/s/` and `/api/shares/` are excluded from Service Worker caching.

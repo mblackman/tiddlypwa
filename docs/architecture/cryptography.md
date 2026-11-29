@@ -288,16 +288,20 @@ TiddlyPWA supports this natively while maintaining full encryption:
 
 ## 9. Cryptographic Specifications Summary
 
-| Primitive                        | Parameter / Standard                               | Usage                                                                        |
-| :------------------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------- |
-| **KDF (Passphrase -> KEK/Base)** | Argon2id ($m=128\text{ MiB}, t=2, p=1$)            | Stretches user passphrase with 32-byte salt (v1 `basebits` / v2 KEK / admin) |
-| **KDF (Recovery -> KEK)**        | HKDF-SHA-256 (`info: "tiddlypwa:recovery-kek:v2"`) | Derives 256-bit Recovery KEK from 256-bit Crockford Base32 Recovery Key      |
-| **v2 Key Wrapping**              | AES-GCM-256 + Slot/Salt AAD                        | Wraps 32-byte DEK (`basebits`) in `passphraseSlot` and `recoverySlot`        |
-| **KDF (DEK -> Operational)**     | HKDF-SHA-256                                       | Expands `basebits` into 8 AES keys, `mackey`, `pushKey`, Ed25519             |
-| **Symmetric Cipher**             | AES-GCM-256 (128-bit auth tag)                     | Authenticated encryption of metadata, body, push, envelope, and PRF wrap     |
-| **Symmetric Nonce**              | 96-bit (12-byte) CSPRNG (`crypto.getRandomValues`) | Fresh per ciphertext and per key-wrap slot                                   |
-| **Keyed MAC**                    | HMAC-SHA-256                                       | Deterministic `thash` and zero-knowledge `authcode`                          |
-| **Digital Signatures**           | Ed25519                                            | Client-signed Tier 1 server watcher modules                                  |
-| **Biometric Wrapping**           | WebAuthn PRF + HKDF-SHA-256 + AES-GCM-256          | Hardware-backed wrapping of `basebits` in IndexedDB `session`                |
-| **Compression**                  | Gzip via Web Streams `CompressionStream`           | Pre-encryption compression for texts > 512 bytes (128 MiB cap)               |
-| **Traffic Padding**              | 256-byte block alignment                           | Elimination of granular ciphertext length leakage                            |
+| Primitive                        | Parameter / Standard                               | Usage                                                                                        |
+| :------------------------------- | :------------------------------------------------- | :------------------------------------------------------------------------------------------- |
+| **KDF (Passphrase -> KEK/Base)** | Argon2id ($m=128\text{ MiB}, t=2, p=1$)            | Stretches user passphrase with 32-byte salt (v1 `basebits` / v2 KEK / admin)                 |
+| **KDF (Recovery -> KEK)**        | HKDF-SHA-256 (`info: "tiddlypwa:recovery-kek:v2"`) | Derives 256-bit Recovery KEK from 256-bit Crockford Base32 Recovery Key                      |
+| **v2 Key Wrapping**              | AES-GCM-256 + Slot/Salt AAD                        | Wraps 32-byte DEK (`basebits`) in `passphraseSlot` and `recoverySlot`                        |
+| **KDF (DEK -> Operational)**     | HKDF-SHA-256                                       | Expands `basebits` into 8 AES keys, `mackey`, `pushKey`, Ed25519                             |
+| **Symmetric Cipher**             | AES-GCM-256 (128-bit auth tag)                     | Authenticated encryption of metadata, body, push, envelope, and PRF wrap                     |
+| **Symmetric Nonce**              | 96-bit (12-byte) CSPRNG (`crypto.getRandomValues`) | Fresh per ciphertext and per key-wrap slot                                                   |
+| **Keyed MAC**                    | HMAC-SHA-256                                       | Deterministic `thash` and zero-knowledge `authcode`                                          |
+| **Digital Signatures**           | Ed25519                                            | Client-signed Tier 1 server watcher modules                                                  |
+| **Biometric Wrapping**           | WebAuthn PRF + HKDF-SHA-256 + AES-GCM-256          | Multi-device `prfSlots[]` hardware-backed wrapping of `basebits`                             |
+| **Device Metadata Key**          | HKDF-SHA-256 (`tiddly.pwa.devices`) + AES-GCM-256  | Zero-knowledge encryption of paired device names and platform labels                         |
+| **Share Metadata Key**           | HKDF-SHA-256 (`tiddly.pwa.shares`) + AES-GCM-256   | Owner-only encryption of active share link titles and metadata                               |
+| **Single-Tiddler Share**         | Fragment-only `#k=` AES-GCM-256 + AAD              | Read-only shared snapshots (`AAD = tiddlypwa:share:v1:<shareId>`)                            |
+| **Vault Auto-Lock**              | In-memory zeroization + Privacy Veil               | Zeroizes `basebits`, `enckeys`, `mackey`, `pushKey`, `deviceMetaKey`, `shareMetaKey` on lock |
+| **Compression**                  | Gzip via Web Streams `CompressionStream`           | Pre-encryption compression for texts > 512 bytes (128 MiB cap)                               |
+| **Traffic Padding**              | 256-byte block alignment                           | Elimination of granular ciphertext length leakage                                            |

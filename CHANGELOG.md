@@ -2,6 +2,34 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [Unreleased]
+
+### Upgrade Notes (Breaking-Free from v0.5.x / v0.6.x)
+
+- **Automatic SQLite Migration (v6 -> v7)**: Starting the server against an existing `user_version = 6` database atomically adds `wikis.require_device_auth INTEGER NOT NULL DEFAULT 0`, `wiki_devices`, and `shared_tiddlers` while preserving all existing wikis, tiddlers, soft-delete trash payloads, and push subscriptions.
+- **Backwards-Compatible Device Auth**: `wikis.require_device_auth` defaults to `0` so existing browsers continue syncing seamlessly until paired devices are registered and the user opts into strict device enforcement.
+
+### Added
+
+- **Soft-Delete Trash & Recovery**:
+  - Soft-deleted tiddlers retain encrypted metadata/body payloads (`retainPayload`) for 30 days (with a 512 KiB binary cap) before daily scheduler stripping (`stripExpiredTrashPayloads`), while preserving tombstone sync semantics.
+  - New **Trash** Control Panel tab (`plugins/tiddlypwa/config-trash.tid`, `plugins/tiddlypwa/trash_widget.js`) with search, one-click restore, two-step permanent purge, and empty trash.
+- **Hardened WebAuthn PRF (`prfSlots[]`), Auto-Lock & Privacy Veil**:
+  - Multi-device passkey wrapping via `keyEnvelope.prfSlots[]` with client-encrypted passkey labels, slot management UI, and zero-knowledge validation on the server.
+  - Configurable inactivity and visibility Auto-Lock (`plugins/tiddlypwa/vault_lock.js`) with instant Privacy Veil (`tiddlypwa-veiled`), encrypted draft survival across reloads, cross-tab lock broadcast, and full in-memory key zeroization (`lockVault()`).
+- **Instant Startup, Wake Lock, App Badging & Mobile Conflict Triage**:
+  - Cached startup splash, keepalive sync on backgrounding, Screen Wake Lock (`plugins/tiddlypwa/wake_lock.js`) for bulk syncs and exports, and App Badging (`plugins/tiddlypwa/badge.js`) for unsynced and conflict counts.
+  - Responsive mobile-friendly conflict diff and triage controls (`plugins/tiddlypwa/diff_widget.js`).
+- **OS Capture, Virtual Manifest, Share Target v2 & Pre-Boot Scratchpad**:
+  - Virtual per-wiki `manifest.webmanifest` served with Share Target v2, File Handlers, and Shortcuts (`plugins/web-app-manifest/main.js`, `server/app.ts`).
+  - OS launch integration (`plugins/tiddlypwa/os-launch.js`), `#clipz=` URL clipper, and opt-in pre-boot Quick Capture scratchpad backed by the `tiddlypwa-capture` IndexedDB store (`plugins/tiddlypwa/capture_store.js`, `plugins/tiddlypwa/config-capture.tid`) that auto-encrypts and ingests staged captures on unlock.
+- **Paired Device Registry & Remote Revocation (SQLite v7)**:
+  - Per-device credentials (`X-TiddlyPWA-Device-Id`, `X-TiddlyPWA-Device-Secret`), `deviceMetaKey` (HKDF `'tiddly.pwa.devices'`) encrypted device labels, `device_register` / `device_list` / `device_rename` / `device_revoke` / `device_set_policy` RPCs, and the **Devices** Control Panel tab (`plugins/tiddlypwa/config-devices.tid`).
+  - Revoking a device immediately disconnects its SSE stream, deletes its linked Web Push subscription, and rejects subsequent sync/RPC/SSE requests with `403 EDEVICEREVOKED`.
+- **Zero-Knowledge Single-Tiddler Read-Only Sharing**:
+  - Client-side snapshot sanitizer and AES-GCM-256 encryption with fragment-only keys (`#k=`), AAD bound to `tiddlypwa:share:v1:<shareId>`, `shareMetaKey` (HKDF `'tiddly.pwa.shares'`) owner metadata encryption, 4 MiB ciphertext cap, and ViewToolbar **Share Encrypted Link** dialog (`plugins/tiddlypwa/share_link.js`, `plugins/tiddlypwa/share-button.tid`, `plugins/tiddlypwa/share-dialog.tid`).
+  - Public standalone viewer (`GET /s/:shareId`) with strict hash-pinned CSP, `#k=` fragment scrubbing before fetch, one-time click gate for `max_views = 1`, opaque-origin `<iframe sandbox="">` rendering, per-IP rate limiting, atomic burn-after-read (`GET /api/shares/:shareId`), and Service Worker bypass for `/s/` and `/api/shares/`.
+
 ## [0.5.0] - 2026-11-28
 
 ### Upgrade Notes (Breaking-Free from v0.4.x)

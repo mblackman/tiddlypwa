@@ -344,3 +344,14 @@ The TiddlyPWA settings panel (`$:/plugins/mblackman/tiddlypwa/config`) renders c
 - **`config-pair.tid`**: QR-code and pairing URL generator for adding new devices.
 - **`config-push.tid`**: Web Push subscription toggle, test push, visual `$:/tags/NotificationRule` builder with live next-5 dry-run preview and push diagnostics (`<$tiddlypwa-push-rules/>`), and server watcher management.
 - **`config-conflicts.tid`**: Inline visual diff and field-picker conflict resolver workspace (`<$tiddlypwa-conflict-resolver/>`) with clean auto-merge counter.
+- **`config-trash.tid`**: Recoverable Soft-Delete Trash workspace (`<$tiddlypwa-trash/>` in `plugins/tiddlypwa/trash_widget.js`) for searching, restoring, and permanently purging deleted tiddlers within the 30-day retention window.
+- **`config-capture.tid`**: OS Share Target v2, `#clipz=` URL clipper, and opt-in pre-boot Quick Capture scratchpad settings (`tiddlypwa-capture` IndexedDB store in `plugins/tiddlypwa/capture_store.js`).
+- **`config-devices.tid`**: Paired Device Registry and Remote Revocation tab displaying client-decrypted device names, online status, linked push status, per-device revocation, and the `require_device_auth` policy toggle.
+
+### 4.5 SQLite Schema v7 Additions (`wiki_devices`, `shared_tiddlers`, `wikis.require_device_auth`)
+
+Migration `v6 -> v7` runs atomically on startup and adds:
+
+- **`wikis.require_device_auth`** (`INTEGER NOT NULL DEFAULT 0`): Backwards-compatible per-wiki policy flag; when `1`, clients must present a valid registered `deviceId` + `deviceSecret`.
+- **`wiki_devices`**: Stores per-device credentials (`token`, `device_id`, `device_secret_hash` SHA-256), client-encrypted metadata (`enc_meta_iv`, `enc_meta_ct`), optional `push_endpoint`, `created_at`, throttled `last_seen_at`, and `revoked_at`.
+- **`shared_tiddlers`**: Stores zero-knowledge single-tiddler share blobs (`share_id`, `token`, `iv`, `ct`, owner-encrypted `meta_iv`/`meta_ct`, `created_at`, `expires_at`, `max_views`, `views_used`, `revoked_at`, `size_bytes`), pruned on scheduler ticks and daily maintenance.
