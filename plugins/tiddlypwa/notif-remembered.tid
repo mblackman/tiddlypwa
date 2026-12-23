@@ -1,4 +1,4 @@
 title: $:/plugins/mblackman/tiddlypwa/notif-remembered
 
-This device is trusted for Instant Open.
+This device is now trusted.
 You can <$button message="tiddlypwa-forget">Forget this device</$button> if that was a mistake.

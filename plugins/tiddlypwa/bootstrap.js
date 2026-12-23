@@ -1594,15 +1594,15 @@ Formatted with `deno fmt`.
 						display: this.trustDeviceVisible === false ? 'none' : 'flex',
 						alignItems: 'flex-start',
 						gap: '0.55rem',
-						margin: '0.75rem 0',
+						margin: '0.55rem 0 0.35rem 0',
 						cursor: 'pointer',
-						fontSize: '0.9rem',
+						fontSize: '0.88rem',
 						lineHeight: '1.35',
 					},
 				});
 				const trustText = dm('span', {
 					innerHTML:
-						'<strong>Trust this device (Instant Open)</strong><br><span style="font-size:0.82rem;opacity:0.8;">Stay unlocked on this device without re-entering your password.</span>',
+						'<strong>Trust this device</strong><br><span style="font-size:0.8rem;opacity:0.8;">Stay unlocked on this device without re-entering your password.</span>',
 				});
 				this.trustDeviceLbl.appendChild(this.trustDeviceInput);
 				this.trustDeviceLbl.appendChild(trustText);
@@ -1753,9 +1753,8 @@ Formatted with `deno fmt`.
 		addSaltInput(handlerFunction) {
 			const saltDtl = dm('details', {
 				innerHTML: `
-					<summary>If you are going to sync a pre-existing wiki into this one, click here</summary>
-					<p>In order for such a sync to succeed, the wiki needs to be initialized with the same "salt" as well as the same password.</p>
-					<p>Copy the salt from the <strong>Settings</strong> → <strong>Storage and Sync</strong> page on the existing wiki, or from the sync admin interface.</p>
+					<summary>Syncing an existing wiki? Enter salt</summary>
+					<p>To sync an existing wiki here, enter the same salt and password from <strong>Settings</strong> → <strong>Storage and Sync</strong> or the sync admin panel.</p>
 				`,
 			});
 			const saltLbl = dm('label', { attributes: { for: 'tiddlypwa-salt' }, text: 'Salt' });

@@ -36,7 +36,7 @@ You are currently offline. Showing the last cached device list; reconnect to ren
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWALocalBiometric" text="yes">
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
-<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info" data-testid="device-trust-mode-badge">Instant Open</span>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info" data-testid="device-trust-mode-badge">Trusted Device</span>
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes">
 <span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted" data-testid="device-trust-mode-badge">Temporary / Shared Browser</span>

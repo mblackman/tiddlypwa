@@ -453,24 +453,18 @@ export async function runGetStatus(
 				const safeEndpointHtml = $tw.utils.htmlEncode(endpoint || '');
 				if (state === 'localonly') {
 					host.modal?.setBody(`
-						<p>Welcome to your new local-only wiki!</p>
-						<p>This wiki is not hosted on a sync server and will not automatically start to synchronize your data. However, you can always add sync servers later in the settings!</p>
-						<p><strong>Make up a strong password</strong> to protect the content of the wiki.</p>
+						<p>Choose a strong password to encrypt this local wiki. You can add a sync server later in Settings.</p>
 					`);
 					askToken = false;
 					host.modal?.setFresh();
 				} else if (state === 'fresh') {
 					host.modal?.setBody(`
-						<p>Welcome to your new synchronized wiki!</p>
-						<p>Paste the token given to you by the administrator of the sync server <code>${safeEndpointHtml}</code> and <strong>make up a strong password</strong>.</p>
-						<p>The password will be used to encrypt your data, hiding the content from the server and, if you choose not to use the "remember password" option, against unauthorized users of this device.</p>
-						<p>You will have to use that password to open this wiki on all synchronized devices/browsers.</p>
+						<p>Choose a strong password to end-to-end encrypt this wiki before syncing to <code>${safeEndpointHtml}</code>.</p>
 					`);
 					host.modal?.setFresh();
 				} else if (state === 'existing') {
 					host.modal?.setBody(`
-						<p>Welcome back to your synchronized wiki!</p>
-						<p>Log in using your credentials below. You are using the sync server <code>${safeEndpointHtml}</code>.</p>
+						<p>Unlock your encrypted wiki synced with <code>${safeEndpointHtml}</code>.</p>
 					`);
 					askSalt = false;
 					if (host.keyEnvelope?.passphraseSlot?.salt) {

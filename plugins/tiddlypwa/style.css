@@ -48,7 +48,7 @@
 	align-items: center;
 	justify-content: center;
 	padding-inline: 1.25rem;
-	padding-block: 1.5rem;
+	padding-block: 1rem;
 	font-family: var(--suite-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif);
 	color: var(--tpwa-fg);
 }
@@ -57,7 +57,7 @@
 	position: relative;
 	inset: auto;
 	inline-size: 100%;
-	max-inline-size: 26rem;
+	max-inline-size: 28rem;
 	margin: 0;
 	background: var(--tpwa-card-bg);
 	color: var(--tpwa-fg);
@@ -76,17 +76,17 @@
 	flex-direction: column;
 	align-items: center;
 	text-align: center;
-	padding-block: 1.75rem 1.15rem;
-	padding-inline: 1.75rem;
+	padding-block: 1.05rem 0.85rem;
+	padding-inline: 1.5rem;
 	border-block-end: 1px solid var(--tpwa-border);
 	background: color-mix(in oklab, var(--tpwa-accent) 4%, var(--tpwa-card-bg));
 }
 
 .tiddlypwa-modal-emblem {
-	inline-size: 3.75rem;
-	block-size: 3.75rem;
-	margin-block-end: 0.85rem;
-	border-radius: 1rem;
+	inline-size: 2.6rem;
+	block-size: 2.6rem;
+	margin-block-end: 0.5rem;
+	border-radius: 0.75rem;
 	background: color-mix(in oklab, var(--tpwa-accent) 14%, var(--tpwa-surface));
 	border: 1px solid color-mix(in oklab, var(--tpwa-accent) 28%, transparent);
 	box-shadow: 0 6px 16px -4px color-mix(in oklab, var(--tpwa-accent) 20%, transparent);
@@ -96,20 +96,20 @@
 }
 
 .tc-modal-header.tiddlypwa-modal-header .tiddlypwa-modal-emblem svg {
-	inline-size: 2.35rem;
-	block-size: 2.35rem;
+	inline-size: 1.65rem;
+	block-size: 1.65rem;
 }
 
 .tiddlypwa-modal-greeting {
 	display: inline-flex;
 	align-items: center;
-	padding-block: 0.15rem;
-	padding-inline: 0.6rem;
-	margin-block-end: 0.4rem;
+	padding-block: 0.12rem;
+	padding-inline: 0.55rem;
+	margin-block-end: 0.25rem;
 	border-radius: 9999px;
 	background: color-mix(in oklab, var(--tpwa-accent) 12%, var(--tpwa-surface));
 	color: color-mix(in oklab, var(--tpwa-accent) 80%, var(--tpwa-fg));
-	font-size: 0.72rem;
+	font-size: 0.7rem;
 	font-weight: 600;
 	letter-spacing: 0.04em;
 	text-transform: uppercase;
@@ -117,7 +117,7 @@
 
 .tc-modal-header.tiddlypwa-modal-header h3 {
 	margin: 0;
-	font-size: 1.25rem;
+	font-size: 1.15rem;
 	font-weight: 700;
 	line-height: 1.25;
 	letter-spacing: -0.015em;
@@ -126,18 +126,18 @@
 }
 
 .tiddlypwa-modal-wrapper .tc-modal-body.tiddlypwa-modal-body {
-	padding-block: 1.35rem 1.5rem;
-	padding-inline: 1.75rem;
-	max-block-size: 72vh;
-	max-block-size: min(72dvh, calc(100dvh - 5rem));
+	padding-block: 1rem 1.15rem;
+	padding-inline: 1.5rem;
+	max-block-size: 84vh;
+	max-block-size: min(84dvh, calc(100dvh - 6.5rem));
 	overflow-y: auto;
-	font-size: 0.92rem;
-	line-height: 1.5;
+	font-size: 0.88rem;
+	line-height: 1.45;
 	color: var(--tpwa-fg);
 }
 
 .tiddlypwa-modal-copy p {
-	margin-block: 0 0.75rem;
+	margin-block: 0 0.5rem;
 	color: var(--tpwa-fg);
 	text-wrap: pretty;
 }
@@ -156,29 +156,29 @@
 }
 
 .tiddlypwa-form {
-	margin-block-start: 0.85rem;
+	margin-block-start: 0.65rem;
 }
 
 .tiddlypwa-form label {
 	display: block;
-	margin-block: 0.75rem 0.35rem;
+	margin-block: 0.5rem 0.25rem;
 	font-size: 0.82rem;
 	font-weight: 600;
 	color: var(--tpwa-fg);
 }
 
-.tiddlypwa-form input,
+.tiddlypwa-form input:not([type="checkbox"]),
 .tiddlypwa-form button,
 .tiddlypwa-form details {
 	display: block;
 	inline-size: 100%;
 	box-sizing: border-box;
-	margin-block: 0.4rem 0;
+	margin-block: 0.3rem 0;
 }
 
-.tiddlypwa-form input {
-	min-block-size: var(--suite-control-height-md, 2.5rem);
-	padding-block: 0.5rem;
+.tiddlypwa-form input:not([type="checkbox"]) {
+	min-block-size: var(--suite-control-height-md, 2.35rem);
+	padding-block: 0.45rem;
 	padding-inline: 0.75rem;
 	border-radius: var(--suite-radius-sm, 8px);
 	border: 1px solid var(--tpwa-border-control);
@@ -187,6 +187,14 @@
 	font-family: inherit;
 	font-size: 0.92rem;
 	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tiddlypwa-form input[type="checkbox"] {
+	inline-size: 1rem;
+	block-size: 1rem;
+	margin: 0.15rem 0 0 0;
+	accent-color: var(--tpwa-accent);
+	cursor: pointer;
 }
 
 .tiddlypwa-password-wrap {
@@ -250,9 +258,9 @@
 	align-items: center;
 	justify-content: center;
 	inline-size: 100%;
-	min-block-size: 2.65rem;
-	margin-block-start: 1rem;
-	padding-block: 0.55rem;
+	min-block-size: 2.45rem;
+	margin-block-start: 0.7rem;
+	padding-block: 0.5rem;
 	padding-inline: 1rem;
 	border-radius: var(--suite-radius-sm, 8px);
 	border: 1px solid color-mix(in oklab, var(--tpwa-accent) 85%, #000000);

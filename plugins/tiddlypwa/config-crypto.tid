@@ -14,7 +14,7 @@ caption: Security & Lock
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
 <div class="tiddlypwa-callout-info tiddlypwa-status-callout" data-testid="autolock-remembered-warning">
 <div class="tiddlypwa-status-callout-row">
-<div><strong>Trusted Device (Instant Open) is active.</strong> Your wiki opens automatically on this device without password prompts (Auto-Lock timers are disabled; OS lock protects this profile). Click <strong>Lock Now</strong> below to lock manually, or <strong>Forget this device</strong> to require unlocking on every visit.</div>
+<div><strong>Trusted Device is active.</strong> Your wiki opens automatically on this device without password prompts (Auto-Lock timers are disabled; OS lock protects this profile). Click <strong>Lock Now</strong> below to lock manually, or <strong>Forget this device</strong> to require unlocking on every visit.</div>
 <$button message="tiddlypwa-forget" class="tiddlypwa-btn tiddlypwa-btn-secondary">Forget this device</$button>
 </div>
 </div>
@@ -138,7 +138,7 @@ Remove
 </div>
 <p class="tiddlypwa-card-desc">Lock your wiki automatically when you step away, and obscure your notes in app switchers.</p>
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<p class="tiddlypwa-text-muted" data-testid="autolock-paused-hint">Auto-lock timers are paused while Trusted Device (Instant Open) is active. Privacy Screen settings below still apply.</p>
+<p class="tiddlypwa-text-muted" data-testid="autolock-paused-hint">Auto-lock timers are paused while Trusted Device is active. Privacy Screen settings below still apply.</p>
 </$reveal>
 <div class="tiddlypwa-security-grid">
 <label class="tiddlypwa-security-field">
@@ -249,14 +249,14 @@ Also hide contents when this desktop window loses focus
 <summary>Advanced</summary>
 <div class="tiddlypwa-details-body">
 <div class="tiddlypwa-subsection">
-<h4 class="tiddlypwa-subsection-title">Trusted Device (Instant Open)</h4>
+<h4 class="tiddlypwa-subsection-title">Trusted Device</h4>
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<p class="tiddlypwa-text-muted">Instant Open is currently active in this browser. Use <strong>Forget this device</strong> in the banner at the top of this tab to switch back to Temporary mode.</p>
+<p class="tiddlypwa-text-muted">This device is currently trusted. Use <strong>Forget this device</strong> in the banner at the top of this tab to switch back to Temporary mode.</p>
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
 <p class="tiddlypwa-text-muted">Open this wiki automatically on a personal device without typing your password. Turning this on disables Auto-Lock timers and relies on your OS lock screen to protect this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
 <div class="tiddlypwa-actions-row">
-<$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Trust this device (Instant Open)</$button>
+<$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Trust this device</$button>
 </div>
 </$reveal>
 </div>
