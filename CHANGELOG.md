@@ -2,12 +2,29 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.9.2] - 2026-12-23
+
+### Security
+
+- **Vault Admin Step-Up Enforcement (`server/sqlite.ts`, `server/routes/context.ts`):** Included `vault_admin_key` in `#wikiStmt` and `#wikiPrefixStmt` and removed the unsafe `|| data.vaultAdminKey` fallback in `requireVaultAdminStepUp()`, ensuring `update_key_envelope`, remote-wipe `device_revoke`, and DEK-handoff `pairing_approve` strictly verify against the persisted `vault_admin_key`.
+- **Proxy-Aware Pairing IP Rate Limiting (`server/routes/pairing.ts`, `server/routes/context.ts`, `server/app.ts`):** Shared `getClientIp()` with `TRUST_PROXY` enforcement and threaded `Deno.ServeHandlerInfo` into pairing routes so spoofed `X-Forwarded-For` / `X-Real-IP` headers cannot bypass the 25/min IP rate limit.
+
+### Fixed
+
+- **Seamless Legacy v1 Wiki Auto-Upgrade on Unlock (`src/client/crypto/bootstrap-flow.ts`):** Restored v1 Argon2id passphrase derivation so existing v1-encrypted wikis unlock seamlessly and automatically wrap their verified DEK into a v2 `keyEnvelope`, persist it locally, and upload it to the sync server (handling concurrent `409` conflicts cleanly without saving or uploading on wrong passphrases).
+- **Automatic Migration of Preserved v0.8.0 `wiki_plugins` (`server/sqlite.ts`, `server/routes/sync.ts`, `src/client/plugins/plugin-lifecycle.ts`):** Preserved `wiki_plugins` across SQLite v10 migration and added authenticated `get_legacy_plugins` / `clear_legacy_plugins` RPCs plus `migrateLegacyServerPlugins()` on unlock to import and encrypt legacy server-side plugins into IndexedDB and `tiddlypwa-plugins` `boot_records`, flag reload for Tier-2 plugins, and clear the server row only after local persistence succeeds.
+- **Reliable `tm-browser-refresh` Flush & Revocation Lock (`src/client/entries/main.ts`, `src/client/pwa/devices-sharing.ts`, `src/client/sync/sync-orchestrator.ts`):**
+  - Replaced TW5 core's `tm-browser-refresh` listener on `$tw.rootWidget` (including post-startup `story.js` registrations) so `_reloadAfterFlush()` always flushes queued writes before reloading, and removed the redundant `unload` listener that triggered Chromium Permissions-Policy console errors.
+  - Invoked `lockVault({ reason: 'revoked' })` on `EDEVICEREVOKED` (preserving drafts on non-wipe revoke and zeroing keys before lock on remote wipe) and guarded `syncOneUnlocked` against revoked/keyless state to prevent `SubtleCrypto` `TypeError` crashes and silent data loss.
+- **IDB v1 Dirty Migration, Skinny Image Hydration & Sync/SW Polish (`src/client/storage/idb-store.ts`, `src/client/storage/tiddler-store.ts`, `src/client/blobs/blob-manager.ts`, `src/client/entries/sw.ts`, `server/routes/sync.ts`, `server/pages.ts`):**
+  - Checked `serverSyncState` before `mtime !== baseMtime` in `isV1RecordDirty()` so already-synced `v0.8.0` tiddlers migrate with `dirty = 0` without spurious conflicts.
+  - Added a 1x1 transparent PNG placeholder `_canonical_uri` for lazy/skinny `image/*` tiddlers across local reload, cache purge, and Sync v2 pull (stripped on serialization and treated as unhydrated) to eliminate `GET /<halftoken>/undefined` `404` errors.
+  - Emitted numeric epoch ms in `x-server-time` on `sync_push` / `sync_pull` for proactive client clock-skew tracking, added `<link rel="icon" href="data:,">` to the share viewer page to fix Firefox CSP violations, and backfilled `swMeta.activeAppEtag` on HTTP `304` alongside delayed `protocol-upgrade` refresh re-broadcasts.
+
 ## [0.9.1] - 2026-12-22
 
 ### Fixed
 
-- **Seamless Legacy v1 Wiki Auto-Upgrade on Unlock:** Restored v1 Argon2id passphrase derivation in `src/client/crypto/bootstrap-flow.ts` so existing v1-encrypted wikis unlock seamlessly and automatically wrap their verified DEK into a v2 `keyEnvelope`, persist it locally, and upload it to the sync server (handling concurrent `409` conflicts cleanly without saving or uploading on wrong passphrases).
-- **Automatic Migration of Preserved v0.8.0 `wiki_plugins`:** Added `migrateLegacyServerPlugins()` in `src/client/plugins/plugin-lifecycle.ts` (invoked on unlock) to fetch preserved v0.8.0 server-side plugins via `get_legacy_plugins`, import and encrypt them into IndexedDB and `tiddlypwa-plugins` `boot_records`, flag reload when JS/Tier-2 plugins are imported, and clear the legacy server copy via `clear_legacy_plugins` only after local persistence succeeds.
 - **Concurrent Gzip UTF-8 Decompression Corruption:** Replaced shared module-level streaming `TextDecoder` instances with per-stream decoders in `src/client/shared/encoding.ts`, `plugins/tiddlypwa/share_link.js`, `scripts/decrypt_backup.ts`, and `scripts/bench_scale.ts`, preventing cross-stream UTF-8 byte corruption when decrypting multiple large plugins or snapshots concurrently.
 - **Bulk Plugin Import Persistence & Self-Healing Preboot:**
   - Debounced and coalesced `capturePluginSnapshot()` during bulk plugin imports so large bundles no longer trigger redundant multi-megabyte snapshot storms, with automatic oldest-snapshot trimming on `QuotaExceededError`.
