@@ -341,7 +341,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			});
 			const flushPendingSync = () => {
 				this.markPreserveDraftsIfOpen();
-				if (!this.isReady() || !navigator.onLine) return;
+				if (!this.isReady() || !navigator.onLine || this._isReloading) return;
 				try {
 					$tw.syncer?.processTaskQueue?.();
 				} catch (_e) {
@@ -356,7 +356,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				if (this.syncTimer || syncerBusy) {
 					if (this.syncTimer) clearTimeout(this.syncTimer);
 					this.syncTimer = null;
-					this.sync(false, { keepalive: true });
+					this.sync(false, { keepalive: true })?.catch(() => {});
 				}
 			};
 			document.addEventListener('visibilitychange', () => {

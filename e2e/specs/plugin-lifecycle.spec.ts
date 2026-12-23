@@ -456,25 +456,30 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 					mismatches.push(`${title}: JSON parse error (${String(e)})`);
 				}
 			}
-			const snapshotsRaw = window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
-			let snapshotsCount = -1;
-			try {
-				snapshotsCount = JSON.parse(snapshotsRaw).length;
-			} catch {
-				snapshotsCount = -1;
-			}
 			return {
 				bootedCount: new Set(booted).size,
 				mismatches,
-				snapshotsCount,
 				reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
 			};
 		}, expectedDataByTitle);
 
 		expect(afterFirstReload.mismatches).toEqual([]);
 		expect(afterFirstReload.bootedCount).toBe(12);
-		expect(afterFirstReload.snapshotsCount).toBe(1);
 		expect(afterFirstReload.reloadRequired).not.toBe('yes');
+
+		// reflectPluginStatus() decrypts and hydrates $:/status/TiddlyPWAPluginSnapshots asynchronously
+		// after host.ready = true, so poll until the coalesced snapshot summary appears (WebKit CI).
+		await expect(async () => {
+			const count = await page.evaluate(() => {
+				const raw = window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
+				try {
+					return JSON.parse(raw).length;
+				} catch {
+					return -1;
+				}
+			});
+			expect(count).toBe(1);
+		}).toPass({ timeout: 15_000 });
 
 		// Simulate lost boot_records in tiddlypwa-plugins: (clear boot_records completely)
 		await page.evaluate(async () => {
