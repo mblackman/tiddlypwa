@@ -531,3 +531,63 @@ Deno.test('sw.js: excludes /s/ and /api/shares/ from Service Worker cache interc
 	assert(/!url\.pathname\.includes\(['"]\/s\/['"]\)/.test(swSrc));
 	assert(/!url\.pathname\.includes\(['"]\/api\/shares\/['"]\)/.test(swSrc));
 });
+
+Deno.test('share_link.js: concurrent multi-chunk gzipped UTF-8 snapshot decryptions do not corrupt each other', async () => {
+	const shareLink = await loadShareLinkModule();
+	const alphabet = Array.from('日日本語の共有メモαβγ🚀✨🔧📦🧩🎨⚡🔥💡🎉ÄÖÜéèêë');
+	const makeBody = (seed: number, len: number): string => {
+		let s = seed >>> 0;
+		let out = '<p>' + 'b'.repeat(seed % 4);
+		for (let i = 0; i < len; i++) {
+			s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+			out += alphabet[s % alphabet.length];
+		}
+		return out + '</p>';
+	};
+	const bodies = Array.from({ length: 6 }, (_, i) => makeBody(i + 301, 14000));
+	const encrypted = await Promise.all(
+		bodies.map((html, i) => {
+			const snap = shareLink.buildTiddlerSnapshot(
+				{ title: `Shared Note ${i}`, text: '', type: 'text/vnd.tiddlywiki' },
+				{ renderedHtml: html, includeTags: false },
+			);
+			return shareLink.encryptShareSnapshot({ snapshot: snap });
+		}),
+	);
+
+	const origStream = Blob.prototype.stream;
+	Blob.prototype.stream = function () {
+		const bufPromise = this.arrayBuffer();
+		return new ReadableStream<Uint8Array<ArrayBuffer>>({
+			async start(controller) {
+				const buf = new Uint8Array(await bufPromise);
+				for (let off = 0; off < buf.byteLength; off += 4096) {
+					controller.enqueue(buf.slice(off, Math.min(off + 4096, buf.byteLength)));
+					await new Promise((r) => setTimeout(r, 0));
+				}
+				controller.close();
+			},
+		});
+	};
+	try {
+		const decrypted = await Promise.all(
+			encrypted.map((enc) =>
+				shareLink.decryptShareSnapshot({
+					shareId: enc.shareId,
+					iv: enc.ivB64,
+					ct: enc.ctB64,
+					keyB64Url: enc.keyB64Url,
+				})
+			),
+		);
+		for (let i = 0; i < bodies.length; i++) {
+			assertEquals(
+				decrypted[i].html,
+				bodies[i],
+				`Share snapshot ${i} corrupted during concurrent gzip decompression`,
+			);
+		}
+	} finally {
+		Blob.prototype.stream = origStream;
+	}
+});

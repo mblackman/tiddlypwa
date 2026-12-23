@@ -305,6 +305,8 @@ export function reflectSplashCache(host: PwaStorageHost): void {
 	}
 }
 
+const syncerThrottleState = new WeakMap<object, { depth: number; origThrottle: number }>();
+
 export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000): Promise<void> {
 	const $tw = getTw();
 	const deadline = Date.now() + timeoutMs;
@@ -321,13 +323,28 @@ export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000):
 		if (!syncer) return false;
 		return Boolean(syncer.isDirty?.());
 	};
-	while (Date.now() < deadline) {
-		if (syncer && typeof syncer.processTaskQueue === 'function') {
-			const prevThrottle = syncer.throttleInterval;
-			try {
-				if (typeof prevThrottle === 'number') {
-					syncer.throttleInterval = 0;
-				}
+	if (!host.isReady()) {
+		await host.drainPendingWrites();
+		await host.flushPendingPluginSnapshot?.();
+		return;
+	}
+	let acquiredThrottleOverride = false;
+	if (syncer && typeof syncer.throttleInterval === 'number') {
+		let state = syncerThrottleState.get(syncer);
+		if (!state) {
+			state = { depth: 0, origThrottle: syncer.throttleInterval };
+			syncerThrottleState.set(syncer, state);
+		}
+		if (state.depth === 0) {
+			state.origThrottle = syncer.throttleInterval;
+			syncer.throttleInterval = 0;
+		}
+		state.depth += 1;
+		acquiredThrottleOverride = true;
+	}
+	try {
+		while (Date.now() < deadline) {
+			if (syncer && typeof syncer.processTaskQueue === 'function') {
 				if (syncer.tiddlerInfo && typeof syncer.tiddlerInfo === 'object') {
 					for (const info of Object.values(syncer.tiddlerInfo)) {
 						if (info && typeof info === 'object' && 'timestampLastSaved' in info) {
@@ -336,19 +353,32 @@ export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000):
 					}
 				}
 				syncer.processTaskQueue();
-			} finally {
-				if (typeof prevThrottle === 'number') {
-					syncer.throttleInterval = prevThrottle;
+			}
+			await host.drainPendingWrites();
+			const inFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
+			const pending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
+			if (inFlight === 0 && pending === 0 && !isSyncerDirty()) {
+				await host.flushPendingPluginSnapshot?.();
+				const postInFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
+				const postPending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
+				if (postInFlight === 0 && postPending === 0 && !isSyncerDirty()) {
+					return;
+				}
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		await host.drainPendingWrites();
+		await host.flushPendingPluginSnapshot?.();
+	} finally {
+		if (acquiredThrottleOverride && syncer) {
+			const state = syncerThrottleState.get(syncer);
+			if (state) {
+				state.depth = Math.max(0, state.depth - 1);
+				if (state.depth === 0) {
+					syncer.throttleInterval = state.origThrottle;
 				}
 			}
 		}
-		await host.drainPendingWrites();
-		const inFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
-		const pending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
-		if (inFlight === 0 && pending === 0 && !isSyncerDirty()) {
-			return;
-		}
-		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
 }
 
@@ -974,7 +1004,9 @@ export async function syncOneUnlocked(
 			const { x, title, resolvedTid } = entry;
 			const remoteTier = classifyPluginTiddler(resolvedTid);
 			if (remoteTier === 'tier2-boot') {
-				await host.mirrorBootPluginRecord(x as unknown as Record<string, unknown>, title, { skipSnapshot: true });
+				if (!x.hasBlob || (x.sbiv && x.sbct)) {
+					await host.mirrorBootPluginRecord(x as unknown as Record<string, unknown>, title, { skipSnapshot: true });
+				}
 				remoteTier2Changed = true;
 				continue;
 			}
@@ -1213,12 +1245,24 @@ export async function syncOneUnlocked(
 
 	if (titleHashesToDelete.size > 0) {
 		const unresolved = new Set<string>();
+		const handleDeletedTitle = async (title: string, b64Hash: string) => {
+			const existingTid = host.wiki.getTiddler(title);
+			if (existingTid && classifyPluginTiddler(existingTid.fields) === 'tier2-boot') {
+				const rawHash = b64dec(b64Hash);
+				if (rawHash) {
+					await host.removeBootPluginRecordByThash(rawHash);
+				}
+				remoteTier2Changed = true;
+				return;
+			}
+			if (host.isBundledRuntimeTiddler(title, existingTid)) return;
+			host.deletedQueue.add(title);
+			syncedDeletedTitles.push(title);
+		};
 		for (const h of titleHashesToDelete) {
 			const cachedTitle = host.hashB64ToTitle.get(h);
 			if (cachedTitle) {
-				if (host.isBundledRuntimeTiddler(cachedTitle, host.wiki.getTiddler(cachedTitle))) continue;
-				host.deletedQueue.add(cachedTitle);
-				syncedDeletedTitles.push(cachedTitle);
+				await handleDeletedTitle(cachedTitle, h);
 			} else {
 				unresolved.add(h);
 			}
@@ -1229,9 +1273,7 @@ export async function syncOneUnlocked(
 				const h = await b64enc(thashBuf);
 				if (unresolved.has(h)) {
 					host.registerTitleHash(title, thashBuf, h);
-					if (host.isBundledRuntimeTiddler(title, host.wiki.getTiddler(title))) continue;
-					host.deletedQueue.add(title);
-					syncedDeletedTitles.push(title);
+					await handleDeletedTitle(title, h);
 				}
 			}
 		}

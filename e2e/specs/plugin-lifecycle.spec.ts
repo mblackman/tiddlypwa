@@ -376,4 +376,152 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		expect(inSafeMode.safeStatus).toBe('yes');
 		expect(inSafeMode.hasTiddlyPwa).toBe(true);
 	});
+
+	test('Bulk multi-plugin upload with large UTF-8 plugins survives immediate reload without corruption and self-heals missing boot records', async ({
+		page,
+		server,
+	}) => {
+		const wiki = await server.createWiki('plugin-bulk-utf8-heal');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		// Build 12 Tier-2 JS plugins including large multi-byte UTF-8 payloads (so Chromium's
+		// DecompressionStream emits multiple chunks across UTF-8 boundaries during concurrent initialRead).
+		const alphabet = Array.from('日日本語のプラグインαβγ🚀✨🔧📦🧩🎨⚡🔥💡🎉ÄÖÜéèêë');
+		const makeUtf8Blob = (seed: number, charCount: number): string => {
+			let s = seed >>> 0;
+			let out = 'a'.repeat(seed % 4);
+			for (let k = 0; k < charCount; k++) {
+				s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+				out += alphabet[s % alphabet.length];
+			}
+			return out;
+		};
+
+		const bundle: Array<Record<string, string>> = [];
+		const expectedDataByTitle: Record<string, string> = {};
+		for (let i = 0; i < 12; i++) {
+			const title = `$:/plugins/e2e/bulk-${i}`;
+			// Make plugins 0 and 1 large (~250 KiB UTF-8 each) and the rest varied (~60 KiB UTF-8 each)
+			const dataBlob = makeUtf8Blob(i + 1, i < 2 ? 70_000 : 18_000);
+			expectedDataByTitle[title] = dataBlob;
+			bundle.push({
+				title,
+				type: 'application/json',
+				'plugin-type': 'plugin',
+				version: '1.0.0',
+				text: JSON.stringify({
+					tiddlers: {
+						[`${title}/startup.js`]: {
+							type: 'application/javascript',
+							'module-type': 'startup',
+							text:
+								`exports.name = "e2e-bulk-${i}";\n` +
+								`exports.synchronous = true;\n` +
+								`exports.startup = function() {\n` +
+								`  window.__e2eBulkBooted = window.__e2eBulkBooted || [];\n` +
+								`  window.__e2eBulkBooted.push("${title}");\n` +
+								`};\n`,
+						},
+						[`${title}/data`]: {
+							type: 'text/plain',
+							text: dataBlob,
+						},
+					},
+				}),
+			});
+		}
+
+		// Upload all 12 plugins in ONE import and click the reload banner IMMEDIATELY
+		// (intentionally without calling waitForLocalWriteCommitted first!)
+		await importTiddlersViaUi(page, bundle, 'bulk-12-plugins.json');
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+
+		const afterFirstReload = await page.evaluate((expected: Record<string, string>) => {
+			const titles = Object.keys(expected);
+			const booted = Array.isArray((window as any).__e2eBulkBooted)
+				? ((window as any).__e2eBulkBooted as string[])
+				: [];
+			const mismatches: string[] = [];
+			for (const title of titles) {
+				const raw = window.$tw.wiki.getTiddlerText(title, '');
+				try {
+					const parsed = JSON.parse(raw) as { tiddlers?: Record<string, { text?: string }> };
+					const actualData = parsed?.tiddlers?.[`${title}/data`]?.text;
+					if (actualData !== expected[title]) {
+						mismatches.push(`${title}: data mismatch`);
+					}
+				} catch (e) {
+					mismatches.push(`${title}: JSON parse error (${String(e)})`);
+				}
+			}
+			const snapshotsRaw = window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
+			let snapshotsCount = -1;
+			try {
+				snapshotsCount = JSON.parse(snapshotsRaw).length;
+			} catch {
+				snapshotsCount = -1;
+			}
+			return {
+				bootedCount: new Set(booted).size,
+				mismatches,
+				snapshotsCount,
+				reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+			};
+		}, expectedDataByTitle);
+
+		expect(afterFirstReload.mismatches).toEqual([]);
+		expect(afterFirstReload.bootedCount).toBe(12);
+		expect(afterFirstReload.snapshotsCount).toBe(1);
+		expect(afterFirstReload.reloadRequired).not.toBe('yes');
+
+		// Simulate lost boot_records in tiddlypwa-plugins: (clear boot_records completely)
+		await page.evaluate(async () => {
+			const scopePath = new URL('.', location.href).pathname;
+			const db = await new Promise<IDBDatabase>((resolve, reject) => {
+				const req = indexedDB.open(`tiddlypwa-plugins:${scopePath}`, 1);
+				req.onsuccess = () => resolve(req.result);
+				req.onerror = () => reject(req.error);
+			});
+			await new Promise<void>((resolve, reject) => {
+				const tx = db.transaction('boot_records', 'readwrite');
+				tx.objectStore('boot_records').clear();
+				tx.oncomplete = () => resolve();
+				tx.onerror = () => reject(tx.error);
+			});
+			db.close();
+		});
+
+		// Reload once: preboot finds 0 boot_records, then initialRead must self-heal all 12 boot_records
+		// and surface the reload banner so ONE reload restores all 12 plugins.
+		await reloadAndWait(page, () => page.reload({ waitUntil: 'domcontentloaded' }), { passphrase: PASSPHRASE });
+		await waitForLocalWriteCommitted(page);
+
+		const healedCount = await page.evaluate(async () => {
+			const scopePath = new URL('.', location.href).pathname;
+			const db = await new Promise<IDBDatabase>((resolve, reject) => {
+				const req = indexedDB.open(`tiddlypwa-plugins:${scopePath}`, 1);
+				req.onsuccess = () => resolve(req.result);
+				req.onerror = () => reject(req.error);
+			});
+			const count = await new Promise<number>((resolve, reject) => {
+				const req = db.transaction('boot_records', 'readonly').objectStore('boot_records').count();
+				req.onsuccess = () => resolve(req.result);
+				req.onerror = () => reject(req.error);
+			});
+			db.close();
+			return count;
+		});
+		expect(healedCount).toBe(12);
+
+		// Click the reload banner ONCE -> all 12 plugins must boot cleanly and clear the banner
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+		const afterHealReload = await page.evaluate(() => ({
+			bootedCount: new Set(((window as any).__e2eBulkBooted as string[]) || []).size,
+			reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+		}));
+		expect(afterHealReload.bootedCount).toBe(12);
+		expect(afterHealReload.reloadRequired).not.toBe('yes');
+	});
 });

@@ -184,6 +184,7 @@ function runPreboot(): void {
 						resolve(db);
 					};
 					req.onerror = () => resolve(null);
+					req.onblocked = () => resolve(null);
 				} catch (_e) {
 					resolve(null);
 				}
@@ -239,6 +240,7 @@ function runPreboot(): void {
 					}
 				};
 				req.onerror = () => resolve(null);
+				req.onblocked = () => resolve(null);
 			} catch (_e) {
 				resolve(null);
 			}

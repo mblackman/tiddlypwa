@@ -419,6 +419,7 @@ export async function decodeFramedPayload(
 	if (isGzipped) {
 		if (isBin) throw new Error('Unsupported gzipped binary payload');
 		const copy = toExactUint8Array(body);
+		const decoder = new TextDecoder('utf-8');
 		const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
 		const reader = stream.getReader();
 		let str = '';
@@ -426,9 +427,9 @@ export async function decodeFramedPayload(
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
-				str += utfdec.decode(value, { stream: true });
+				str += decoder.decode(value, { stream: true });
 			}
-			str += utfdec.decode();
+			str += decoder.decode();
 		} finally {
 			reader.releaseLock();
 		}

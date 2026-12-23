@@ -377,11 +377,15 @@ Formatted with `deno fmt`.
 			const reader = stream.getReader();
 			const chunks = [];
 			let total = 0;
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				chunks.push(value);
-				total += value.byteLength;
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					chunks.push(value);
+					total += value.byteLength;
+				}
+			} finally {
+				reader.releaseLock();
 			}
 			bodyBytes = new Uint8Array(total);
 			let offset = 0;
@@ -412,20 +416,26 @@ Formatted with `deno fmt`.
 			if (5 + bodyLen <= u8.byteLength) {
 				const body = u8.subarray(5, 5 + bodyLen);
 				if (flags & (1 << 1)) {
+					const decoder = new TextDecoder('utf-8');
 					const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('gzip'));
 					const reader = stream.getReader();
 					let total = 0;
 					let text = '';
-					while (true) {
-						const { done, value } = await reader.read();
-						if (done) break;
-						total += value.byteLength;
-						if (total > MAX_DECOMPRESSED_BYTES) {
-							throw new Error('Decompressed share payload exceeds maximum size');
+					try {
+						while (true) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							total += value.byteLength;
+							if (total > MAX_DECOMPRESSED_BYTES) {
+								await reader.cancel().catch(() => {});
+								throw new Error('Decompressed share payload exceeds maximum size');
+							}
+							text += decoder.decode(value, { stream: true });
 						}
-						text += utfdec.decode(value, { stream: true });
+						text += decoder.decode();
+					} finally {
+						reader.releaseLock();
 					}
-					text += utfdec.decode();
 					return text;
 				}
 				return utfdec.decode(body);

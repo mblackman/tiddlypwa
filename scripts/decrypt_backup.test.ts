@@ -5,6 +5,7 @@ import { encodeBase64 } from '@std/encoding/base64';
 import { hash as argon2Hash, variant as argon2Variant } from 'argon2ian';
 import {
 	decodeCrockfordBase32,
+	decodeFramedPayload,
 	decryptBackup,
 	encodeCrockfordBase32,
 	type KeyEnvelopeV2,
@@ -703,5 +704,47 @@ Deno.test('CLI subprocess runs with zero network permission, env vars, and rejec
 		assertStringIncludes(new TextDecoder().decode(badRes.stderr), 'Refusing to accept "--passphrase"');
 	} finally {
 		await Deno.remove(tmpDir, { recursive: true });
+	}
+});
+
+Deno.test('decodeFramedPayload handles concurrent multi-chunk gzipped UTF-8 payloads without corruption', async () => {
+	const alphabet = Array.from('日日本語のテストαβγ🚀✨🔧📦🧩🎨⚡🔥💡🎉ÄÖÜéèêë');
+	const makePayload = (seed: number, len: number): string => {
+		let s = seed >>> 0;
+		let out = 'a'.repeat(seed % 4);
+		for (let i = 0; i < len; i++) {
+			s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+			out += alphabet[s % alphabet.length];
+		}
+		return out;
+	};
+	const payloads = Array.from({ length: 8 }, (_, i) => makePayload(i + 101, 16000));
+	const encoded = await Promise.all(payloads.map((p) => encodeFramedText(p, 256)));
+
+	const origStream = Blob.prototype.stream;
+	Blob.prototype.stream = function () {
+		const bufPromise = this.arrayBuffer();
+		return new ReadableStream<Uint8Array<ArrayBuffer>>({
+			async start(controller) {
+				const buf = new Uint8Array(await bufPromise);
+				for (let off = 0; off < buf.byteLength; off += 4096) {
+					controller.enqueue(buf.slice(off, Math.min(off + 4096, buf.byteLength)));
+					await new Promise((r) => setTimeout(r, 0));
+				}
+				controller.close();
+			},
+		});
+	};
+	try {
+		const decoded = await Promise.all(encoded.map((buf) => decodeFramedPayload(buf)));
+		for (let i = 0; i < payloads.length; i++) {
+			const res = decoded[i];
+			assertEquals(res.isBinary, false);
+			if (!res.isBinary) {
+				assertEquals(res.text, payloads[i], `Backup payload ${i} corrupted during concurrent gzip decode`);
+			}
+		}
+	} finally {
+		Blob.prototype.stream = origStream;
 	}
 });

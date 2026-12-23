@@ -72,6 +72,7 @@ export function hasRawMarkupWikified(fields: Record<string, unknown>): boolean {
 		);
 	if (checkTags(fields.tags)) return true;
 	if (fields.type === 'application/json' && fields['plugin-type'] && typeof fields.text === 'string') {
+		if (!fields.text.includes('RawMarkupWikified')) return false;
 		try {
 			const parsed = JSON.parse(fields.text) as { tiddlers?: Record<string, Record<string, unknown>> };
 			if (parsed && typeof parsed.tiddlers === 'object' && parsed.tiddlers) {

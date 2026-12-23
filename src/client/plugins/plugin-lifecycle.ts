@@ -3,7 +3,7 @@
  * and Service Worker App Activation (`src/client/plugins/plugin-lifecycle.ts`).
  */
 
-import { decodeData, encodeData } from '../shared/encoding.ts';
+import { b64encSync, decodeData, encodeData } from '../shared/encoding.ts';
 import {
 	classifyPluginTiddler,
 	computeRollbackDiff,
@@ -11,8 +11,128 @@ import {
 	type PluginSnapshot,
 	pushPluginSnapshot,
 } from '../shared/plugin_manager.ts';
-import { adb, PROTECTED_APP_PLUGIN_TITLES, type PwaStorageHost, toBufferSource } from '../shared/runtime.ts';
+import {
+	adb,
+	arrayEq,
+	getTw,
+	PROTECTED_APP_PLUGIN_TITLES,
+	type PwaStorageHost,
+	toBufferSource,
+} from '../shared/runtime.ts';
 import type { Tw5Tiddler } from '../tw5/tw5-bridge.ts';
+
+const PLUGIN_SNAPSHOT_DEBOUNCE_MS = 500;
+
+export interface BootRecordPayload {
+	thash: ArrayBuffer | ArrayBufferView;
+	iv: ArrayBuffer | ArrayBufferView;
+	ct: ArrayBuffer | ArrayBufferView;
+	sbiv?: ArrayBuffer | ArrayBufferView;
+	sbct?: ArrayBuffer | ArrayBufferView;
+}
+
+export interface LiveBootRecordEntry {
+	title: string;
+	b64thash: string;
+	record: BootRecordPayload;
+}
+
+interface PluginSnapshotQueueState {
+	timer: ReturnType<typeof setTimeout> | null;
+	reasons: string[];
+	titles: Set<string>;
+	pendingBroadcast: boolean;
+	deferCount: number;
+	inFlight: Promise<void> | null;
+	writeChain: Promise<unknown>;
+}
+
+interface BootRecordQueueState {
+	chain: Promise<unknown>;
+	mutationSeq: number;
+	hashMutationSeq: Map<string, number>;
+}
+
+const snapshotQueueByHost = new WeakMap<PwaStorageHost, PluginSnapshotQueueState>();
+const bootRecordQueueByHost = new WeakMap<PwaStorageHost, BootRecordQueueState>();
+
+function getSnapshotQueueState(host: PwaStorageHost): PluginSnapshotQueueState {
+	let state = snapshotQueueByHost.get(host);
+	if (!state) {
+		state = {
+			timer: null,
+			reasons: [],
+			titles: new Set<string>(),
+			pendingBroadcast: false,
+			deferCount: 0,
+			inFlight: null,
+			writeChain: Promise.resolve(),
+		};
+		snapshotQueueByHost.set(host, state);
+	}
+	return state;
+}
+
+function getBootRecordQueueState(host: PwaStorageHost): BootRecordQueueState {
+	let state = bootRecordQueueByHost.get(host);
+	if (!state) {
+		state = {
+			chain: Promise.resolve(),
+			mutationSeq: 0,
+			hashMutationSeq: new Map<string, number>(),
+		};
+		bootRecordQueueByHost.set(host, state);
+	}
+	return state;
+}
+
+function markBootRecordMutated(host: PwaStorageHost, thash: ArrayBuffer | ArrayBufferView): void {
+	const hash = b64encSync(thash);
+	if (!hash) return;
+	const state = getBootRecordQueueState(host);
+	state.mutationSeq += 1;
+	state.hashMutationSeq.set(hash, state.mutationSeq);
+}
+
+function enqueueBootRecordOp<T>(host: PwaStorageHost, fn: () => Promise<T>): Promise<T> {
+	const state = getBootRecordQueueState(host);
+	const result = state.chain.then(fn, fn);
+	state.chain = result.catch(() => {});
+	return result;
+}
+
+function isWikiSaveBusy(host: PwaStorageHost): boolean {
+	const tw = getTw();
+	const syncer = tw?.syncer;
+	if (syncer && ((syncer.numTasksInProgress || 0) > 0 || Boolean(syncer.isDirty?.()))) {
+		return true;
+	}
+	return Boolean(host._pendingIdbWrites && host._pendingIdbWrites.size > 0);
+}
+
+function summarizeSnapshotReason(reasons: string[], titles: Set<string>): string {
+	if (reasons.length === 0) return 'Plugin change';
+	if (reasons.length === 1) return reasons[0];
+	const count = titles.size > 0 ? titles.size : reasons.length;
+	if (reasons.every((r) => r.startsWith('Saved '))) return `Saved ${count} plugins`;
+	if (reasons.every((r) => r.startsWith('Deleted '))) return `Deleted ${count} plugins`;
+	if (reasons.every((r) => r.startsWith('Removed '))) return `Removed ${count} plugins`;
+	return `Updated ${count} plugins`;
+}
+
+function bootRecordMatches(existing: Record<string, unknown> | undefined, live: BootRecordPayload): boolean {
+	if (!existing || !existing.iv || !existing.ct) return false;
+	if (!arrayEq(existing.iv as ArrayBuffer | ArrayBufferView, live.iv)) return false;
+	if (!arrayEq(existing.ct as ArrayBuffer | ArrayBufferView, live.ct)) return false;
+	const existingHasBody = Boolean(existing.sbiv && existing.sbct);
+	const liveHasBody = Boolean(live.sbiv && live.sbct);
+	if (existingHasBody !== liveHasBody) return false;
+	if (liveHasBody) {
+		if (!arrayEq(existing.sbiv as ArrayBuffer | ArrayBufferView, live.sbiv!)) return false;
+		if (!arrayEq(existing.sbct as ArrayBuffer | ArrayBufferView, live.sbct!)) return false;
+	}
+	return true;
+}
 
 interface PrebootGlobals {
 	__TIDDLYPWA_PREBOOT_REMOVED_BASE__?: string[];
@@ -59,6 +179,7 @@ export async function openPluginsDb(host: PwaStorageHost): Promise<IDBDatabase |
 					resolve(db);
 				};
 				req.onerror = () => resolve(null);
+				req.onblocked = () => resolve(null);
 			} catch (_e) {
 				resolve(null);
 			}
@@ -101,46 +222,131 @@ export async function mirrorBootPluginRecord(
 	options: { skipSnapshot?: boolean } = {},
 ): Promise<void> {
 	if (!record || !record.thash || !record.iv || !record.ct) return;
-	const pluginsDb = await openPluginsDb(host);
-	if (!pluginsDb) return;
-	try {
-		await new Promise<void>((resolve, reject) => {
-			const txn = pluginsDb.transaction('boot_records', 'readwrite');
-			txn.objectStore('boot_records').put({
-				thash: record.thash,
-				iv: record.iv,
-				ct: record.ct,
-				...(record.sbiv && record.sbct ? { sbiv: record.sbiv, sbct: record.sbct } : {}),
+	markBootRecordMutated(host, record.thash as ArrayBuffer | ArrayBufferView);
+	await enqueueBootRecordOp(host, async () => {
+		const pluginsDb = await openPluginsDb(host);
+		if (!pluginsDb) return;
+		try {
+			await new Promise<void>((resolve, reject) => {
+				const txn = pluginsDb.transaction('boot_records', 'readwrite');
+				txn.objectStore('boot_records').put({
+					thash: record.thash,
+					iv: record.iv,
+					ct: record.ct,
+					...(record.sbiv && record.sbct ? { sbiv: record.sbiv, sbct: record.sbct } : {}),
+				});
+				txn.oncomplete = () => resolve();
+				txn.onerror = () => reject(txn.error);
 			});
-			txn.oncomplete = () => resolve();
-			txn.onerror = () => reject(txn.error);
-		});
-	} finally {
-		pluginsDb.close();
-	}
+		} finally {
+			pluginsDb.close();
+		}
+	});
 	if (title) recordBootLastChanged(host, title);
 	if (!options.skipSnapshot) {
 		await capturePluginSnapshot(host, `Saved ${title || 'plugin'}`);
 	}
 }
 
-export async function removeBootPluginRecordByThash(
+export function reconcileBootPluginRecords(
+	host: PwaStorageHost,
+	liveBootRecords: LiveBootRecordEntry[],
+): Promise<{ repairedTitles: string[]; prunedCount: number }> {
+	const queueState = getBootRecordQueueState(host);
+	const snapshotSeq = queueState.mutationSeq;
+	return enqueueBootRecordOp(host, async () => {
+		const pluginsDb = await openPluginsDb(host);
+		if (!pluginsDb) return { repairedTitles: [], prunedCount: 0 };
+		try {
+			const existingRaw = (await adb(
+				pluginsDb.transaction('boot_records', 'readonly').objectStore('boot_records').getAll(),
+			)) as Array<Record<string, unknown>>;
+			const existingByHash = new Map<string, Record<string, unknown>>();
+			if (Array.isArray(existingRaw)) {
+				for (const rec of existingRaw) {
+					if (!rec || !rec.thash) continue;
+					const hash = b64encSync(rec.thash as ArrayBuffer | ArrayBufferView);
+					if (hash) existingByHash.set(hash, rec);
+				}
+			}
+
+			const liveHashSet = new Set<string>();
+			const toPut: Array<{ title: string; record: BootRecordPayload }> = [];
+			for (const item of liveBootRecords) {
+				if (!item || !item.b64thash || !item.record?.thash || !item.record?.iv || !item.record?.ct) continue;
+				liveHashSet.add(item.b64thash);
+				if ((queueState.hashMutationSeq.get(item.b64thash) ?? 0) > snapshotSeq) {
+					continue;
+				}
+				const existing = existingByHash.get(item.b64thash);
+				if (!bootRecordMatches(existing, item.record)) {
+					toPut.push({ title: item.title, record: item.record });
+				}
+			}
+
+			const toDelete: Array<ArrayBuffer | ArrayBufferView> = [];
+			for (const [hash, existing] of existingByHash.entries()) {
+				if ((queueState.hashMutationSeq.get(hash) ?? 0) > snapshotSeq) {
+					continue;
+				}
+				if (!liveHashSet.has(hash) && existing.thash) {
+					toDelete.push(existing.thash as ArrayBuffer | ArrayBufferView);
+				}
+			}
+
+			if (toPut.length > 0 || toDelete.length > 0) {
+				await new Promise<void>((resolve, reject) => {
+					const txn = pluginsDb.transaction('boot_records', 'readwrite');
+					const store = txn.objectStore('boot_records');
+					for (const { record } of toPut) {
+						store.put({
+							thash: record.thash,
+							iv: record.iv,
+							ct: record.ct,
+							...(record.sbiv && record.sbct ? { sbiv: record.sbiv, sbct: record.sbct } : {}),
+						});
+					}
+					for (const thash of toDelete) {
+						store.delete(toBufferSource(thash));
+					}
+					txn.oncomplete = () => resolve();
+					txn.onerror = () => reject(txn.error);
+				});
+				for (const { title } of toPut) {
+					if (title) recordBootLastChanged(host, title);
+				}
+			}
+
+			return {
+				repairedTitles: toPut.map((item) => item.title),
+				prunedCount: toDelete.length,
+			};
+		} finally {
+			pluginsDb.close();
+		}
+	});
+}
+
+export function removeBootPluginRecordByThash(
 	host: PwaStorageHost,
 	thash: ArrayBuffer | ArrayBufferView,
 ): Promise<void> {
-	if (!thash) return;
-	const pluginsDb = await openPluginsDb(host);
-	if (!pluginsDb) return;
-	try {
-		await new Promise<void>((resolve, reject) => {
-			const txn = pluginsDb.transaction('boot_records', 'readwrite');
-			txn.objectStore('boot_records').delete(toBufferSource(thash));
-			txn.oncomplete = () => resolve();
-			txn.onerror = () => reject(txn.error);
-		});
-	} finally {
-		pluginsDb.close();
-	}
+	if (!thash) return Promise.resolve();
+	markBootRecordMutated(host, thash);
+	return enqueueBootRecordOp(host, async () => {
+		const pluginsDb = await openPluginsDb(host);
+		if (!pluginsDb) return;
+		try {
+			await new Promise<void>((resolve, reject) => {
+				const txn = pluginsDb.transaction('boot_records', 'readwrite');
+				txn.objectStore('boot_records').delete(toBufferSource(thash));
+				txn.oncomplete = () => resolve();
+				txn.onerror = () => reject(txn.error);
+			});
+		} finally {
+			pluginsDb.close();
+		}
+	});
 }
 
 export function getRemovedBundledPluginTitles(host: PwaStorageHost): string[] {
@@ -238,15 +444,138 @@ export function collectBootTiddlersForSnapshot(host: PwaStorageHost): Array<Reco
 	return out;
 }
 
+async function capturePluginSnapshotInternal(host: PwaStorageHost, reason: string): Promise<PluginSnapshot[] | null> {
+	if (!host.enckeys) return null;
+	const state = getSnapshotQueueState(host);
+	let result: PluginSnapshot[] | null = null;
+	const run = async () => {
+		if (!host.enckeys) return;
+		try {
+			const history = await readPluginSnapshots(host);
+			let candidate = pushPluginSnapshot(history, {
+				reason,
+				tiddlers: collectBootTiddlersForSnapshot(host),
+				removedBaseTitles: getRemovedBundledPluginTitles(host),
+			});
+			while (candidate.length > 0) {
+				try {
+					await writePluginSnapshots(host, candidate);
+					result = candidate;
+					return;
+				} catch (err) {
+					const errName = (err as { name?: string } | null)?.name;
+					if (errName === 'QuotaExceededError' && candidate.length > 1) {
+						candidate = candidate.slice(1);
+						continue;
+					}
+					throw err;
+				}
+			}
+		} catch (e) {
+			console.warn('Failed to capture plugin snapshot:', e);
+		}
+	};
+	const chained = state.writeChain.then(run, run);
+	state.writeChain = chained.catch(() => {});
+	await chained;
+	return result;
+}
+
 export async function capturePluginSnapshot(host: PwaStorageHost, reason: string): Promise<void> {
-	if (!host.enckeys) return;
-	const history = await readPluginSnapshots(host);
-	const next = pushPluginSnapshot(history, {
-		reason,
-		tiddlers: collectBootTiddlersForSnapshot(host),
-		removedBaseTitles: getRemovedBundledPluginTitles(host),
-	});
-	await writePluginSnapshots(host, next);
+	await capturePluginSnapshotInternal(host, reason);
+}
+
+export function schedulePluginSnapshot(
+	host: PwaStorageHost,
+	reason: string,
+	title?: string,
+	options: { delayMs?: number; broadcast?: boolean } = {},
+): void {
+	const state = getSnapshotQueueState(host);
+	if (reason) state.reasons.push(reason);
+	if (title) state.titles.add(title);
+	if (options.broadcast !== false) state.pendingBroadcast = true;
+	state.deferCount = 0;
+	if (state.timer !== null) {
+		clearTimeout(state.timer);
+		state.timer = null;
+	}
+	const delayMs = typeof options.delayMs === 'number' && options.delayMs >= 0
+		? options.delayMs
+		: PLUGIN_SNAPSHOT_DEBOUNCE_MS;
+	const armTimer = (waitMs: number) => {
+		state.timer = setTimeout(() => {
+			state.timer = null;
+			if (isWikiSaveBusy(host) && state.deferCount < 120) {
+				state.deferCount += 1;
+				armTimer(Math.max(delayMs, 50));
+				return;
+			}
+			void flushPendingPluginSnapshot(host);
+		}, waitMs);
+	};
+	armTimer(delayMs);
+}
+
+export function cancelPendingPluginSnapshot(host: PwaStorageHost): void {
+	const state = snapshotQueueByHost.get(host);
+	if (!state) return;
+	if (state.timer !== null) {
+		clearTimeout(state.timer);
+		state.timer = null;
+	}
+	state.reasons = [];
+	state.titles.clear();
+	state.pendingBroadcast = false;
+	state.deferCount = 0;
+}
+
+export async function flushPendingPluginSnapshot(host: PwaStorageHost): Promise<void> {
+	const state = snapshotQueueByHost.get(host);
+	if (!state) return;
+	if (state.timer !== null) {
+		clearTimeout(state.timer);
+		state.timer = null;
+	}
+	state.deferCount = 0;
+	if (state.inFlight) {
+		await state.inFlight;
+		if (state.reasons.length === 0 && !state.pendingBroadcast) return;
+	}
+	if (state.reasons.length === 0 && !state.pendingBroadcast) return;
+
+	const run = (async () => {
+		while (state.reasons.length > 0 || state.pendingBroadcast) {
+			const batchReasons = state.reasons.slice();
+			const batchTitles = Array.from(state.titles);
+			const shouldBroadcast = state.pendingBroadcast;
+			state.reasons = [];
+			state.titles.clear();
+			state.pendingBroadcast = false;
+
+			let snapshots: PluginSnapshot[] | null = null;
+			if (batchReasons.length > 0) {
+				const summaryReason = summarizeSnapshotReason(batchReasons, new Set(batchTitles));
+				snapshots = await capturePluginSnapshotInternal(host, summaryReason);
+			}
+			await reflectPluginStatus(host, snapshots ?? undefined);
+			if (shouldBroadcast) {
+				host.broadcastTabEvent({ type: 'plugins-updated', titles: batchTitles });
+			}
+		}
+	})();
+
+	state.inFlight = run;
+	if (typeof host.trackIdbWrite === 'function') {
+		host.trackIdbWrite(run);
+	}
+	try {
+		await run;
+	} finally {
+		if (state.inFlight === run) {
+			state.inFlight = null;
+		}
+	}
 }
 
 export async function restoreRemovedBundledPlugin(host: PwaStorageHost, title: string): Promise<void> {
@@ -286,7 +615,11 @@ export async function rollbackToPluginSnapshot(host: PwaStorageHost, snapId: str
 		host.wiki.addTiddler({ title: '$:/config/TiddlyPWA/RemovedBundledPlugins', text: nextRemoved.join('\n') });
 	}
 	await syncRemovedBaseToPluginsDb(host, nextRemoved);
-	await host.drainPendingWrites();
+	if (typeof host.flushLocalWrites === 'function') {
+		await host.flushLocalWrites();
+	} else {
+		await host.drainPendingWrites();
+	}
 	host.backgroundSync();
 	host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
@@ -311,22 +644,29 @@ export async function applyPendingPrebootRecovery(host: PwaStorageHost): Promise
 				host.wiki.addTiddler({ title: `$:/config/Plugins/Disabled/${title}`, text: 'yes' });
 			}
 		}
-		await host.drainPendingWrites();
+		if (typeof host.flushLocalWrites === 'function') {
+			await host.flushLocalWrites();
+		} else {
+			await host.drainPendingWrites();
+		}
 		host.logger.alert('Disabled recently changed plugins. Reload to apply.');
 	}
 }
 
-export async function reflectPluginStatus(host: PwaStorageHost): Promise<void> {
+export async function reflectPluginStatus(
+	host: PwaStorageHost,
+	preloadedSnapshots?: PluginSnapshot[],
+): Promise<void> {
 	const g = globalThis as unknown as PrebootGlobals;
-	host.wiki.addTiddler({
-		title: '$:/status/TiddlyPWASafeMode',
-		text: g.__TIDDLYPWA_SAFE_MODE__ ? 'yes' : 'no',
-	});
+	const safeModeText = g.__TIDDLYPWA_SAFE_MODE__ ? 'yes' : 'no';
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWASafeMode', '') !== safeModeText) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASafeMode', text: safeModeText });
+	}
 	const removed = getRemovedBundledPluginTitles(host);
-	host.wiki.addTiddler({
-		title: '$:/status/TiddlyPWARemovedBundledPlugins',
-		text: removed.join('\n'),
-	});
+	const removedText = removed.join('\n');
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWARemovedBundledPlugins', '') !== removedText) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemovedBundledPlugins', text: removedText });
+	}
 	const wikifiedWarnings: string[] = [];
 	for (const title of host.wiki.allTitles()) {
 		if (PROTECTED_APP_PLUGIN_TITLES.has(title)) continue;
@@ -335,20 +675,23 @@ export async function reflectPluginStatus(host: PwaStorageHost): Promise<void> {
 			wikifiedWarnings.push(title);
 		}
 	}
-	host.wiki.addTiddler({
-		title: '$:/status/TiddlyPWARawMarkupWikifiedPlugins',
-		text: wikifiedWarnings.join('\n'),
-	});
-	const snapshots = await readPluginSnapshots(host);
+	const wikifiedText = wikifiedWarnings.join('\n');
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWARawMarkupWikifiedPlugins', '') !== wikifiedText) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARawMarkupWikifiedPlugins', text: wikifiedText });
+	}
+	const snapshots = Array.isArray(preloadedSnapshots) ? preloadedSnapshots : await readPluginSnapshots(host);
 	const summary = snapshots.map((s) => ({
 		id: s.id,
 		createdAt: s.createdAt,
 		reason: s.reason,
 		count: Array.isArray(s.tiddlers) ? s.tiddlers.length : 0,
 	})).reverse();
-	host.wiki.addTiddler({
-		title: '$:/status/TiddlyPWAPluginSnapshots',
-		type: 'application/json',
-		text: JSON.stringify(summary),
-	});
+	const summaryText = JSON.stringify(summary);
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '') !== summaryText) {
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWAPluginSnapshots',
+			type: 'application/json',
+			text: summaryText,
+		});
+	}
 }

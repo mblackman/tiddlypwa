@@ -288,7 +288,22 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	}
 	host.logger.log('Titles to read: ', records.length + deletedRecords.length);
 	console.time('initial decrypt');
-	const decryptOne = async (record: Record<string, unknown>): Promise<Record<string, unknown> | null> => {
+	interface DecryptedInitialEntry {
+		tid: Record<string, unknown>;
+		tier: 'tier1-live' | 'tier2-boot' | 'none';
+		bootRecord?: {
+			title: string;
+			b64thash: string;
+			record: {
+				thash: ArrayBuffer | Uint8Array;
+				iv: Uint8Array | ArrayBuffer;
+				ct: ArrayBuffer | Uint8Array;
+				sbiv?: ArrayBuffer | Uint8Array;
+				sbct?: ArrayBuffer | Uint8Array;
+			};
+		};
+	}
+	const decryptOne = async (record: Record<string, unknown>): Promise<DecryptedInitialEntry | null> => {
 		const thash = record.thash as ArrayBuffer | Uint8Array;
 		const iv = record.iv as Uint8Array | ArrayBuffer;
 		const ct = record.ct as ArrayBuffer | Uint8Array;
@@ -309,6 +324,8 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 			host.registerTitleHash(tid.title, thashBuf, b64thash);
 		}
 		const hasSeparateBody = Boolean(record.hasBlob || (record.sbiv && record.sbct));
+		let resolvedSbiv: ArrayBuffer | Uint8Array | undefined;
+		let resolvedSbct: ArrayBuffer | Uint8Array | undefined;
 		if (hasSeparateBody) {
 			const lazyProbe = record.sbct
 				? record
@@ -333,6 +350,8 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 					}
 				}
 				if (sbiv && sbct) {
+					resolvedSbiv = sbiv;
+					resolvedSbct = sbct;
 					const decryptedBuf = await crypto.subtle.decrypt(
 						{ name: 'AES-GCM', iv: toBufferSource(sbiv) },
 						host.enckey(thash),
@@ -354,7 +373,21 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 				}
 			}
 		}
-		return tid;
+		const tier = classifyPluginTiddler(tid);
+		const tidTitle = typeof tid.title === 'string' ? tid.title : '';
+		const bootRecord = tier === 'tier2-boot' && tidTitle && (!hasSeparateBody || (resolvedSbiv && resolvedSbct))
+			? {
+				title: tidTitle,
+				b64thash,
+				record: {
+					thash,
+					iv,
+					ct,
+					...(resolvedSbiv && resolvedSbct ? { sbiv: resolvedSbiv, sbct: resolvedSbct } : {}),
+				},
+			}
+			: undefined;
+		return { tid, tier, bootRecord };
 	};
 	if (records.length > 0) {
 		host.modal?.setProgress?.(
@@ -364,11 +397,11 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	} else {
 		host.modal?.setProgress?.(100, 'Preparing workspace…');
 	}
-	const toAdd: Array<Record<string, unknown>> = [];
+	const toAdd: DecryptedInitialEntry[] = [];
 	if (records.length > 0) {
 		try {
-			const firstTid = await decryptOne(records[0]);
-			if (firstTid) toAdd.push(firstTid);
+			const firstEntry = await decryptOne(records[0]);
+			if (firstEntry) toAdd.push(firstEntry);
 			host.modal?.setProgress?.(Math.round(100 / records.length), 'Decrypting tiddlers…');
 		} catch (e) {
 			host.logger.log(
@@ -381,7 +414,7 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	}
 	if (records.length > 1) {
 		try {
-			const restTids = await processInChunks(records.slice(1), decryptOne, {
+			const restEntries = await processInChunks(records.slice(1), decryptOne, {
 				chunkSize: 32,
 				concurrency: 8,
 				yieldToEventLoop: true,
@@ -390,8 +423,8 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 					host.modal?.setProgress?.(pct, 'Decrypting tiddlers…');
 				},
 			});
-			for (const tid of restTids) {
-				if (tid) toAdd.push(tid);
+			for (const entry of restEntries) {
+				if (entry) toAdd.push(entry);
 			}
 		} catch (e) {
 			host.logger.log('Title decryption failed during chunked initialRead');
@@ -405,6 +438,7 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	const themHandlers = toAdd.length > 0 ? host.firstChange() : Promise.resolve();
 	const prebootGlobals = globalThis as unknown as {
 		__TIDDLYPWA_PREBOOT_LOADED_TITLES__?: string[];
+		__TIDDLYPWA_PREBOOT_REMOVED_BASE__?: string[];
 		__TIDDLYPWA_SAFE_MODE__?: boolean;
 	};
 	const prebootLoaded = new Set<string>(
@@ -413,15 +447,21 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 			: [],
 	);
 	const tier1LoadedTitles: string[] = [];
+	const liveBootRecords: Array<NonNullable<DecryptedInitialEntry['bootRecord']>> = [];
 	let hasUnloadedTier2 = false;
-	for (const tid of toAdd) {
+	for (const entry of toAdd) {
+		const { tid, tier, bootRecord } = entry;
 		$tw.syncer?.storeTiddler?.(tid);
-		const tier = classifyPluginTiddler(tid);
 		const tidTitle = typeof tid.title === 'string' ? tid.title : '';
 		if (tier === 'tier1-live' && tidTitle) {
 			tier1LoadedTitles.push(tidTitle);
-		} else if (tier === 'tier2-boot' && tidTitle && !prebootLoaded.has(tidTitle)) {
-			hasUnloadedTier2 = true;
+		} else if (tier === 'tier2-boot' && tidTitle) {
+			if (bootRecord) {
+				liveBootRecords.push(bootRecord);
+			}
+			if (!prebootLoaded.has(tidTitle)) {
+				hasUnloadedTier2 = true;
+			}
 		}
 	}
 	if (tier1LoadedTitles.length > 0) {
@@ -431,6 +471,30 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 			host.wiki.unpackPluginTiddlers?.();
 		} catch (e) {
 			console.warn('Failed to unpack Tier 1 live plugins during initialRead:', e);
+		}
+	}
+	let removedBaseOutOfSync = false;
+	let reconciledRemovedBase: string[] | null = null;
+	if (!prebootGlobals.__TIDDLYPWA_SAFE_MODE__ && typeof host.syncRemovedBaseToPluginsDb === 'function') {
+		const rawRemoved = host.wiki.getTiddlerText('$:/config/TiddlyPWA/RemovedBundledPlugins', '').trim();
+		const fromTiddler = rawRemoved
+			? Array.from(new Set(rawRemoved.split('\n').map((s) => s.trim()).filter(Boolean)))
+				.filter((t) => !PROTECTED_APP_PLUGIN_TITLES.has(t))
+				.sort()
+			: [];
+		const fromPreboot = Array.isArray(prebootGlobals.__TIDDLYPWA_PREBOOT_REMOVED_BASE__)
+			? Array.from(
+				new Set(
+					prebootGlobals.__TIDDLYPWA_PREBOOT_REMOVED_BASE__.filter((t) =>
+						typeof t === 'string' && !PROTECTED_APP_PLUGIN_TITLES.has(t)
+					),
+				),
+			).sort()
+			: [];
+		if (fromTiddler.length !== fromPreboot.length || fromTiddler.some((t, i) => t !== fromPreboot[i])) {
+			removedBaseOutOfSync = true;
+			reconciledRemovedBase = fromTiddler;
+			hasUnloadedTier2 = true;
 		}
 	}
 	if (preserveDrafts) {
@@ -462,12 +526,49 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	});
 	if (host.bootReleased) host.openStartupStory();
 	await themHandlers;
-	if (!hasUnloadedTier2 && !prebootGlobals.__TIDDLYPWA_SAFE_MODE__) {
-		host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'no' });
+	if (!prebootGlobals.__TIDDLYPWA_SAFE_MODE__) {
+		if (hasUnloadedTier2) {
+			host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+		} else {
+			host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'no' });
+		}
 	}
 	console.timeEnd('initial add');
+	let reconcilePromise: Promise<void> = Promise.resolve();
+	if (typeof host.reconcileBootPluginRecords === 'function') {
+		reconcilePromise = host.reconcileBootPluginRecords(liveBootRecords).then((reconcileResult) => {
+			if (reconcileResult.repairedTitles.length > 0 || reconcileResult.prunedCount > 0) {
+				host.logger.log(
+					'Reconciled boot plugin records:',
+					reconcileResult.repairedTitles.length,
+					'repaired,',
+					reconcileResult.prunedCount,
+					'pruned',
+				);
+				if (
+					!prebootGlobals.__TIDDLYPWA_SAFE_MODE__ &&
+					(reconcileResult.repairedTitles.length > 0 ||
+						(reconcileResult.prunedCount > 0 && prebootLoaded.size > 0))
+				) {
+					host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+					host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+				}
+			}
+		}).catch((e) => {
+			console.warn('Failed to reconcile boot plugin records during initialRead:', e);
+		});
+		host.trackIdbWrite(reconcilePromise);
+	}
 	host.ready = true;
 	host.releaseBoot();
+	if (removedBaseOutOfSync && reconciledRemovedBase !== null && typeof host.syncRemovedBaseToPluginsDb === 'function') {
+		host.trackIdbWrite(
+			host.syncRemovedBaseToPluginsDb(reconciledRemovedBase).catch((e) =>
+				console.warn('Failed to reconcile removed bundled plugins list:', e)
+			),
+		);
+	}
 	setTimeout(() => {
 		try {
 			const updateManifest = ($tw as unknown as { __update_tiddlypwa_manifest__?: () => void })
@@ -484,7 +585,7 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	host.scheduleNotificationRuleSync();
 	host.scheduleWatcherSync();
 	host.reflectPluginStatus().catch(() => {});
-	host.applyPendingPrebootRecovery().catch((e) => console.error(e));
+	reconcilePromise.then(() => host.applyPendingPrebootRecovery()).catch((e) => console.error(e));
 	host.backgroundSync();
 	return true;
 }
@@ -545,6 +646,7 @@ export function dropDb(host: PwaStorageHost): void {
 		host.db.close();
 		host.db = undefined;
 	}
+	host.cancelPendingPluginSnapshot?.();
 	host.broadcastTabEvent({ type: 'close-db' });
 	host.broadcastTabEvent({ type: 'vault-locked' });
 	host.stopRealtimeMonitor('disabled');
@@ -761,11 +863,20 @@ export function saveTiddler(
 	const pluginTier = classifyPluginTiddler(tiddler.fields);
 	const savePromise = host._saveTiddler(tiddler).then(async (savedRecord) => {
 		if (pluginTier === 'tier2-boot' && savedRecord && typeof savedRecord === 'object') {
-			await host.mirrorBootPluginRecord(savedRecord as Record<string, unknown>, title);
-			host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
-			host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
-			host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
-			await host.reflectPluginStatus();
+			await host.mirrorBootPluginRecord(savedRecord as Record<string, unknown>, title, { skipSnapshot: true });
+			if (host.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+			}
+			if (host.wiki.getTiddlerText('$:/status/TiddlyPWALocalPluginReloadPending', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+			}
+			if (typeof host.schedulePluginSnapshot === 'function') {
+				host.schedulePluginSnapshot(`Saved ${title}`, title);
+			} else {
+				await host.capturePluginSnapshot(`Saved ${title}`);
+				host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
+				await host.reflectPluginStatus();
+			}
 		} else if (title === '$:/config/TiddlyPWA/RemovedBundledPlugins') {
 			await host.syncRemovedBaseToPluginsDb();
 		}
@@ -1371,27 +1482,43 @@ export function deleteTiddler(
 			const nextRemoved = Array.from(new Set([...host.getRemovedBundledPluginTitles(), title]));
 			host.wiki.addTiddler({ title: '$:/config/TiddlyPWA/RemovedBundledPlugins', text: nextRemoved.join('\n') });
 			await host.syncRemovedBaseToPluginsDb(nextRemoved);
-			await host.capturePluginSnapshot(`Removed ${title}`);
-			host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
-			host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+			if (host.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+			}
+			if (host.wiki.getTiddlerText('$:/status/TiddlyPWALocalPluginReloadPending', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+			}
 			host.logger.alert(
 				`Removed bundled default <code>${
 					$tw.utils.htmlEncode(title)
 				}</code>. Reload to apply (you can restore it anytime from TiddlyPWA Settings > Plugins).`,
 			);
-			host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
-			await host.reflectPluginStatus();
+			if (typeof host.schedulePluginSnapshot === 'function') {
+				host.schedulePluginSnapshot(`Removed ${title}`, title);
+			} else {
+				await host.capturePluginSnapshot(`Removed ${title}`);
+				host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
+				await host.reflectPluginStatus();
+			}
 		} else if (
 			typeof title === 'string' &&
 			(title.startsWith('$:/plugins/') ||
 				title.startsWith('$:/config/Plugins/Disabled/') ||
 				title.startsWith('$:/config/WikiParserRules/'))
 		) {
-			await host.capturePluginSnapshot(`Deleted ${title}`);
-			host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
-			host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
-			host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
-			await host.reflectPluginStatus();
+			if (host.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+			}
+			if (host.wiki.getTiddlerText('$:/status/TiddlyPWALocalPluginReloadPending', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+			}
+			if (typeof host.schedulePluginSnapshot === 'function') {
+				host.schedulePluginSnapshot(`Deleted ${title}`, title);
+			} else {
+				await host.capturePluginSnapshot(`Deleted ${title}`);
+				host.broadcastTabEvent({ type: 'plugins-updated', titles: [title] });
+				await host.reflectPluginStatus();
+			}
 		}
 	});
 	host.trackIdbWrite(deletePromise);

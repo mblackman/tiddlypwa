@@ -2,8 +2,10 @@ import { join } from 'node:path';
 import { assert, assertEquals, assertNotEquals, assertStringIncludes, assertThrows } from '@std/assert';
 import { SQLiteDatastore } from '../server/sqlite.ts';
 import { decryptBackup } from './decrypt_backup.ts';
+import { encodeData } from '../src/client/shared/encoding.ts';
 import {
 	BENCH_PROFILES,
+	decodeFramedPayload,
 	formatJsonReport,
 	formatMarkdownReport,
 	parseCliArgs,
@@ -158,4 +160,46 @@ Deno.test('percentile computes p50 and p95 accurately', () => {
 	assertEquals(percentile(values, 50), 50);
 	assertEquals(percentile(values, 95), 95);
 	assertEquals(percentile([], 50), 0);
+});
+
+Deno.test('bench_scale decodeFramedPayload handles concurrent multi-chunk gzipped UTF-8 payloads', async () => {
+	const alphabet = Array.from('日日本語のベンチマークαβγ🚀✨🔧📦🧩🎨ÄÖÜéèêë');
+	const makePayload = (seed: number, len: number): string => {
+		let s = seed >>> 0;
+		let out = 'x'.repeat(seed % 4);
+		for (let i = 0; i < len; i++) {
+			s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+			out += alphabet[s % alphabet.length];
+		}
+		return out;
+	};
+	const payloads = Array.from({ length: 6 }, (_, i) => makePayload(i + 201, 14000));
+	const encoded = await Promise.all(payloads.map((p) => encodeData(p, false, 256)));
+
+	const origStream = Blob.prototype.stream;
+	Blob.prototype.stream = function () {
+		const bufPromise = this.arrayBuffer();
+		return new ReadableStream<Uint8Array<ArrayBuffer>>({
+			async start(controller) {
+				const buf = new Uint8Array(await bufPromise);
+				for (let off = 0; off < buf.byteLength; off += 4096) {
+					controller.enqueue(buf.slice(off, Math.min(off + 4096, buf.byteLength)));
+					await new Promise((r) => setTimeout(r, 0));
+				}
+				controller.close();
+			},
+		});
+	};
+	try {
+		const decoded = await Promise.all(encoded.map((buf) => decodeFramedPayload(buf)));
+		for (let i = 0; i < payloads.length; i++) {
+			const res = decoded[i];
+			assertEquals(res.isBinary, false);
+			if (!res.isBinary) {
+				assertEquals(res.text, payloads[i], `bench_scale payload ${i} corrupted during concurrent gzip decode`);
+			}
+		}
+	} finally {
+		Blob.prototype.stream = origStream;
+	}
 });

@@ -1321,6 +1321,7 @@ export async function lockVault(
 		if (!fromBroadcast) {
 			host.broadcastTabEvent({ type: 'vault-locked', reason });
 		}
+		host.cancelPendingPluginSnapshot?.();
 		if (host.basebits instanceof Uint8Array) {
 			host.basebits.fill(0);
 		}

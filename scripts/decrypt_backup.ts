@@ -224,6 +224,7 @@ export async function decodeFramedPayload(
 			throw new Error('Unsupported framed payload encoding: gzipped binary');
 		}
 		const copy = toExactUint8Array(body);
+		const decoder = new TextDecoder('utf-8');
 		const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
 		const reader = stream.getReader();
 		let str = '';
@@ -234,11 +235,12 @@ export async function decodeFramedPayload(
 				if (done) break;
 				totalBytes += value.byteLength;
 				if (totalBytes > MAX_DECOMPRESSED_BYTES) {
+					await reader.cancel().catch(() => {});
 					throw new Error('Compressed payload exceeds 128 MiB limit');
 				}
-				str += utfdec.decode(value, { stream: true });
+				str += decoder.decode(value, { stream: true });
 			}
-			str += utfdec.decode();
+			str += decoder.decode();
 		} finally {
 			reader.releaseLock();
 		}

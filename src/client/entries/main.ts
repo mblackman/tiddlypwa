@@ -202,6 +202,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		isRealtimeLeader = false;
 		realtimeState = '';
 		_isLockingVault = false;
+		private _isReloading = false;
 		storageInfoTimer: ReturnType<typeof setTimeout> | null = null;
 		syncTimer: ReturnType<typeof setTimeout> | null = null;
 		wakeTimer?: ReturnType<typeof setTimeout>;
@@ -376,6 +377,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				if (this.isReady()) this.syncAppBadge({ clearUnreadPush: true });
 			});
 			const cleanupOnUnload = () => {
+				this.cancelPendingPluginSnapshot();
 				flushPendingSync();
 				if (this.realtimePullTimer) clearTimeout(this.realtimePullTimer);
 				this.realtimePullTimer = null;
@@ -471,11 +473,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 					.catch((e) => this.logger.alert('Failed to delete the sync server!', e));
 			});
 			on('tiddlypwa-open-save-dialog', () => $tw.modal.display('$:/plugins/mblackman/tiddlypwa/sync-dialog', {}));
-			on('tiddlypwa-reload-plugins', async () => {
-				await this.drainPendingWrites();
-				suppressSyncerBeforeUnload($tw);
-				location.reload();
-			});
+			on('tiddlypwa-reload-plugins', () => this._reloadAfterFlush(60_000));
 			on('tiddlypwa-toggle-plugin-disabled', (evt) => {
 				const po = evt?.paramObject as Record<string, string> | undefined;
 				const targetTitle = po?.title || String(evt?.param || '');
@@ -502,10 +500,10 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				location.href = safeUrl.href;
 			});
 			on('tm-browser-refresh', () => {
-				location.reload();
+				void this._reloadAfterFlush(60_000);
 				return false;
 			});
-			on('tiddlypwa-browser-refresh', () => location.reload());
+			on('tiddlypwa-browser-refresh', () => this._reloadAfterFlush(60_000));
 			on('tiddlypwa-sync-cancel', () => this.syncAbort?.abort());
 			on('tiddlypwa-sync-all', () => this.sync(true));
 			on('tiddlypwa-sync', () => this.sync(false));
@@ -700,11 +698,30 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			return tracked;
 		}
 		async drainPendingWrites(): Promise<void> {
-			for (let pass = 0; pass < 3; pass++) {
+			for (let pass = 0; pass < 256; pass++) {
 				if (!this._pendingIdbWrites || this._pendingIdbWrites.size === 0) break;
 				await Promise.allSettled(Array.from(this._pendingIdbWrites));
 			}
 			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		private async _reloadAfterFlush(timeoutMs = 60_000): Promise<void> {
+			if (this._isReloading) return;
+			this._isReloading = true;
+			if (this.syncTimer) {
+				clearTimeout(this.syncTimer);
+				this.syncTimer = null;
+			}
+			try {
+				try {
+					await this.flushLocalWrites(timeoutMs);
+				} catch (e) {
+					console.warn('Failed to flush local writes before reload:', e);
+				}
+				suppressSyncerBeforeUnload($tw);
+				location.reload();
+			} finally {
+				this._isReloading = false;
+			}
 		}
 		getCaptureStore() {
 			const g = globalThis as unknown as { TiddlyPWACaptureStore?: ReturnType<PwaStorageHost['getCaptureStore']> };
@@ -1040,6 +1057,9 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		mirrorBootPluginRecord(record: Record<string, unknown>, title?: string, opts?: { skipSnapshot?: boolean }) {
 			return pluginLifecycle.mirrorBootPluginRecord(this, record, title, opts);
 		}
+		reconcileBootPluginRecords(liveBootRecords: pluginLifecycle.LiveBootRecordEntry[]) {
+			return pluginLifecycle.reconcileBootPluginRecords(this, liveBootRecords);
+		}
 		removeBootPluginRecordByThash(thash: ArrayBuffer | ArrayBufferView) {
 			return pluginLifecycle.removeBootPluginRecordByThash(this, thash);
 		}
@@ -1061,6 +1081,15 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		capturePluginSnapshot(reason: string) {
 			return pluginLifecycle.capturePluginSnapshot(this, reason);
 		}
+		schedulePluginSnapshot(reason: string, title?: string, opts?: { delayMs?: number; broadcast?: boolean }) {
+			return pluginLifecycle.schedulePluginSnapshot(this, reason, title, opts);
+		}
+		flushPendingPluginSnapshot() {
+			return pluginLifecycle.flushPendingPluginSnapshot(this);
+		}
+		cancelPendingPluginSnapshot() {
+			return pluginLifecycle.cancelPendingPluginSnapshot(this);
+		}
 		restoreRemovedBundledPlugin(title: string) {
 			return pluginLifecycle.restoreRemovedBundledPlugin(this, title);
 		}
@@ -1070,8 +1099,8 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		applyPendingPrebootRecovery() {
 			return pluginLifecycle.applyPendingPrebootRecovery(this);
 		}
-		reflectPluginStatus() {
-			return pluginLifecycle.reflectPluginStatus(this);
+		reflectPluginStatus(preloadedSnapshots?: pluginManager.PluginSnapshot[]) {
+			return pluginLifecycle.reflectPluginStatus(this, preloadedSnapshots);
 		}
 
 		// --- Push, Watchers, Captures, Tab Coord & SSE delegates ---
@@ -1305,7 +1334,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			);
 		}
 		backgroundSync(): void {
-			if (!navigator.onLine || !this.isReady()) return;
+			if (!navigator.onLine || !this.isReady() || this._isReloading) return;
 			if (this.syncTimer) clearTimeout(this.syncTimer);
 			this.syncTimer = setTimeout(() => {
 				this.syncTimer = null;

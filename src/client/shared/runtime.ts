@@ -559,7 +559,23 @@ export interface PwaStorageHost {
 	removeBootPluginRecordByThash(thash: ArrayBuffer | ArrayBufferView): Promise<void>;
 	getRemovedBundledPluginTitles(): string[];
 	syncRemovedBaseToPluginsDb(explicitList?: string[]): Promise<void>;
-	reflectPluginStatus(): Promise<void>;
+	schedulePluginSnapshot?(reason: string, title?: string, opts?: { delayMs?: number; broadcast?: boolean }): void;
+	flushPendingPluginSnapshot?(): Promise<void>;
+	cancelPendingPluginSnapshot?(): void;
+	reconcileBootPluginRecords?(
+		liveBootRecords: Array<{
+			title: string;
+			b64thash: string;
+			record: {
+				thash: ArrayBuffer | ArrayBufferView;
+				iv: ArrayBuffer | ArrayBufferView;
+				ct: ArrayBuffer | ArrayBufferView;
+				sbiv?: ArrayBuffer | ArrayBufferView;
+				sbct?: ArrayBuffer | ArrayBufferView;
+			};
+		}>,
+	): Promise<{ repairedTitles: string[]; prunedCount: number }>;
+	reflectPluginStatus(preloadedSnapshots?: unknown[]): Promise<void>;
 	applyPendingPrebootRecovery(): Promise<void>;
 
 	// PWA / Push / Watchers / Devices / Sync / Tabs

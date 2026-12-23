@@ -143,6 +143,9 @@ export async function decodeData(bin: BinaryInput): Promise<string | null> {
 	const buf = ArrayBuffer.isView(bin) ? bin.buffer : bin;
 	const byteOffset = ArrayBuffer.isView(bin) ? bin.byteOffset : 0;
 	const byteLength = bin.byteLength;
+	if (byteLength < 5) {
+		throw new Error('corrupt encoded payload');
+	}
 	const dw = new DataView(buf, byteOffset, byteLength);
 	const flags = dw.getUint8(0);
 	const isBin = flags & 1;
@@ -154,6 +157,7 @@ export async function decodeData(bin: BinaryInput): Promise<string | null> {
 	const body = new Uint8Array(buf, byteOffset + 5, bodylen);
 	if (isGzipped) {
 		if (isBin) throw new Error('unsupported encoding');
+		const decoder = new TextDecoder('utf-8');
 		let str = '';
 		let totalBytes = 0;
 		const rdr = new Blob([body as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -164,14 +168,15 @@ export async function decodeData(bin: BinaryInput): Promise<string | null> {
 				if (done) break;
 				totalBytes += value.byteLength;
 				if (totalBytes > MAX_DECOMPRESSED_BYTES) {
+					await reader.cancel().catch(() => {});
 					throw new Error('Compressed payload exceeds 128 MiB limit');
 				}
-				str += utfdec.decode(value, { stream: true });
+				str += decoder.decode(value, { stream: true });
 			}
+			str += decoder.decode();
 		} finally {
 			reader.releaseLock();
 		}
-		str += utfdec.decode();
 		return str;
 	}
 	return isBin ? b64enc(body) : utfdec.decode(body);
@@ -182,6 +187,9 @@ export function decodeDataToBytes(bin: BinaryInput): Promise<Uint8Array<ArrayBuf
 		const buf = ArrayBuffer.isView(bin) ? bin.buffer : bin;
 		const byteOffset = ArrayBuffer.isView(bin) ? bin.byteOffset : 0;
 		const byteLength = bin.byteLength;
+		if (byteLength < 5) {
+			throw new Error('corrupt binary encoding');
+		}
 		const dw = new DataView(buf, byteOffset, byteLength);
 		const flags = dw.getUint8(0);
 		const isGzipped = flags & (1 << 1);
