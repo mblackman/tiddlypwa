@@ -393,7 +393,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		expect(timestampedTitle).toMatch(/^Shared Note: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
 	});
 
-	test('mobile viewport (notebook-mobile 390x844) editing, sync status indicator, and offline behavior', async ({ browser, server }) => {
+	test('mobile viewport (390x844) editing, sync status indicator, and offline behavior', async ({ browser, server }) => {
 		const wiki = await server.createWiki('mobile-viewport');
 		const passphrase = 'mobile-viewport-passphrase-88!';
 
@@ -406,27 +406,8 @@ test.describe('PWA surfaces & auth flows', () => {
 			await waitForServiceWorkerControlled(page);
 			await waitForSyncIdle(page);
 
-			// Notebook mobile bottombar should be visible at 390x844
-			const bottombar = page.locator('.nc-bottombar');
-			await expect(bottombar).toBeVisible();
-
-			// Toggle sidebar open from mobile bottombar, then verify navigation auto-closes it
-			const menuToggle = bottombar.locator('.sidebar-toggle');
-			await expect(menuToggle).toBeVisible();
-			await menuToggle.click();
-			await expect(page.locator('.nc-sidebar')).toBeVisible();
-
-			// Clicking a tiddler link inside .nc-sidebar goes through $navigator -> th-navigating -> notebookSidebarNav.js closes .nc-sidebar
-			const openSectionBtn = page.locator('.nc-sidebar').getByRole('button', { name: 'Open', exact: true });
-			await expect(openSectionBtn).toBeVisible();
-			await openSectionBtn.click();
-			const gettingStartedLink = page.locator('.nc-sidebar').getByRole('link', { name: 'GettingStarted', exact: true });
-			await expect(gettingStartedLink).toBeVisible();
-			await gettingStartedLink.click();
-			await expect(page.locator('.nc-sidebar')).toBeHidden();
-
-			// Create and edit a new tiddler on mobile
-			const newTiddlerBtn = bottombar.getByRole('button', { name: 'new tiddler', exact: true });
+			// Standard TW5 page controls should be accessible at 390x844
+			const newTiddlerBtn = page.locator('.tc-page-controls button[aria-label="new tiddler"]').first();
 			await expect(newTiddlerBtn).toBeVisible();
 			await newTiddlerBtn.click();
 
@@ -458,7 +439,7 @@ test.describe('PWA surfaces & auth flows', () => {
 			);
 
 			// Check Sync Status dialog shows "Status: Up to date"
-			const syncStatusBtn = bottombar.locator('button[aria-label="Sync Status"]');
+			const syncStatusBtn = page.locator('.tc-page-controls button[aria-label="Sync Status"]').first();
 			await expect(syncStatusBtn).toBeVisible();
 			await expect(page.locator('body')).toHaveClass(/tiddlypwa-sync-state-synced/);
 			await syncStatusBtn.click();

@@ -1,7 +1,7 @@
 {
 	"tasks": {
 		"build:client": "deno run -A scripts/build_client.ts",
-		"build": "deno task build:client && TIDDLYWIKI_THEME_PATH=themes TIDDLYWIKI_PLUGIN_PATH=output/plugins deno run --allow-env --allow-read --allow-write=output npm:tiddlywiki@5.4.1 output/build-wiki --output output --build",
+		"build": "deno task build:client && TIDDLYWIKI_PLUGIN_PATH=output/plugins deno run --allow-env --allow-read --allow-write=output npm:tiddlywiki@5.4.1 output/build-wiki --output output --build",
 		"build:default-app": "deno run -A scripts/build_default_app.ts",
 		"build:all": "deno task build && deno task build:default-app",
 		"test": "deno task build:client && deno test -A server/ plugins/ scripts/",

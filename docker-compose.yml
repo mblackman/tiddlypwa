@@ -25,6 +25,7 @@ services:
       # Optional: MAX_SSE_PER_WIKI=16 (max concurrent SSE streams per wiki; default: 16)
       # Optional: MAX_SSE_TOTAL=512 (max concurrent SSE streams server-wide; default: 512)
       # Optional: SCHEDULER_INTERVAL_MS=30000 (push/watcher scheduler tick interval in ms; default: 30000)
+      # Optional: BASE_TEMPLATE_PATH=/data/base-wiki.html (base TiddlyWiki HTML/JSON template for new wikis)
       - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}
       - ADMIN_PASSWORD_SALT=${ADMIN_PASSWORD_SALT}
       - DB_PATH=/data/pwa.db

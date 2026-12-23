@@ -18,6 +18,7 @@ export interface ListenArgs {
 	socket?: string;
 	port?: string | number;
 	host?: string;
+	basetemplate?: string;
 }
 
 export async function listen(args: ListenArgs) {
@@ -82,6 +83,20 @@ export async function listen(args: ListenArgs) {
 	});
 	await app.ensureVapidKeys();
 	await app.loadDefaultApp(envvar('DEFAULT_APP_DIR') || 'server/default_app');
+	const baseTemplatePath = (args.basetemplate ?? envvar('BASE_TEMPLATE_PATH'))?.trim();
+	if (baseTemplatePath) {
+		try {
+			await app.loadEnvBaseTemplate(baseTemplatePath);
+			console.log(
+				`Loaded environment base template from ${baseTemplatePath} (${
+					app.envBaseTemplate?.tiddler_count ?? 0
+				} tiddlers, ${app.envBaseTemplate?.plugin_count ?? 0} plugins)`,
+			);
+		} catch (err) {
+			console.error(`Error: Failed to load BASE_TEMPLATE_PATH (${baseTemplatePath}):`, err);
+			Deno.exit(1);
+		}
+	}
 	const schedulerIntervalMs = Number(args.schedulerinterval ?? envvar('SCHEDULER_INTERVAL_MS') ?? 30_000);
 	const scheduler = startSchedulerLoop(app, schedulerIntervalMs);
 

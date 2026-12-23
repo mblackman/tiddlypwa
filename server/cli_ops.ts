@@ -89,6 +89,7 @@ const WIKI_CHILD_TABLES = [
 	'scheduled_notifications',
 	'wiki_devices',
 	'shared_tiddlers',
+	'wiki_pending_seeds',
 ] as const;
 
 function parentDirOf(filePath: string): string | null {

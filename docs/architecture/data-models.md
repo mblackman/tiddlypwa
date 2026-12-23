@@ -228,7 +228,7 @@ CREATE INDEX idx_scheduled_notif_trigger ON scheduled_notifications (trigger_at)
 > **Built-in Default App Serving**:
 > `GET /:halftoken/app.html` and `GET /:halftoken/sw.js` always serve pre-compressed default assets bundled in `server/default_app/`. User plugins, themes, and modules remain encrypted client-side in `tiddlypwa-plugins:<scope>`.
 
-### 2.3 Schema Migration History (`v1 -> v10`)
+### 2.3 Schema Migration History (`v1 -> v14`)
 
 - **v1 -> v2**: Purged dangling tiddlers, transitioned `tiddlers` from single-column `thash PRIMARY KEY` to composite `PRIMARY KEY (token, thash)`, added `idx_tiddlers_token_mtime (token, mtime)`, and enforced cascading foreign keys.
 - **v2 -> v3**: Added `wikis.watcher_pubkey`, `server_config`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, `scheduled_notifications`, and `idx_scheduled_notif_trigger`.
@@ -239,6 +239,10 @@ CREATE INDEX idx_scheduled_notif_trigger ON scheduled_notifications (trigger_at)
 - **v7 -> v8**: Added temporary `wiki_plugins` table for Stage A plugin storage.
 - **v8 -> v9**: Added `wiki_plugins.rev` column for Stage A OCC.
 - **v9 -> v10**: Dropped retired `files_cleanup` trigger and `wiki_plugins`, `wikifiles`, and `files` tables; added `wikis.next_seq`, `wikis.min_retained_seq`, `tiddlers.server_seq`, and `idx_tiddlers_token_seq (token, server_seq)` (backfilled in `(mtime, thash)` order) to power Sync v2 monotonic sequence pagination and `baseSeq` OCC.
+- **v10 -> v11**: Added `wikis.vault_admin_key`, redesigned `wiki_devices` for ECDSA P-256 PoP public keys, and added `pairing_sessions`.
+- **v11 -> v12**: Added `admin_passkeys` table for passwordless WebAuthn admin sign-in.
+- **v12 -> v13**: Added `wikis.reauth_required` column for strict post-`reauth` enrollment enforcement.
+- **v13 -> v14**: Added `wiki_templates` (admin-managed base TiddlyWiki template library) and `wiki_pending_seeds` (immutable per-wiki seed snapshots purged on first unlock).
 
 ---
 

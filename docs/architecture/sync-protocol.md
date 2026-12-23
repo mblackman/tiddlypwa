@@ -111,13 +111,15 @@ _(Legacy `op: "sync"`, `op: "uploadplugins"`, `op: "uploadapp"`, `op: "monitor_t
 
 ---
 
-### 3.3 Retired Legacy App & Plugin Upload Endpoints (`uploadplugins` / `uploadapp`)
+### 3.3 Base Wiki Template Seeding (`get_wiki_seed` / `consume_wiki_seed`)
 
-Server-side `op: "uploadplugins"` and `op: "uploadapp"` have been retired (`400 EPROTO`). User plugins are stored encrypted client-side in `tiddlypwa-plugins:<scope>` and loaded at pre-boot by `src/client/entries/preboot.ts`, while `app.html` and `sw.js` are served from the pre-compressed `server/default_app/` bundle.
+Server-side `op: "uploadplugins"` and `op: "uploadapp"` have been retired (`400 EPROTO`). User plugins are stored encrypted client-side in `tiddlypwa-plugins:<scope>` and loaded at pre-boot by `src/client/entries/preboot.ts`, while `app.html` and `sw.js` are served from the clean empty TW5 `server/default_app/` bundle.
+
+When a new wiki is created with a base template (selected from the Admin Console template library or configured via `BASE_TEMPLATE_PATH`), its sanitized seed snapshot is stored in `wiki_pending_seeds` and advertised via `bootstrap.json` (`hasPendingSeed: true`) only while `state === "fresh"`. On first unlock, the browser fetches the seed via authenticated PoP RPC `op: "get_wiki_seed"`, encrypts and stores all starter tiddlers and plugins locally, and purges the server-side pending seed via `op: "consume_wiki_seed"`.
 
 ---
 
-### 3.4 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `admin_pairing_ticket`)
+### 3.4 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `admin_pairing_ticket`, `admin_template_*`)
 
 Administrative operations require `atoken`, which is verified inside a zero-permission Deno Worker (`server/argon_worker.ts`) against `ADMIN_PASSWORD_HASH` and `ADMIN_PASSWORD_SALT`.
 

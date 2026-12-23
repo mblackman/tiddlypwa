@@ -20,7 +20,6 @@ const REQUIRED_ARTIFACTS = [
 const SOURCE_PATHS = [
 	'src',
 	'plugins',
-	'themes',
 	'tiddlers',
 	'tiddlywiki.info',
 	'scripts/build_client.ts',

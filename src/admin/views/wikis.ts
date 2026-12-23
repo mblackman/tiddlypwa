@@ -4,6 +4,7 @@ import type { AdminWikiSummary, WikiFilterMode } from '../types.ts';
 import { clearModalStatuses, confirmAction, setupSortableTable, showToast } from '../ui.ts';
 import { copyText, createTimeEl, el, formatBytes, formatDate, maskToken, wikiLaunchUrl } from '../utils.ts';
 import { WikiInspector } from './inspector.ts';
+import type { TemplateOption } from './templates.ts';
 
 export class WikisView {
 	#api: AdminApiClient;
@@ -13,6 +14,17 @@ export class WikisView {
 	#revealedTokens = new Set<string>();
 	#inspector: WikiInspector;
 	#reapplySort: () => void = () => {};
+	#templateOptions: { defaultId: string; options: TemplateOption[] } = {
+		defaultId: 'empty',
+		options: [
+			{
+				id: 'empty',
+				label: 'Default Empty (TiddlyWiki 5) - Instance Default',
+				hint: 'Starts with a clean, unopinionated TiddlyWiki 5 empty wiki (vanilla/snowwhite themes + TiddlyPWA).',
+				isDefault: true,
+			},
+		],
+	};
 
 	constructor(api: AdminApiClient) {
 		this.#api = api;
@@ -25,6 +37,31 @@ export class WikisView {
 			},
 		});
 		this.#wireEvents();
+	}
+
+	setTemplateOptions(next: { defaultId: string; options: TemplateOption[] }): void {
+		this.#templateOptions = next;
+		this.#populateCreateTemplateSelect();
+	}
+
+	#populateCreateTemplateSelect(): void {
+		const select = document.getElementById('create-template') as HTMLSelectElement | null;
+		const hint = document.getElementById('create-template-hint');
+		if (!select) return;
+		const prevVal = select.value;
+		select.replaceChildren();
+		for (const opt of this.#templateOptions.options) {
+			const optionEl = document.createElement('option');
+			optionEl.value = opt.id;
+			optionEl.textContent = opt.label;
+			select.append(optionEl);
+		}
+		const targetVal = this.#templateOptions.options.some((o) => o.id === prevVal)
+			? prevVal
+			: this.#templateOptions.defaultId;
+		select.value = targetVal;
+		const activeOpt = this.#templateOptions.options.find((o) => o.id === select.value);
+		if (hint && activeOpt) hint.textContent = activeOpt.hint;
 	}
 
 	#wireEvents(): void {
@@ -56,12 +93,27 @@ export class WikisView {
 		const createDialog = document.getElementById('create-dialog') as HTMLDialogElement | null;
 		const createForm = document.getElementById('createform') as HTMLFormElement | null;
 		const newNoteInput = document.getElementById('newnote') as HTMLInputElement | null;
+		const templateSelect = document.getElementById('create-template') as HTMLSelectElement | null;
+		const templateHint = document.getElementById('create-template-hint');
 		const openTabCheck = document.getElementById('create-open-tab') as HTMLInputElement | null;
+
+		this.#populateCreateTemplateSelect();
+
+		templateSelect?.addEventListener('change', () => {
+			const activeOpt = this.#templateOptions.options.find((o) => o.id === templateSelect.value);
+			if (templateHint && activeOpt) templateHint.textContent = activeOpt.hint;
+		});
 
 		createBtn?.addEventListener('click', () => {
 			if (!createDialog) return;
 			clearModalStatuses();
 			if (newNoteInput) newNoteInput.value = '';
+			this.#populateCreateTemplateSelect();
+			if (templateSelect) {
+				templateSelect.value = this.#templateOptions.defaultId;
+				const activeOpt = this.#templateOptions.options.find((o) => o.id === templateSelect.value);
+				if (templateHint && activeOpt) templateHint.textContent = activeOpt.hint;
+			}
 			createDialog.showModal();
 			newNoteInput?.focus();
 		});
@@ -69,11 +121,15 @@ export class WikisView {
 		createForm?.addEventListener('submit', async (e) => {
 			e.preventDefault();
 			const note = newNoteInput?.value ?? '';
+			const templateId = templateSelect?.value || undefined;
 			const shouldOpen = openTabCheck ? openTabCheck.checked : true;
 			const submitBtn = createForm.querySelector<HTMLButtonElement>('button[type="submit"]');
 			if (submitBtn) submitBtn.disabled = true;
 			try {
-				const res = await this.#api.rpc<{ token?: string }>('create', { note });
+				const res = await this.#api.rpc<{ token?: string }>('create', {
+					note,
+					...(templateId ? { templateId } : {}),
+				});
 				if (res?.token) {
 					createDialog?.close();
 					showToast('New wiki created.', 'ok');
@@ -257,6 +313,11 @@ export class WikisView {
 			badges.append(el('span', { className: 'badge badge-neutral' }, ['v1']));
 		} else {
 			badges.append(el('span', { className: 'badge badge-neutral' }, ['Fresh']));
+		}
+		if (w.pendingSeed) {
+			badges.append(
+				el('span', { className: 'badge badge-info' }, [`Seed: ${w.pendingSeed.templateName || 'Template'}`]),
+			);
 		}
 
 		const noteBtn = el('button', {

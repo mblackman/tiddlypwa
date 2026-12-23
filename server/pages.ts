@@ -107,6 +107,7 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 
 							<nav class="primary-nav" aria-label="Primary">
 								<button type="button" class="nav-btn" data-nav="wikis" aria-current="page">Wikis</button>
+								<button type="button" class="nav-btn" data-nav="templates">Templates</button>
 								<button type="button" class="nav-btn" data-nav="security">Security &amp; Passkeys</button>
 								<button type="button" class="nav-btn" data-nav="server">Server &amp; Maintenance</button>
 							</nav>
@@ -184,6 +185,40 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 								</div>
 								<div id="wikis-empty" class="empty-state" hidden>
 									<p>No wikis match the current filter.</p>
+								</div>
+							</div>
+						</section>
+
+						<section id="view-templates" class="view-section" aria-labelledby="templates-heading" hidden>
+							<div class="view-header">
+								<div>
+									<h1 id="templates-heading" tabindex="-1">Wiki Templates</h1>
+									<p
+										class="muted">Manage base TiddlyWiki files used to initialize new wikis. New instances start with standard empty TiddlyWiki 5.</p>
+								</div>
+								<div class="view-header-actions">
+									<button id="templates-upload-btn" type="button" class="btn btn-primary">Upload Template</button>
+								</div>
+							</div>
+
+							<div id="template-default-banner" class="card template-default-banner"></div>
+
+							<div class="card table-card">
+								<div tabindex="0" role="region" aria-labelledby="templates-table-caption" class="table-wrapper">
+									<table id="templates-table" class="data-table">
+										<caption id="templates-table-caption"
+											class="visually-hidden">Available base TiddlyWiki templates</caption>
+										<thead>
+											<tr>
+												<th scope="col">Template</th>
+												<th scope="col">Contents</th>
+												<th scope="col">Size</th>
+												<th scope="col">Updated</th>
+												<th scope="col">Actions</th>
+											</tr>
+										</thead>
+										<tbody id="templaterows"></tbody>
+									</table>
 								</div>
 							</div>
 						</section>
@@ -326,8 +361,15 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 						<div class="field">
 							<label for="newnote">Wiki note (optional)</label>
 							<span id="newnote-hint" class="field-hint">A human-readable label visible only in this admin panel.</span>
-							<input id="newnote" type="text" autocomplete="off" maxlength="1024" aria-describedby="newnote-hint"
+							<input id="newnote" name="note" type="text" autocomplete="off" maxlength="1024"
+								aria-describedby="newnote-hint"
 								placeholder="e.g. Personal Notes" autofocus>
+						</div>
+						<div class="field">
+							<label for="create-template">Base template</label>
+							<select id="create-template" name="templateId" aria-describedby="create-template-hint"></select>
+							<span id="create-template-hint"
+								class="field-hint">Choose which starter tiddlers and plugins this new wiki begins with.</span>
 						</div>
 						<label class="checkbox-row">
 							<input id="create-open-tab" type="checkbox" checked>
@@ -338,6 +380,55 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 							<button type="submit" class="btn btn-primary">Create Wiki</button>
 						</div>
 					</form>
+				</dialog>
+
+				<dialog id="template-upload-dialog" class="modal-dialog" closedby="any" aria-labelledby="template-upload-title">
+					<div class="modal-header">
+						<h1 id="template-upload-title">Upload Base TiddlyWiki Template</h1>
+						<button type="button" class="icon-btn" data-dialog-close aria-label="Close dialog">&times;</button>
+					</div>
+					<form id="template-upload-form" class="modal-body">
+						<p id="template-upload-status" class="status-banner modal-status" role="status" aria-live="polite" hidden></p>
+						<input id="template-upload-id" type="hidden" name="templateId" value="">
+						<div class="field">
+							<label
+								for="template-upload-file">Base TiddlyWiki file (.html or .json) <span aria-hidden="true">*</span></label>
+							<span id="template-upload-file-hint"
+								class="field-hint">Upload an unencrypted single-file TiddlyWiki 5 HTML or exported JSON bundle. Core and TiddlyPWA runtime plugins are stripped automatically so wikis stay upgradeable.</span>
+							<input id="template-upload-file" name="file" type="file" accept=".html,.htm,.json,text/html,application/json"
+								aria-describedby="template-upload-file-hint" required>
+						</div>
+						<div class="field">
+							<label for="template-upload-name">Template name <span aria-hidden="true">*</span></label>
+							<input id="template-upload-name" name="name" type="text" autocomplete="off" maxlength="120" required
+								placeholder="e.g. Personal Starter">
+						</div>
+						<div class="field">
+							<label for="template-upload-desc">Description (optional)</label>
+							<input id="template-upload-desc" name="description" type="text" autocomplete="off" maxlength="512"
+								placeholder="Short note about the plugins or theme included">
+						</div>
+						<label class="checkbox-row">
+							<input id="template-upload-default" name="setDefault" type="checkbox">
+							<span>Set as default template for newly created wikis</span>
+						</label>
+						<div class="modal-footer">
+							<button type="button" class="btn btn-secondary" data-dialog-close>Cancel</button>
+							<button id="template-upload-submit" type="submit" class="btn btn-primary">Save Template</button>
+						</div>
+					</form>
+				</dialog>
+
+				<dialog id="template-inspect-dialog" class="modal-dialog modal-wide" closedby="any"
+					aria-labelledby="template-inspect-title">
+					<div class="modal-header">
+						<h1 id="template-inspect-title">Template Details</h1>
+						<button type="button" class="icon-btn" data-dialog-close aria-label="Close dialog">&times;</button>
+					</div>
+					<div id="template-inspect-body" class="modal-body"></div>
+					<div class="modal-footer template-inspect-footer">
+						<button type="button" class="btn btn-secondary" data-dialog-close>Done</button>
+					</div>
 				</dialog>
 
 				<dialog id="ticketbox" class="modal-dialog modal-wide" closedby="any" aria-labelledby="ticketboxtitle">

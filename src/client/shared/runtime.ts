@@ -180,7 +180,7 @@ export interface Tw5RuntimeWiki extends Tw5Wiki {
 	addEventListener(type: string, listener: (changes: Record<string, unknown>) => void): void;
 	removeEventListener?(type: string, listener: (changes: Record<string, unknown>) => void): void;
 	readPluginInfo?(titles: string[]): void;
-	registerPluginTiddlers?(pluginType: string, titles: string[]): void;
+	registerPluginTiddlers?(pluginType: string | null, titles?: string[]): void;
 	unpackPluginTiddlers?(): void;
 	renderTiddler?(outputType: string, title: string): string;
 	renderText?(outputType: string, textType: string, text: string, options?: Record<string, unknown>): string;

@@ -273,6 +273,12 @@ export class WikiInspector {
 							]),
 						],
 						['Sync Endpoint', el('code', { className: 'mono' }, [endpointUrl(location.origin, this.#api.basePath)])],
+						...(summary.pendingSeed
+							? [[
+								'Pending Base Seed',
+								`${summary.pendingSeed.templateName} (${summary.pendingSeed.tiddlerCount} tiddlers, ${summary.pendingSeed.pluginCount} plugins)`,
+							] as [string, string]]
+							: []),
 					]),
 				]),
 				el('section', { className: 'subcard' }, [

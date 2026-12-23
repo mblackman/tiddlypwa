@@ -12,6 +12,11 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	EEXIST: 'Requested item no longer exists or is already registered.',
 	EBUSY: 'Another operation is currently in progress. Please retry in a moment.',
 	EPROTO: 'Invalid request parameters.',
+	ETEMPLATEENCRYPTED:
+		'Encrypted TiddlyWiki HTML cannot be used as a template. Remove the single-file password and re-export.',
+	ETEMPLATEINVALID: 'Unrecognized or corrupt TiddlyWiki HTML/JSON file.',
+	ETEMPLATETOOLARGE: 'Template file exceeds the maximum allowed size (32 MiB upload / 25 MiB extracted).',
+	ETEMPLATEEMPTY: 'Uploaded template file is empty or contains no tiddlers.',
 };
 
 export interface AdminAuthState {
@@ -42,6 +47,10 @@ export class AdminApiClient {
 
 	get backupUrl(): string {
 		return `${this.basePath}/api/admin/backup`;
+	}
+
+	get templatesUrl(): string {
+		return `${this.basePath}/api/admin/templates`;
 	}
 
 	clearAuth(): void {
@@ -158,5 +167,44 @@ export class AdminApiClient {
 		const match = disp.match(/filename="([^"]+)"/);
 		const filename = match?.[1] || 'tiddlypwa-backup.db';
 		return { blob, filename, sha256, sizeBytes: blob.size };
+	}
+
+	async uploadTemplate<T = Record<string, unknown>>(formData: FormData): Promise<T | null> {
+		const headers: Record<string, string> = {};
+		if (this.auth.bearerToken) {
+			headers['Authorization'] = `Bearer ${this.auth.bearerToken}`;
+		} else {
+			formData.set('atoken', this.auth.adminToken ?? '');
+		}
+
+		let resp: Response;
+		try {
+			resp = await fetch(this.templatesUrl, {
+				method: 'POST',
+				headers,
+				body: formData,
+			});
+		} catch (_e) {
+			this.onError?.('Network error uploading template.');
+			return null;
+		}
+
+		if (!resp.ok) {
+			const errPayload = await resp.json().catch(() => null) as { error?: string; message?: string } | null;
+			const errCode = typeof errPayload?.error === 'string' ? errPayload.error : null;
+			const msg = (typeof errPayload?.message === 'string' && errPayload.message) ||
+				(errCode && KNOWN_ERRORS[errCode]) ||
+				errCode ||
+				`Upload failed with status ${resp.status}.`;
+			if (resp.status === 401 && this.auth.bearerToken) {
+				this.clearAuth();
+				this.onSessionExpired?.('Admin session expired. Sign in again.');
+				return null;
+			}
+			this.onError?.(msg);
+			return null;
+		}
+
+		return (await resp.json()) as T;
 	}
 }

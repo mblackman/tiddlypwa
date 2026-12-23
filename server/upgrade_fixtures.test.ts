@@ -138,7 +138,7 @@ const FIXTURES: FixtureSpec[] = [
 ];
 
 for (const spec of FIXTURES) {
-	Deno.test(`Historical SQLite upgrade fixture ${spec.tag} (v${spec.sourceUserVersion} -> v13)`, async () => {
+	Deno.test(`Historical SQLite upgrade fixture ${spec.tag} (v${spec.sourceUserVersion} -> v14)`, async () => {
 		const tmpDir = await Deno.makeTempDir({ prefix: `tiddlypwa-fixture-${spec.tag}-` });
 		const dbPath = `${tmpDir}/${spec.tag}.sqlite`;
 		const fixtureUrl = new URL(`./fixtures/upgrades/${spec.file}`, import.meta.url);
@@ -158,7 +158,7 @@ for (const spec of FIXTURES) {
 		const ds = new SQLiteDatastore(dbPath);
 		const app = new TiddlyPWASyncApp(ds, ADMIN_SALT, ADMIN_HASH);
 		try {
-			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 13);
+			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 14);
 
 			// Integrity & FK checks must be completely clean
 			assertEquals(ds.query<[string]>('PRAGMA integrity_check'), [['ok']]);
@@ -392,7 +392,7 @@ for (const spec of FIXTURES) {
 		// 4. Re-open upgraded DB to verify migration idempotency
 		const reopened = new SQLiteDatastore(dbPath);
 		try {
-			assertEquals(reopened.query<[number]>('PRAGMA user_version')[0][0], 13);
+			assertEquals(reopened.query<[number]>('PRAGMA user_version')[0][0], 14);
 			assertEquals(reopened.query<[string]>('PRAGMA integrity_check'), [['ok']]);
 			assertEquals(reopened.query('PRAGMA foreign_key_check'), []);
 			assertExists(reopened.getTiddler(TOKEN_A, makeBytes(0x99, 32)));

@@ -49,6 +49,63 @@ export type WikiAdminSummary = WikiSummary & {
 	pendingPatchCount: number;
 	scheduledNotifCount: number;
 	activeShareCount: number;
+	pendingSeed?: PendingWikiSeedMeta | null;
+};
+
+export type WikiTemplateRow = {
+	template_id: string;
+	name: string;
+	description: string;
+	source_filename: string;
+	sha256: string;
+	seed_br: Uint8Array;
+	raw_size: number;
+	tiddler_count: number;
+	plugin_count: number;
+	theme_count: number;
+	summary_json: string;
+	created_at: number;
+	updated_at: number;
+};
+
+export type WikiTemplateSummary = {
+	templateId: string;
+	name: string;
+	description: string;
+	sourceFilename: string;
+	sha256: string;
+	rawSize: number;
+	compressedSize: number;
+	tiddlerCount: number;
+	pluginCount: number;
+	themeCount: number;
+	summaryJson: string;
+	createdAt: number;
+	updatedAt: number;
+};
+
+export type PendingWikiSeedRow = {
+	token: string;
+	template_id: string | null;
+	template_name: string;
+	sha256: string;
+	seed_br: Uint8Array;
+	raw_size: number;
+	tiddler_count: number;
+	plugin_count: number;
+	theme_count: number;
+	created_at: number;
+};
+
+export type PendingWikiSeedMeta = {
+	templateId: string | null;
+	templateName: string;
+	sha256: string;
+	rawSize: number;
+	tiddlerCount: number;
+	pluginCount: number;
+	themeCount: number;
+	createdAt: number;
 };
 
 export type AdminDeviceInfo = {
@@ -271,6 +328,7 @@ export interface Datastore {
 	transaction(f: () => void): void;
 	getServerConfig(key: string): string | undefined;
 	setServerConfig(key: string, value: string): void;
+	deleteServerConfig(key: string): boolean;
 	getWiki(token: string): Wiki | undefined;
 	getWikiByPrefix(halftoken: string): Wiki | undefined;
 	listWikis(): Array<WikiSummary>;
@@ -403,4 +461,13 @@ export interface Datastore {
 	createOnlineBackupFile(tmpPath: string): Promise<void>;
 	getLegacyWikiPlugins(token: string): LegacyWikiPluginsRow | undefined;
 	deleteLegacyWikiPlugins(token: string): boolean;
+	listWikiTemplates(): Array<WikiTemplateSummary>;
+	getWikiTemplate(templateId: string): WikiTemplateRow | undefined;
+	upsertWikiTemplate(row: WikiTemplateRow, maxTemplates?: number): { ok: boolean; reason?: 'limit' };
+	updateWikiTemplateMeta(templateId: string, patch: { name: string; description: string }, updatedAt: number): boolean;
+	deleteWikiTemplate(templateId: string): boolean;
+	setPendingWikiSeed(seed: PendingWikiSeedRow): void;
+	getPendingWikiSeed(token: string): PendingWikiSeedRow | undefined;
+	getPendingWikiSeedMeta(token: string): PendingWikiSeedMeta | undefined;
+	consumePendingWikiSeed(token: string, expectedSha256?: string): boolean;
 }

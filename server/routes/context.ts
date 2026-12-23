@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
-import type { Datastore, Wiki } from '../data.d.ts';
+import type { Datastore, Wiki, WikiTemplateRow } from '../data.d.ts';
 import {
 	computeBodySha256B64Url,
 	type DeviceProofClaims,
@@ -51,6 +51,8 @@ export interface ServerContext {
 	readonly jtiReplayCache: JtiReplayCache;
 	readonly defaultAppFiles: Map<string, DefaultAppFile>;
 	defaultAppVersion: string;
+	envBaseTemplate: WikiTemplateRow | null;
+	resolveDefaultTemplateId(): string;
 	readonly pushFetchFn?: typeof fetch;
 	readonly watcherFetchFn?: typeof fetch;
 	readonly resolveDnsFn?: DnsResolverFn;

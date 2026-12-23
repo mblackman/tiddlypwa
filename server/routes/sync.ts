@@ -2,6 +2,7 @@ import { brotliDecompressSync } from 'node:zlib';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Tiddler } from '../data.d.ts';
+import { decompressTemplateSeed } from '../template_parser.ts';
 import {
 	constantTimeEqual,
 	extractOrigin,
@@ -619,4 +620,56 @@ export async function handleClearLegacyPlugins(
 	if (!auth.ok) return auth.response;
 	const cleared = ctx.db.deleteLegacyWikiPlugins(auth.token);
 	return Response.json({ ok: true, cleared }, { headers: ctx.corsHeaders(), status: 200 });
+}
+
+export async function handleGetWikiSeed(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	if (auth.wiki.reauth_required === 1) {
+		return Response.json(
+			{ hasSeed: false, tiddlers: [] },
+			{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		);
+	}
+	const seed = ctx.db.getPendingWikiSeed(auth.token);
+	if (!seed) {
+		return Response.json(
+			{ hasSeed: false, tiddlers: [] },
+			{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		);
+	}
+	try {
+		const tiddlers = decompressTemplateSeed(seed.seed_br);
+		return Response.json(
+			{
+				hasSeed: true,
+				templateId: seed.template_id,
+				templateName: seed.template_name,
+				sha256: seed.sha256,
+				tiddlers,
+			},
+			{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		);
+	} catch (_e) {
+		return Response.json({ error: 'EINTERNAL' }, { headers: ctx.corsHeaders(), status: 500 });
+	}
+}
+
+export async function handleConsumeWikiSeed(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	const sha256 = typeof data.sha256 === 'string' && data.sha256.length <= 128 ? data.sha256 : undefined;
+	const consumed = ctx.db.consumePendingWikiSeed(auth.token, sha256);
+	return Response.json(
+		{ ok: true, consumed },
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
 }

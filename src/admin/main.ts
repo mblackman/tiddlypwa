@@ -4,6 +4,7 @@ import type { AdminNavView } from './types.ts';
 import { showToast, wireDialogHelpers } from './ui.ts';
 import { SecurityView } from './views/security.ts';
 import { ServerView } from './views/server.ts';
+import { TemplatesView } from './views/templates.ts';
 import { WikisView } from './views/wikis.ts';
 import { authenticateWithPasskey, isWebAuthnBlocked } from './webauthn.ts';
 
@@ -24,6 +25,9 @@ function bootAdminApp(): void {
 	let currentView: AdminNavView = 'wikis';
 
 	const wikisView = new WikisView(api);
+	const templatesView = new TemplatesView(api, () => {
+		wikisView.setTemplateOptions(templatesView.getOptions());
+	});
 	const serverView = new ServerView(api);
 	const securityView = new SecurityView(api, () => {
 		showLoggedOut('All passkey sessions revoked. Sign in again.', 'ok');
@@ -59,6 +63,7 @@ function bootAdminApp(): void {
 		currentView = view;
 		const sections: Record<AdminNavView, string> = {
 			wikis: 'view-wikis',
+			templates: 'view-templates',
 			security: 'view-security',
 			server: 'view-server',
 		};
@@ -75,6 +80,7 @@ function bootAdminApp(): void {
 		}
 		const titles: Record<AdminNavView, string> = {
 			wikis: 'Wikis | TiddlyPWA Admin',
+			templates: 'Wiki Templates | TiddlyPWA Admin',
 			security: 'Security & Passkeys | TiddlyPWA Admin',
 			server: 'Server & Maintenance | TiddlyPWA Admin',
 		};
@@ -82,6 +88,7 @@ function bootAdminApp(): void {
 
 		if (!skipRefresh) {
 			if (view === 'wikis') void wikisView.refresh();
+			else if (view === 'templates') void templatesView.refresh();
 			else if (view === 'security') void securityView.refresh();
 			else if (view === 'server') void serverView.refresh();
 		}
@@ -118,6 +125,7 @@ function bootAdminApp(): void {
 		if (appShell) appShell.hidden = false;
 		setLoginStatus('');
 		setActiveView('wikis', true);
+		void templatesView.refresh();
 	};
 
 	api.onSessionExpired = (msg) => {
@@ -190,7 +198,8 @@ function bootAdminApp(): void {
 	refreshBtn?.addEventListener('click', async () => {
 		refreshBtn.disabled = true;
 		try {
-			if (currentView === 'wikis') await wikisView.refresh();
+			if (currentView === 'wikis') await Promise.all([wikisView.refresh(), templatesView.refresh()]);
+			else if (currentView === 'templates') await templatesView.refresh();
 			else if (currentView === 'security') await securityView.refresh();
 			else if (currentView === 'server') await serverView.refresh();
 		} finally {

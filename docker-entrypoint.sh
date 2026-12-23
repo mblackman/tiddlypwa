@@ -10,6 +10,10 @@ run_sync_server() {
 		READ_DIRS="${READ_DIRS},${SOCK_DIR}"
 		WRITE_DIRS="${WRITE_DIRS},${SOCK_DIR}"
 	fi
+	if [ -n "${BASE_TEMPLATE_PATH:-}" ]; then
+		TPL_DIR=$(dirname "${BASE_TEMPLATE_PATH}")
+		READ_DIRS="${READ_DIRS},${TPL_DIR}"
+	fi
 	exec deno run --unstable-worker-options --allow-net --allow-env --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
 }
 

@@ -1471,6 +1471,62 @@
 		color: var(--text-primary);
 	}
 
+	.template-default-banner {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 1rem 1.25rem;
+	}
+
+	.template-default-title {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		margin-block: 0.25rem;
+		font-size: 1rem;
+	}
+
+	.template-item-list {
+		margin: 0;
+		padding-inline-start: 1.25rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		max-block-size: 14rem;
+		overflow-y: auto;
+		font-size: 0.85rem;
+	}
+
+	.template-inspect-footer {
+		padding: 0 1.25rem 1.15rem;
+	}
+
+	.btn-text-danger {
+		color: var(--danger);
+	}
+
+	.field select,
+	.field input[type="file"] {
+		width: 100%;
+		min-block-size: 2.5rem;
+		padding: 0.5rem 0.7rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-strong);
+		background: var(--bg-surface);
+		color: var(--text-primary);
+		font-size: max(0.95rem, 1em);
+	}
+
+	.field select:focus-visible,
+	.field input[type="file"]:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+		border-color: var(--accent);
+	}
+
 	@media (prefers-reduced-motion: reduce) {
 		.toast, .btn, .icon-btn, .nav-btn, .pill-btn, .seg-btn {
 			transition: none;

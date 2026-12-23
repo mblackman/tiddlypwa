@@ -15,6 +15,8 @@ import {
 	LegacyWikiPluginsRow,
 	PairingSessionRow,
 	PendingWatcherPatchRow,
+	PendingWikiSeedMeta,
+	PendingWikiSeedRow,
 	PushSubscriptionRow,
 	ScheduledNotificationRow,
 	SharedTiddlerMeta,
@@ -27,6 +29,8 @@ import {
 	WikiAdminSummary,
 	WikiDeviceRow,
 	WikiSummary,
+	WikiTemplateRow,
+	WikiTemplateSummary,
 } from './data.d.ts';
 
 const sql = String.raw; // For tools/editors
@@ -76,6 +80,7 @@ const ADMIN_GC_CHILD_TABLES = [
 	'wiki_devices',
 	'shared_tiddlers',
 	'pairing_sessions',
+	'wiki_pending_seeds',
 ] as const;
 
 function parseEnvelopeMetadata(
@@ -792,6 +797,45 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		const verAfterV13 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV13 < 14) {
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				CREATE TABLE IF NOT EXISTS wiki_templates (
+					template_id TEXT PRIMARY KEY NOT NULL,
+					name TEXT NOT NULL,
+					description TEXT NOT NULL DEFAULT '',
+					source_filename TEXT NOT NULL DEFAULT '',
+					sha256 TEXT NOT NULL,
+					seed_br BLOB NOT NULL,
+					raw_size INTEGER NOT NULL,
+					tiddler_count INTEGER NOT NULL DEFAULT 0,
+					plugin_count INTEGER NOT NULL DEFAULT 0,
+					theme_count INTEGER NOT NULL DEFAULT 0,
+					summary_json TEXT NOT NULL DEFAULT '{}',
+					created_at INTEGER NOT NULL,
+					updated_at INTEGER NOT NULL
+				) STRICT;
+				CREATE TABLE IF NOT EXISTS wiki_pending_seeds (
+					token TEXT PRIMARY KEY NOT NULL,
+					template_id TEXT,
+					template_name TEXT NOT NULL DEFAULT '',
+					sha256 TEXT NOT NULL,
+					seed_br BLOB NOT NULL,
+					raw_size INTEGER NOT NULL,
+					tiddler_count INTEGER NOT NULL DEFAULT 0,
+					plugin_count INTEGER NOT NULL DEFAULT 0,
+					theme_count INTEGER NOT NULL DEFAULT 0,
+					created_at INTEGER NOT NULL,
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+				PRAGMA user_version = 14;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -804,6 +848,11 @@ export class SQLiteDatastore implements Datastore {
 			sql`INSERT INTO server_config (key, value) VALUES (:key, :value) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
 			{ key, value },
 		);
+	}
+
+	deleteServerConfig(key: string): boolean {
+		this.query(sql`DELETE FROM server_config WHERE key = :key`, { key });
+		return this.#changes > 0;
 	}
 
 	getWiki(token: string): Wiki | undefined {
@@ -872,6 +921,14 @@ export class SQLiteDatastore implements Datastore {
 			pendingPatchCount: number;
 			scheduledNotifCount: number;
 			activeShareCount: number;
+			seedTemplateId: string | null;
+			seedTemplateName: string | null;
+			seedSha256: string | null;
+			seedRawSize: number | null;
+			seedTiddlerCount: number | null;
+			seedPluginCount: number | null;
+			seedThemeCount: number | null;
+			seedCreatedAt: number | null;
 		}>(
 			sql`
 				SELECT
@@ -900,8 +957,17 @@ export class SQLiteDatastore implements Datastore {
 					COALESCE((SELECT COUNT(*) FROM watcher_modules WHERE token = w.token AND last_error IS NOT NULL AND last_error != ''), 0) AS watcherErrorCount,
 					COALESCE((SELECT COUNT(*) FROM pending_watcher_patches WHERE token = w.token), 0) AS pendingPatchCount,
 					COALESCE((SELECT COUNT(*) FROM scheduled_notifications WHERE token = w.token), 0) AS scheduledNotifCount,
-					COALESCE((SELECT COUNT(*) FROM shared_tiddlers WHERE token = w.token AND revoked_at IS NULL AND expires_at > :nowMs), 0) AS activeShareCount
+					COALESCE((SELECT COUNT(*) FROM shared_tiddlers WHERE token = w.token AND revoked_at IS NULL AND expires_at > :nowMs), 0) AS activeShareCount,
+					s.template_id AS seedTemplateId,
+					s.template_name AS seedTemplateName,
+					s.sha256 AS seedSha256,
+					s.raw_size AS seedRawSize,
+					s.tiddler_count AS seedTiddlerCount,
+					s.plugin_count AS seedPluginCount,
+					s.theme_count AS seedThemeCount,
+					s.created_at AS seedCreatedAt
 				FROM wikis w
+				LEFT JOIN wiki_pending_seeds s ON s.token = w.token
 				${whereClause}
 				ORDER BY COALESCE(w.last_mtime, 0) DESC, w.token ASC
 			`,
@@ -910,6 +976,18 @@ export class SQLiteDatastore implements Datastore {
 
 		return rows.map((r) => {
 			const envMeta = parseEnvelopeMetadata(r.key_envelope, r.salt);
+			const pendingSeed: PendingWikiSeedMeta | null = r.seedSha256
+				? {
+					templateId: r.seedTemplateId ?? null,
+					templateName: r.seedTemplateName ?? '',
+					sha256: r.seedSha256,
+					rawSize: Number(r.seedRawSize ?? 0),
+					tiddlerCount: Number(r.seedTiddlerCount ?? 0),
+					pluginCount: Number(r.seedPluginCount ?? 0),
+					themeCount: Number(r.seedThemeCount ?? 0),
+					createdAt: Number(r.seedCreatedAt ?? 0),
+				}
+				: null;
 			return {
 				token: r.token,
 				hasAuthcode: Boolean(r.hasAuthcode),
@@ -937,6 +1015,7 @@ export class SQLiteDatastore implements Datastore {
 				pendingPatchCount: Number(r.pendingPatchCount ?? 0),
 				scheduledNotifCount: Number(r.scheduledNotifCount ?? 0),
 				activeShareCount: Number(r.activeShareCount ?? 0),
+				pendingSeed,
 			};
 		});
 	}
@@ -2430,6 +2509,235 @@ export class SQLiteDatastore implements Datastore {
 	deleteLegacyWikiPlugins(token: string): boolean {
 		if (!this.#hasWikiPluginsTable()) return false;
 		this.query(sql`DELETE FROM wiki_plugins WHERE token = :token`, { token });
+		return this.#changes > 0;
+	}
+
+	listWikiTemplates(): Array<WikiTemplateSummary> {
+		const rows = this.queryEntries<{
+			template_id: string;
+			name: string;
+			description: string;
+			source_filename: string;
+			sha256: string;
+			raw_size: number;
+			compressed_size: number;
+			tiddler_count: number;
+			plugin_count: number;
+			theme_count: number;
+			summary_json: string;
+			created_at: number;
+			updated_at: number;
+		}>(sql`
+			SELECT
+				template_id,
+				name,
+				description,
+				source_filename,
+				sha256,
+				raw_size,
+				length(seed_br) AS compressed_size,
+				tiddler_count,
+				plugin_count,
+				theme_count,
+				summary_json,
+				created_at,
+				updated_at
+			FROM wiki_templates
+			ORDER BY updated_at DESC, name ASC
+		`);
+		return rows.map((r) => ({
+			templateId: r.template_id,
+			name: r.name,
+			description: r.description,
+			sourceFilename: r.source_filename,
+			sha256: r.sha256,
+			rawSize: Number(r.raw_size ?? 0),
+			compressedSize: Number(r.compressed_size ?? 0),
+			tiddlerCount: Number(r.tiddler_count ?? 0),
+			pluginCount: Number(r.plugin_count ?? 0),
+			themeCount: Number(r.theme_count ?? 0),
+			summaryJson: r.summary_json || '{}',
+			createdAt: Number(r.created_at ?? 0),
+			updatedAt: Number(r.updated_at ?? 0),
+		}));
+	}
+
+	getWikiTemplate(templateId: string): WikiTemplateRow | undefined {
+		const rows = this.queryEntries<WikiTemplateRow>(
+			sql`
+				SELECT
+					template_id, name, description, source_filename, sha256, seed_br,
+					raw_size, tiddler_count, plugin_count, theme_count, summary_json,
+					created_at, updated_at
+				FROM wiki_templates
+				WHERE template_id = :templateId
+			`,
+			{ templateId },
+		);
+		if (rows.length === 0) return undefined;
+		const row = rows[0];
+		return {
+			...row,
+			seed_br: row.seed_br instanceof Uint8Array ? row.seed_br : new Uint8Array(row.seed_br),
+		};
+	}
+
+	upsertWikiTemplate(row: WikiTemplateRow, maxTemplates = 64): { ok: boolean; reason?: 'limit' } {
+		let ok = true;
+		let reason: 'limit' | undefined;
+		this.transaction(() => {
+			const existing = this.query<[string]>(
+				sql`SELECT template_id FROM wiki_templates WHERE template_id = :templateId`,
+				{ templateId: row.template_id },
+			);
+			if (existing.length === 0) {
+				const count = this.query<[number]>(sql`SELECT COUNT(*) FROM wiki_templates`)[0]?.[0] ?? 0;
+				if (count >= maxTemplates) {
+					ok = false;
+					reason = 'limit';
+					return;
+				}
+			}
+			this.query(
+				sql`
+					INSERT INTO wiki_templates (
+						template_id, name, description, source_filename, sha256, seed_br,
+						raw_size, tiddler_count, plugin_count, theme_count, summary_json,
+						created_at, updated_at
+					)
+					VALUES (
+						:template_id, :name, :description, :source_filename, :sha256, :seed_br,
+						:raw_size, :tiddler_count, :plugin_count, :theme_count, :summary_json,
+						:created_at, :updated_at
+					)
+					ON CONFLICT (template_id) DO UPDATE SET
+						name = excluded.name,
+						description = excluded.description,
+						source_filename = excluded.source_filename,
+						sha256 = excluded.sha256,
+						seed_br = excluded.seed_br,
+						raw_size = excluded.raw_size,
+						tiddler_count = excluded.tiddler_count,
+						plugin_count = excluded.plugin_count,
+						theme_count = excluded.theme_count,
+						summary_json = excluded.summary_json,
+						updated_at = excluded.updated_at
+				`,
+				row,
+			);
+		});
+		return ok ? { ok: true } : { ok: false, reason };
+	}
+
+	updateWikiTemplateMeta(
+		templateId: string,
+		patch: { name: string; description: string },
+		updatedAt: number,
+	): boolean {
+		this.query(
+			sql`
+				UPDATE wiki_templates
+				SET name = :name, description = :description, updated_at = :updatedAt
+				WHERE template_id = :templateId
+			`,
+			{ templateId, name: patch.name, description: patch.description, updatedAt },
+		);
+		return this.#changes > 0;
+	}
+
+	deleteWikiTemplate(templateId: string): boolean {
+		this.query(sql`DELETE FROM wiki_templates WHERE template_id = :templateId`, { templateId });
+		return this.#changes > 0;
+	}
+
+	setPendingWikiSeed(seed: PendingWikiSeedRow): void {
+		this.query(
+			sql`
+				INSERT INTO wiki_pending_seeds (
+					token, template_id, template_name, sha256, seed_br,
+					raw_size, tiddler_count, plugin_count, theme_count, created_at
+				)
+				VALUES (
+					:token, :template_id, :template_name, :sha256, :seed_br,
+					:raw_size, :tiddler_count, :plugin_count, :theme_count, :created_at
+				)
+				ON CONFLICT (token) DO UPDATE SET
+					template_id = excluded.template_id,
+					template_name = excluded.template_name,
+					sha256 = excluded.sha256,
+					seed_br = excluded.seed_br,
+					raw_size = excluded.raw_size,
+					tiddler_count = excluded.tiddler_count,
+					plugin_count = excluded.plugin_count,
+					theme_count = excluded.theme_count,
+					created_at = excluded.created_at
+			`,
+			seed,
+		);
+	}
+
+	getPendingWikiSeed(token: string): PendingWikiSeedRow | undefined {
+		const rows = this.queryEntries<PendingWikiSeedRow>(
+			sql`
+				SELECT
+					token, template_id, template_name, sha256, seed_br,
+					raw_size, tiddler_count, plugin_count, theme_count, created_at
+				FROM wiki_pending_seeds
+				WHERE token = :token
+			`,
+			{ token },
+		);
+		if (rows.length === 0) return undefined;
+		const row = rows[0];
+		return {
+			...row,
+			seed_br: row.seed_br instanceof Uint8Array ? row.seed_br : new Uint8Array(row.seed_br),
+		};
+	}
+
+	getPendingWikiSeedMeta(token: string): PendingWikiSeedMeta | undefined {
+		const rows = this.queryEntries<{
+			template_id: string | null;
+			template_name: string;
+			sha256: string;
+			raw_size: number;
+			tiddler_count: number;
+			plugin_count: number;
+			theme_count: number;
+			created_at: number;
+		}>(
+			sql`
+				SELECT
+					template_id, template_name, sha256,
+					raw_size, tiddler_count, plugin_count, theme_count, created_at
+				FROM wiki_pending_seeds
+				WHERE token = :token
+			`,
+			{ token },
+		);
+		if (rows.length === 0) return undefined;
+		const r = rows[0];
+		return {
+			templateId: r.template_id ?? null,
+			templateName: r.template_name,
+			sha256: r.sha256,
+			rawSize: Number(r.raw_size ?? 0),
+			tiddlerCount: Number(r.tiddler_count ?? 0),
+			pluginCount: Number(r.plugin_count ?? 0),
+			themeCount: Number(r.theme_count ?? 0),
+			createdAt: Number(r.created_at ?? 0),
+		};
+	}
+
+	consumePendingWikiSeed(token: string, expectedSha256?: string): boolean {
+		if (expectedSha256) {
+			this.query(
+				sql`DELETE FROM wiki_pending_seeds WHERE token = :token AND sha256 = :expectedSha256`,
+				{ token, expectedSha256 },
+			);
+		} else {
+			this.query(sql`DELETE FROM wiki_pending_seeds WHERE token = :token`, { token });
+		}
 		return this.#changes > 0;
 	}
 }

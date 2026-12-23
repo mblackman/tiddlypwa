@@ -5,7 +5,6 @@ WORKDIR /build
 COPY deno.json deno.lock ./
 COPY src/ ./src/
 COPY plugin[s]/ ./plugins/
-COPY theme[s]/ ./themes/
 COPY tiddler[s]/ ./tiddlers/
 COPY tiddlywiki.info ./
 COPY server/ ./server/

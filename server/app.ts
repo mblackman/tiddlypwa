@@ -1,6 +1,12 @@
 import { decodeBase64Url } from '@std/encoding/base64url';
 import { AdminSessionStore, AdminWebAuthnManager } from './admin_webauthn.ts';
-import type { Datastore, Wiki } from './data.d.ts';
+import type { Datastore, Wiki, WikiTemplateRow } from './data.d.ts';
+import {
+	EMPTY_TEMPLATE_ID,
+	ENV_DEFAULT_TEMPLATE_ID,
+	parseBaseWikiTemplate,
+	sanitizeTemplateFilename,
+} from './template_parser.ts';
 import {
 	attachRequestProofMeta,
 	type DeviceProofClaims,
@@ -32,12 +38,20 @@ import {
 	handleHealthz,
 	handleHomePage,
 } from './routes/app_files.ts';
-import { ADMIN_OPS, AdminAuthGuard, handleAdminBackup, handleAdminRpc } from './routes/admin.ts';
+import {
+	ADMIN_OPS,
+	AdminAuthGuard,
+	handleAdminBackup,
+	handleAdminRpc,
+	handleAdminTemplateUpload,
+} from './routes/admin.ts';
 import {
 	handleClearLegacyPlugins,
+	handleConsumeWikiSeed,
 	handleGetKeyEnvelope,
 	handleGetLegacyPlugins,
 	handleGetTiddlers,
+	handleGetWikiSeed,
 	handleSyncPull,
 	handleSyncPush,
 	handleUpdateKeyEnvelope,
@@ -76,6 +90,7 @@ const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 't
 const PAT_HEALTHZ = new URLPattern({ pathname: '/healthz' });
 const PAT_EVENTS = new URLPattern({ pathname: '/api/events' });
 const PAT_ADMIN_BACKUP = new URLPattern({ pathname: '/api/admin/backup' });
+const PAT_ADMIN_TEMPLATES = new URLPattern({ pathname: '/api/admin/templates' });
 const PAT_ADMIN_ASSET = new URLPattern({ pathname: '/admin/:asset' });
 const PAT_APP_SCOPE = new URLPattern({ pathname: '/:halftoken/' });
 const PAT_APP_FILE = new URLPattern({ pathname: '/:halftoken/:filename' });
@@ -95,6 +110,8 @@ const RPC_HANDLERS: Record<string, RpcHandler> = {
 	get_tiddlers: (ctx, data, headers) => handleGetTiddlers(ctx, data, headers),
 	get_legacy_plugins: (ctx, data, headers) => handleGetLegacyPlugins(ctx, data, headers),
 	clear_legacy_plugins: (ctx, data, headers) => handleClearLegacyPlugins(ctx, data, headers),
+	get_wiki_seed: (ctx, data, headers) => handleGetWikiSeed(ctx, data, headers),
+	consume_wiki_seed: (ctx, data, headers) => handleConsumeWikiSeed(ctx, data, headers),
 	verify_auth: (ctx, data, headers) => handleVerifyAuth(ctx, data, headers),
 	get_key_envelope: (ctx, data, headers) => handleGetKeyEnvelope(ctx, data, headers),
 	update_key_envelope: (ctx, data, headers) => handleUpdateKeyEnvelope(ctx, data, headers),
@@ -136,6 +153,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 	shareRoutes: ReturnType<typeof createShareRouteHandlers>;
 	defaultAppFiles: Map<string, DefaultAppFile> = new Map();
 	defaultAppVersion = '5.4.1';
+	envBaseTemplate: WikiTemplateRow | null = null;
 	vapidKeys?: VapidKeys;
 	pushFetchFn?: typeof fetch;
 	watcherFetchFn?: typeof fetch;
@@ -240,6 +258,44 @@ export class TiddlyPWASyncApp implements ServerContext {
 				}
 			}
 		}
+	}
+
+	async loadEnvBaseTemplate(filePath: string): Promise<void> {
+		const rawBytes = await Deno.readFile(filePath);
+		const filename = sanitizeTemplateFilename(filePath);
+		const parsed = await parseBaseWikiTemplate(rawBytes, filename);
+		const now = Date.now();
+		this.envBaseTemplate = {
+			template_id: ENV_DEFAULT_TEMPLATE_ID,
+			name: `Environment Base (${filename})`,
+			description: 'Configured via BASE_TEMPLATE_PATH',
+			source_filename: parsed.sourceFilename,
+			sha256: parsed.sha256,
+			seed_br: parsed.seedBr,
+			raw_size: parsed.rawSize,
+			tiddler_count: parsed.tiddlerCount,
+			plugin_count: parsed.pluginCount,
+			theme_count: parsed.themeCount,
+			summary_json: parsed.summaryJson,
+			created_at: now,
+			updated_at: now,
+		};
+	}
+
+	resolveDefaultTemplateId(): string {
+		const configured = this.db.getServerConfig('default_template_id')?.trim();
+		if (configured === EMPTY_TEMPLATE_ID) {
+			return EMPTY_TEMPLATE_ID;
+		}
+		if (configured === ENV_DEFAULT_TEMPLATE_ID) {
+			return this.envBaseTemplate ? ENV_DEFAULT_TEMPLATE_ID : EMPTY_TEMPLATE_ID;
+		}
+		if (configured) {
+			if (this.db.getWikiTemplate(configured)) {
+				return configured;
+			}
+		}
+		return this.envBaseTemplate ? ENV_DEFAULT_TEMPLATE_ID : EMPTY_TEMPLATE_ID;
 	}
 
 	isAdminVerifySaturated(): boolean {
@@ -511,6 +567,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 			if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
 				return await handleAdminBackup(this, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+			}
+
+			if (PAT_ADMIN_TEMPLATES.test(effectiveReq.url)) {
+				return await handleAdminTemplateUpload(this, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
 			}
 
 			const adminAssetMatch = PAT_ADMIN_ASSET.exec(effectiveReq.url);

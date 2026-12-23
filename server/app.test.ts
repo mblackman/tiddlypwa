@@ -237,9 +237,9 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 	// Run migration
 	ds.migrate();
 
-	// Verify user_version is now 13
+	// Verify user_version is now 14
 	const ver = ds.query('PRAGMA user_version')[0][0] as number;
-	assertEquals(ver, 13);
+	assertEquals(ver, 14);
 
 	// Verify migrated row exists
 	const rows = ds.tiddlersChangedSinceSeq('wiki1', 0, Number.MAX_SAFE_INTEGER, 100);
@@ -1269,7 +1269,7 @@ Deno.test('Admin Console RPCs: note edit, wiki detail ZK redaction, device/share
 		// Server status, verify, maintenance, GC
 		const status = await (await rpc({ op: 'admin_server_status' })).json();
 		assertEquals(typeof status.uptimeMs, 'number');
-		assertEquals(status.db.schemaVersion, 13);
+		assertEquals(status.db.schemaVersion, 14);
 
 		const verify = await (await rpc({ op: 'admin_db_verify' })).json();
 		assertEquals(verify.ok, true);

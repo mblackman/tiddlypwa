@@ -6,6 +6,7 @@
  */
 
 import { migrateLegacyServerPlugins } from '../plugins/plugin-lifecycle.ts';
+import { applyPendingWikiSeed } from '../plugins/template-seeder.ts';
 import {
 	type CompletedPairingResult,
 	extractHalftokenFromPathname,
@@ -516,6 +517,7 @@ export async function runGetStatus(
 	if (!host.enckeys) {
 		let bootstrapEndpoint: { url?: string; token?: string } | undefined;
 		let serverState: string | null = null;
+		let hasPendingSeed = false;
 		let envelopeUpdatedFromBootstrap = false;
 		const [weAreScrewed, missingWarning] = host.missingFeaturesWarning();
 		const seemsLikeDocs = $tw.wiki.getTiddlersWithTag('TiddlyPWA Docs').length > 0;
@@ -541,15 +543,32 @@ export async function runGetStatus(
 					signal: giveUp.signal,
 					cache: 'no-store',
 				});
-				const { state, endpoint, salt, keyEnvelope, keyEnvelopeVersion, pairingRequired } = (await resp.json()) as {
+				const {
+					state,
+					endpoint,
+					salt,
+					keyEnvelope,
+					keyEnvelopeVersion,
+					pairingRequired,
+					hasPendingSeed: serverHasPendingSeed,
+					pendingSeedMeta,
+				} = (await resp.json()) as {
 					state?: string;
 					endpoint?: string;
 					salt?: string;
 					keyEnvelope?: KeyEnvelopeV2;
 					keyEnvelopeVersion?: number;
 					pairingRequired?: boolean;
+					hasPendingSeed?: boolean;
+					pendingSeedMeta?: {
+						templateName?: string;
+						tiddlerCount?: number;
+						pluginCount?: number;
+						themeCount?: number;
+					} | null;
 				};
 				serverState = state || null;
+				hasPendingSeed = Boolean(serverHasPendingSeed);
 				if (
 					(endpoint && typeof endpoint !== 'string') || (state && typeof state !== 'string') ||
 					(salt && typeof salt !== 'string')
@@ -595,8 +614,32 @@ export async function runGetStatus(
 					askToken = false;
 					host.modal?.setFresh();
 				} else if (state === 'fresh') {
+					let seedNoteHtml = '';
+					if (hasPendingSeed && pendingSeedMeta?.templateName) {
+						const parts: string[] = [];
+						if (typeof pendingSeedMeta.tiddlerCount === 'number') {
+							parts.push(
+								`${pendingSeedMeta.tiddlerCount} ${pendingSeedMeta.tiddlerCount === 1 ? 'tiddler' : 'tiddlers'}`,
+							);
+						}
+						if (typeof pendingSeedMeta.pluginCount === 'number' && pendingSeedMeta.pluginCount > 0) {
+							parts.push(
+								`${pendingSeedMeta.pluginCount} ${pendingSeedMeta.pluginCount === 1 ? 'plugin' : 'plugins'}`,
+							);
+						}
+						if (typeof pendingSeedMeta.themeCount === 'number' && pendingSeedMeta.themeCount > 0) {
+							parts.push(
+								`${pendingSeedMeta.themeCount} ${pendingSeedMeta.themeCount === 1 ? 'theme' : 'themes'}`,
+							);
+						}
+						const summaryStr = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+						seedNoteHtml = `<p class="tiddlypwa-seed-note">Base template: <strong>${
+							$tw.utils.htmlEncode(pendingSeedMeta.templateName)
+						}</strong>${$tw.utils.htmlEncode(summaryStr)}.</p>`;
+					}
 					host.modal?.setBody(`
 						<p>Choose a strong password to end-to-end encrypt this wiki before syncing to <code>${safeEndpointHtml}</code>.</p>
+						${seedNoteHtml}
 					`);
 					host.modal?.setFresh();
 				} else if (state === 'existing') {
@@ -1462,12 +1505,16 @@ export async function runGetStatus(
 			host.broadcastTabEvent({ type: 'session-updated', remembered: false, biometric: false });
 		}
 		if (bootstrapEndpoint?.url && bootstrapEndpoint?.token) {
-			await host.putPrimarySyncServer({
+			const primaryServer = {
 				url: bootstrapEndpoint.url,
 				token: bootstrapEndpoint.token,
 				lastSeq: 0,
 				lastSync: new Date(0),
-			});
+			};
+			await host.putPrimarySyncServer(primaryServer);
+			if (freshDb && serverState === 'fresh' && hasPendingSeed) {
+				await applyPendingWikiSeed(host, primaryServer);
+			}
 			host.backgroundSync();
 		}
 		afterUnlock(host, freshDb, { upgradedLegacyV1 });

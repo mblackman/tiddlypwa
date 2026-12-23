@@ -6,10 +6,24 @@ import {
 	parseTransports,
 	resolveWebAuthnContext,
 } from '../admin_webauthn.ts';
+import type { WikiTemplateRow, WikiTemplateSummary } from '../data.d.ts';
 import { runDailyTombstoneMaintenance } from '../scheduler.ts';
 import { SHARE_ID_RE } from '../share_routes.ts';
+import {
+	EMPTY_TEMPLATE_ID,
+	ENV_DEFAULT_TEMPLATE_ID,
+	MAX_TEMPLATE_DESC_LEN,
+	MAX_TEMPLATE_NAME_LEN,
+	MAX_TEMPLATE_UPLOAD_BYTES,
+	MAX_TEMPLATES_PER_SERVER,
+	parseBaseWikiTemplate,
+	TemplateParseError,
+	type WikiTemplateSummaryDetails,
+} from '../template_parser.ts';
 import { createZeroPermissionWorker } from '../worker_sandbox.ts';
 import { BodyTooLargeError, DEVICE_ID_RE, lookupWiki, readJsonBounded, type ServerContext, utfenc } from './context.ts';
+
+const TEMPLATE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const ADMIN_RATE_LIMIT_MAX = 5;
 const ADMIN_GLOBAL_RATE_LIMIT_MAX = 30;
@@ -47,7 +61,118 @@ export const ADMIN_OPS = new Set([
 	'admin_passkey_delete',
 	'admin_logout',
 	'admin_logout_all',
+	'admin_template_list',
+	'admin_template_set_default',
+	'admin_template_update',
+	'admin_template_delete',
 ]);
+
+function parseTemplateSummaryJson(raw: string): WikiTemplateSummaryDetails {
+	try {
+		const parsed = JSON.parse(raw) as Partial<WikiTemplateSummaryDetails>;
+		return {
+			plugins: Array.isArray(parsed.plugins) ? parsed.plugins : [],
+			themes: Array.isArray(parsed.themes) ? parsed.themes : [],
+			languages: Array.isArray(parsed.languages) ? parsed.languages : [],
+			sampleTitles: Array.isArray(parsed.sampleTitles) ? parsed.sampleTitles : [],
+			strippedCount: typeof parsed.strippedCount === 'number' ? parsed.strippedCount : 0,
+			sourceFormat: parsed.sourceFormat === 'json' ? 'json' : 'html',
+			...(typeof parsed.sourceTwVersion === 'string' && parsed.sourceTwVersion.trim()
+				? { sourceTwVersion: parsed.sourceTwVersion.trim().slice(0, 32) }
+				: {}),
+		};
+	} catch (_e) {
+		return {
+			plugins: [],
+			themes: [],
+			languages: [],
+			sampleTitles: [],
+			strippedCount: 0,
+			sourceFormat: 'html',
+		};
+	}
+}
+
+function serializeTemplateSummary(item: WikiTemplateSummary, source: 'db' | 'env') {
+	return {
+		templateId: item.templateId,
+		name: item.name,
+		description: item.description,
+		sourceFilename: item.sourceFilename,
+		sha256: item.sha256,
+		rawSize: item.rawSize,
+		compressedSize: item.compressedSize,
+		tiddlerCount: item.tiddlerCount,
+		pluginCount: item.pluginCount,
+		themeCount: item.themeCount,
+		summary: parseTemplateSummaryJson(item.summaryJson),
+		createdAt: item.createdAt,
+		updatedAt: item.updatedAt,
+		source,
+	};
+}
+
+function envTemplateToSummary(row: WikiTemplateRow) {
+	return serializeTemplateSummary(
+		{
+			templateId: row.template_id,
+			name: row.name,
+			description: row.description,
+			sourceFilename: row.source_filename,
+			sha256: row.sha256,
+			rawSize: row.raw_size,
+			compressedSize: row.seed_br.byteLength,
+			tiddlerCount: row.tiddler_count,
+			pluginCount: row.plugin_count,
+			themeCount: row.theme_count,
+			summaryJson: row.summary_json,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+		},
+		'env',
+	);
+}
+
+function resolveTemplateRow(ctx: ServerContext, templateId: string): WikiTemplateRow | null {
+	if (templateId === EMPTY_TEMPLATE_ID) return null;
+	if (templateId === ENV_DEFAULT_TEMPLATE_ID) return ctx.envBaseTemplate;
+	return ctx.db.getWikiTemplate(templateId) ?? null;
+}
+
+function defaultTemplateStatusSummary(ctx: ServerContext): {
+	id: string;
+	name: string;
+	source: 'empty' | 'env' | 'db';
+	templateCount: number;
+} {
+	const effectiveId = ctx.resolveDefaultTemplateId();
+	const templates = ctx.db.listWikiTemplates();
+	if (effectiveId === ENV_DEFAULT_TEMPLATE_ID && ctx.envBaseTemplate) {
+		return {
+			id: ENV_DEFAULT_TEMPLATE_ID,
+			name: ctx.envBaseTemplate.name,
+			source: 'env',
+			templateCount: templates.length,
+		};
+	}
+	if (effectiveId !== EMPTY_TEMPLATE_ID) {
+		const found = templates.find((t) => t.templateId === effectiveId);
+		if (found) {
+			return {
+				id: found.templateId,
+				name: found.name,
+				source: 'db',
+				templateCount: templates.length,
+			};
+		}
+	}
+	return {
+		id: EMPTY_TEMPLATE_ID,
+		name: 'Default Empty (TiddlyWiki 5)',
+		source: 'empty',
+		templateCount: templates.length,
+	};
+}
 
 export class AdminAuthGuard {
 	#failures: Map<string, { count: number; resetAt: number }> = new Map();
@@ -379,13 +504,153 @@ export async function handleAdminRpc(
 		}));
 		resp = Response.json({ wikis }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'create') {
-		const { note } = data;
+		const { note, templateId: rawTemplateId } = data;
 		if (note !== undefined && (typeof note !== 'string' || note.length > 1024)) {
 			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else if (
+			rawTemplateId !== undefined &&
+			rawTemplateId !== null &&
+			(typeof rawTemplateId !== 'string' || rawTemplateId.length > 128)
+		) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
 		} else {
-			const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-			ctx.db.createWiki(token, note);
-			resp = Response.json({ token }, { headers: noStoreHeaders, status: 201 });
+			const requestedId = typeof rawTemplateId === 'string' && rawTemplateId.trim() ? rawTemplateId.trim() : null;
+			let selectedTemplate: WikiTemplateRow | null = null;
+			let effectiveTemplateId = EMPTY_TEMPLATE_ID;
+			let templateError: Response | null = null;
+
+			if (requestedId !== null) {
+				if (requestedId === EMPTY_TEMPLATE_ID) {
+					effectiveTemplateId = EMPTY_TEMPLATE_ID;
+				} else if (requestedId === ENV_DEFAULT_TEMPLATE_ID) {
+					if (!ctx.envBaseTemplate) {
+						templateError = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+					} else {
+						selectedTemplate = ctx.envBaseTemplate;
+						effectiveTemplateId = ENV_DEFAULT_TEMPLATE_ID;
+					}
+				} else if (!TEMPLATE_ID_RE.test(requestedId)) {
+					templateError = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+				} else {
+					const found = ctx.db.getWikiTemplate(requestedId);
+					if (!found) {
+						templateError = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+					} else {
+						selectedTemplate = found;
+						effectiveTemplateId = found.template_id;
+					}
+				}
+			} else {
+				effectiveTemplateId = ctx.resolveDefaultTemplateId();
+				selectedTemplate = resolveTemplateRow(ctx, effectiveTemplateId);
+			}
+
+			if (templateError) {
+				resp = templateError;
+			} else {
+				const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+				const now = Date.now();
+				ctx.db.transaction(() => {
+					ctx.db.createWiki(token, note);
+					if (selectedTemplate) {
+						ctx.db.setPendingWikiSeed({
+							token,
+							template_id: selectedTemplate.template_id,
+							template_name: selectedTemplate.name,
+							sha256: selectedTemplate.sha256,
+							seed_br: selectedTemplate.seed_br,
+							raw_size: selectedTemplate.raw_size,
+							tiddler_count: selectedTemplate.tiddler_count,
+							plugin_count: selectedTemplate.plugin_count,
+							theme_count: selectedTemplate.theme_count,
+							created_at: now,
+						});
+					}
+				});
+				resp = Response.json(
+					{
+						token,
+						templateId: effectiveTemplateId,
+						templateName: selectedTemplate ? selectedTemplate.name : 'Default Empty (TiddlyWiki 5)',
+					},
+					{ headers: noStoreHeaders, status: 201 },
+				);
+			}
+		}
+	} else if (op === 'admin_template_list') {
+		const configuredDefault = ctx.db.getServerConfig('default_template_id') ?? null;
+		const effectiveDefaultTemplateId = ctx.resolveDefaultTemplateId();
+		const templates = ctx.db.listWikiTemplates().map((t) => serializeTemplateSummary(t, 'db'));
+		const envTemplate = ctx.envBaseTemplate ? envTemplateToSummary(ctx.envBaseTemplate) : null;
+		resp = Response.json(
+			{
+				configuredDefaultTemplateId: configuredDefault,
+				effectiveDefaultTemplateId,
+				envTemplate,
+				templates,
+			},
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	} else if (op === 'admin_template_set_default') {
+		const targetId = typeof data.templateId === 'string' ? data.templateId.trim() : '';
+		if (!targetId) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else if (targetId === EMPTY_TEMPLATE_ID) {
+			ctx.db.setServerConfig('default_template_id', EMPTY_TEMPLATE_ID);
+			resp = Response.json(
+				{ ok: true, effectiveDefaultTemplateId: ctx.resolveDefaultTemplateId() },
+				{ headers: noStoreHeaders, status: 200 },
+			);
+		} else if (targetId === ENV_DEFAULT_TEMPLATE_ID) {
+			if (!ctx.envBaseTemplate) {
+				resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+			} else {
+				ctx.db.setServerConfig('default_template_id', ENV_DEFAULT_TEMPLATE_ID);
+				resp = Response.json(
+					{ ok: true, effectiveDefaultTemplateId: ctx.resolveDefaultTemplateId() },
+					{ headers: noStoreHeaders, status: 200 },
+				);
+			}
+		} else if (!TEMPLATE_ID_RE.test(targetId)) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else if (!ctx.db.getWikiTemplate(targetId)) {
+			resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+		} else {
+			ctx.db.setServerConfig('default_template_id', targetId);
+			resp = Response.json(
+				{ ok: true, effectiveDefaultTemplateId: ctx.resolveDefaultTemplateId() },
+				{ headers: noStoreHeaders, status: 200 },
+			);
+		}
+	} else if (op === 'admin_template_update') {
+		const templateId = typeof data.templateId === 'string' ? data.templateId.trim() : '';
+		const name = typeof data.name === 'string' ? data.name.trim().slice(0, MAX_TEMPLATE_NAME_LEN) : '';
+		const description = typeof data.description === 'string'
+			? data.description.trim().slice(0, MAX_TEMPLATE_DESC_LEN)
+			: '';
+		if (!TEMPLATE_ID_RE.test(templateId) || !name) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const updated = ctx.db.updateWikiTemplateMeta(templateId, { name, description }, Date.now());
+			resp = updated
+				? Response.json({ ok: true, templateId, name, description }, { headers: noStoreHeaders, status: 200 })
+				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+		}
+	} else if (op === 'admin_template_delete') {
+		const templateId = typeof data.templateId === 'string' ? data.templateId.trim() : '';
+		if (!TEMPLATE_ID_RE.test(templateId)) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const deleted = ctx.db.deleteWikiTemplate(templateId);
+			if (deleted && ctx.db.getServerConfig('default_template_id') === templateId) {
+				ctx.db.deleteServerConfig('default_template_id');
+			}
+			resp = deleted
+				? Response.json(
+					{ ok: true, templateId, effectiveDefaultTemplateId: ctx.resolveDefaultTemplateId() },
+					{ headers: noStoreHeaders, status: 200 },
+				)
+				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
 		}
 	} else if (op === 'admin_update_note') {
 		const found = lookupWiki(ctx, data, 'EEXIST');
@@ -535,6 +800,7 @@ export async function handleAdminRpc(
 				uptimeMs: Math.max(0, nowMs - ctx.startedAt),
 				defaultAppVersion: ctx.defaultAppVersion,
 				defaultAppFiles: appFiles,
+				defaultTemplate: defaultTemplateStatusSummary(ctx),
 				basepath: ctx.basepath,
 				corsOrigin: ctx.corsOrigin,
 				trustProxy: ctx.trustProxy,
@@ -736,4 +1002,175 @@ export async function handleAdminBackup(
 			}
 		}
 	}
+}
+
+export async function handleAdminTemplateUpload(
+	ctx: ServerContext,
+	guard: AdminAuthGuard,
+	webauthn: AdminWebAuthnManager,
+	req: Request,
+	info?: Deno.ServeHandlerInfo,
+): Promise<Response> {
+	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
+	if (req.method === 'OPTIONS') {
+		return ctx.preflightResp('POST, OPTIONS');
+	}
+	if (req.method !== 'POST') {
+		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
+	}
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const blocked = guard.checkRateLimit(ctx, clientIp);
+	if (blocked) return blocked;
+
+	const maxUploadBytes = Math.min(ctx.maxBodyBytes, MAX_TEMPLATE_UPLOAD_BYTES + 128 * 1024);
+	const clHeader = req.headers.get('content-length');
+	if (clHeader !== null) {
+		const cl = Number(clHeader);
+		if (Number.isFinite(cl) && cl > maxUploadBytes) {
+			await req.body?.cancel().catch(() => {});
+			return Response.json({ error: 'ETEMPLATETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
+		}
+	}
+
+	const bearerToken = parseBearerToken(req.headers);
+	const headerAtoken = req.headers.get('x-admin-token');
+	let formData: FormData;
+	try {
+		formData = await req.formData();
+	} catch (_e) {
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
+
+	if (bearerToken) {
+		if (!webauthn.sessions.verifyAndTouch(bearerToken)) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
+		}
+	} else {
+		const formAtoken = formData.get('atoken');
+		const atoken = typeof headerAtoken === 'string' && headerAtoken.length > 0
+			? headerAtoken
+			: (typeof formAtoken === 'string' ? formAtoken : null);
+		if (typeof atoken !== 'string') {
+			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		}
+		if (ctx.isAdminVerifySaturated()) {
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 429 },
+			);
+		}
+		if (!(await ctx.adminPasswordCorrect(atoken))) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
+		}
+	}
+	guard.recordAttempt(clientIp, false);
+
+	const fileEntry = formData.get('file');
+	if (!fileEntry || typeof fileEntry === 'string' || typeof fileEntry.arrayBuffer !== 'function') {
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
+	if (fileEntry.size > MAX_TEMPLATE_UPLOAD_BYTES) {
+		return Response.json({ error: 'ETEMPLATETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
+	}
+
+	const existingTemplateIdRaw = formData.get('templateId');
+	const existingTemplateId = typeof existingTemplateIdRaw === 'string' && existingTemplateIdRaw.trim()
+		? existingTemplateIdRaw.trim()
+		: null;
+	if (existingTemplateId && !TEMPLATE_ID_RE.test(existingTemplateId)) {
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
+	const existingRow = existingTemplateId ? ctx.db.getWikiTemplate(existingTemplateId) : undefined;
+	if (existingTemplateId && !existingRow) {
+		return Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+	}
+
+	const rawName = formData.get('name');
+	const defaultNameFromFile = (fileEntry.name || 'Base Template').replace(/\.(html|htm|json)$/i, '').trim();
+	const name =
+		(typeof rawName === 'string' && rawName.trim() ? rawName.trim() : (existingRow?.name || defaultNameFromFile)).slice(
+			0,
+			MAX_TEMPLATE_NAME_LEN,
+		);
+	if (!name) {
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
+	const rawDesc = formData.get('description');
+	const description = typeof rawDesc === 'string'
+		? rawDesc.trim().slice(0, MAX_TEMPLATE_DESC_LEN)
+		: (existingRow?.description ?? '');
+	const setDefaultRaw = formData.get('setDefault');
+	const setDefault = setDefaultRaw === 'true' || setDefaultRaw === '1' || setDefaultRaw === 'on';
+
+	const rawBytes = new Uint8Array(await fileEntry.arrayBuffer());
+	let parsed;
+	try {
+		parsed = await parseBaseWikiTemplate(rawBytes, fileEntry.name || 'template.html');
+	} catch (err) {
+		if (err instanceof TemplateParseError) {
+			return Response.json(
+				{ error: err.code, message: err.message },
+				{ headers: noStoreHeaders, status: err.status },
+			);
+		}
+		return Response.json({ error: 'ETEMPLATEINVALID' }, { headers: noStoreHeaders, status: 400 });
+	}
+
+	const now = Date.now();
+	const templateId = existingRow
+		? existingRow.template_id
+		: encodeBase64Url(crypto.getRandomValues(new Uint8Array(12)));
+	const row: WikiTemplateRow = {
+		template_id: templateId,
+		name,
+		description,
+		source_filename: parsed.sourceFilename,
+		sha256: parsed.sha256,
+		seed_br: parsed.seedBr,
+		raw_size: parsed.rawSize,
+		tiddler_count: parsed.tiddlerCount,
+		plugin_count: parsed.pluginCount,
+		theme_count: parsed.themeCount,
+		summary_json: parsed.summaryJson,
+		created_at: existingRow ? existingRow.created_at : now,
+		updated_at: now,
+	};
+
+	const upsert = ctx.db.upsertWikiTemplate(row, MAX_TEMPLATES_PER_SERVER);
+	if (!upsert.ok) {
+		return Response.json({ error: 'ELIMIT' }, { headers: noStoreHeaders, status: 400 });
+	}
+	if (setDefault) {
+		ctx.db.setServerConfig('default_template_id', templateId);
+	}
+
+	const saved = serializeTemplateSummary(
+		{
+			templateId: row.template_id,
+			name: row.name,
+			description: row.description,
+			sourceFilename: row.source_filename,
+			sha256: row.sha256,
+			rawSize: row.raw_size,
+			compressedSize: row.seed_br.byteLength,
+			tiddlerCount: row.tiddler_count,
+			pluginCount: row.plugin_count,
+			themeCount: row.theme_count,
+			summaryJson: row.summary_json,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+		},
+		'db',
+	);
+	return Response.json(
+		{
+			ok: true,
+			template: saved,
+			strippedCount: parsed.strippedCount,
+			effectiveDefaultTemplateId: ctx.resolveDefaultTemplateId(),
+		},
+		{ headers: noStoreHeaders, status: existingRow ? 200 : 201 },
+	);
 }

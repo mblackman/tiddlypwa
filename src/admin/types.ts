@@ -27,6 +27,64 @@ export interface AdminWikiSummary {
 	activeShareCount: number;
 	sseConnectionCount: number;
 	onlineDeviceCount: number;
+	pendingSeed?: {
+		templateId: string | null;
+		templateName: string;
+		sha256: string;
+		rawSize: number;
+		tiddlerCount: number;
+		pluginCount: number;
+		themeCount: number;
+		createdAt: number;
+	} | null;
+}
+
+export interface AdminTemplatePluginItem {
+	title: string;
+	name?: string;
+	version?: string;
+	description?: string;
+}
+
+export interface AdminTemplateSummaryDetails {
+	plugins: AdminTemplatePluginItem[];
+	themes: AdminTemplatePluginItem[];
+	languages: AdminTemplatePluginItem[];
+	sampleTitles: string[];
+	strippedCount: number;
+	sourceFormat: 'html' | 'json';
+	sourceTwVersion?: string;
+}
+
+export interface AdminTemplateItem {
+	templateId: string;
+	name: string;
+	description: string;
+	sourceFilename: string;
+	sha256: string;
+	rawSize: number;
+	compressedSize: number;
+	tiddlerCount: number;
+	pluginCount: number;
+	themeCount: number;
+	summary: AdminTemplateSummaryDetails;
+	createdAt: number;
+	updatedAt: number;
+	source: 'db' | 'env';
+}
+
+export interface AdminTemplateListResponse {
+	configuredDefaultTemplateId: string | null;
+	effectiveDefaultTemplateId: string;
+	envTemplate: AdminTemplateItem | null;
+	templates: AdminTemplateItem[];
+}
+
+export interface AdminTemplateUploadResponse {
+	ok: boolean;
+	template: AdminTemplateItem;
+	strippedCount: number;
+	effectiveDefaultTemplateId: string;
 }
 
 export interface AdminDeviceItem {
@@ -103,6 +161,12 @@ export interface AdminServerStatus {
 	uptimeMs: number;
 	defaultAppVersion: string;
 	defaultAppFiles: Record<string, { rawBytes: number; brotliBytes: number }>;
+	defaultTemplate?: {
+		id: string;
+		name: string;
+		source: 'empty' | 'env' | 'db';
+		templateCount: number;
+	};
 	basepath: string;
 	corsOrigin: string;
 	trustProxy: boolean;
@@ -164,5 +228,5 @@ export interface AdminDbGcResult {
 }
 
 export type WikiFilterMode = 'all' | 'online' | 'reauth' | 'fresh' | 'errors';
-export type AdminNavView = 'wikis' | 'security' | 'server';
+export type AdminNavView = 'wikis' | 'templates' | 'security' | 'server';
 export type ThemePreference = 'system' | 'light' | 'dark';

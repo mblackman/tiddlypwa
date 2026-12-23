@@ -5,7 +5,6 @@ import * as pluginManager from '../src/client/shared/plugin_manager.ts';
 
 function setupTiddlyWiki(classifier: PluginManagerClassifier | null = null) {
 	Deno.env.set('TIDDLYWIKI_PLUGIN_PATH', 'output/plugins');
-	Deno.env.set('TIDDLYWIKI_THEME_PATH', 'themes');
 	const $tw = tiddlywiki.TiddlyWiki();
 	$tw.boot.argv = ['.'];
 	$tw.boot.boot();

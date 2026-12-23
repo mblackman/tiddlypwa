@@ -187,6 +187,12 @@ export class ServerView {
 					'Service Worker',
 					swInfo ? `${formatBytes(swInfo.brotliBytes)} br (${formatBytes(swInfo.rawBytes)} raw)` : 'Not loaded',
 				],
+				[
+					'Default Wiki Template',
+					status.defaultTemplate
+						? `${status.defaultTemplate.name} (${status.defaultTemplate.templateCount} uploaded)`
+						: 'Default Empty (TiddlyWiki 5)',
+				],
 				['Base Path', status.basepath || '/'],
 				['CORS Origin', status.corsOrigin],
 				['Trust Proxy', status.trustProxy ? 'Enabled' : 'Disabled'],

@@ -221,7 +221,7 @@ Deno.test('Bug #5: v8->v12 migration preserves wiki_plugins and authenticated ge
 			'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 		);
 		try {
-			assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 13);
+			assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 14);
 
 			// Unauthenticated get_legacy_plugins must fail
 			const unauthResp = await app.handle(

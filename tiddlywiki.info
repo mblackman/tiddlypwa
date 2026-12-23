@@ -1,18 +1,15 @@
 {
     "description": "TiddlyPWA",
-    "plugins": [
-        "notebook-mobile"
-    ],
+    "plugins": [],
     "themes": [
         "tiddlywiki/vanilla",
-        "tiddlywiki/snowwhite",
-        "notebook"
+        "tiddlywiki/snowwhite"
     ],
     "build": {
         "index": [
             "--render", "$:/core/save/all", "index.html", "text/plain", "",
             "--render", "$:/bootstrap.json", "bootstrap.json", "text/plain", "", "bootState", "docs",
-            "--render", "$:/core/save/all", "app/app.html", "text/plain", "", "publishFilter", "-[tag:[TiddlyPWA Docs]] -[[$:/SiteTitle]] -[[$:/SiteSubtitle]] -[[$:/StoryList]]",
+            "--render", "$:/core/save/all", "app/app.html", "text/plain", "", "publishFilter", "-[tag:[TiddlyPWA Docs]] -[[$:/SiteTitle]] -[[$:/SiteSubtitle]] -[[$:/StoryList]] -[[$:/DefaultTiddlers]] -[[$:/theme]] -[[$:/palette]] -[[$:/favicon.ico]]",
             "--render", "$:/plugins/mblackman/tiddlypwa/sw.js", "app/sw.js", "text/plain",
             "--render", "$:/bootstrap.json", "app/bootstrap.json", "text/plain", "", "bootState", "localonly",
             "--render", "$:/plugins/mblackman/tiddlypwa", "tiddlypwa.json", "text/plain", "$:/core/templates/exporters/JsonFile", "exportFilter", "[[$:/plugins/mblackman/tiddlypwa]]",

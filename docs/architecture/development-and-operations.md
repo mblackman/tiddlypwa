@@ -68,7 +68,7 @@ deno task test:e2e
 deno task test:e2e:smoke
 ```
 
-`e2e/harness/global-setup.ts` automatically verifies that `server/default_app/` is up to date relative to `plugins/`, `themes/`, and `scripts/`, running `deno task build:all` if missing or stale (override with `E2E_SKIP_BUILD=1` or `E2E_FORCE_BUILD=1`).
+`e2e/harness/global-setup.ts` automatically verifies that `server/default_app/` is up to date relative to `src/`, `plugins/`, `tiddlers/`, and `scripts/`, running `deno task build:all` if missing or stale (override with `E2E_SKIP_BUILD=1` or `E2E_FORCE_BUILD=1`).
 
 ---
 
@@ -79,8 +79,8 @@ TiddlyPWA builds standalone HTML bundles via TiddlyWiki CLI as configured in [`t
 ```json
 {
 	"description": "TiddlyPWA",
-	"plugins": ["notebook-mobile"],
-	"themes": ["tiddlywiki/vanilla", "tiddlywiki/snowwhite", "notebook"],
+	"plugins": [],
+	"themes": ["tiddlywiki/vanilla", "tiddlywiki/snowwhite"],
 	"build": {
 		"index": [
 			"--render",
@@ -101,7 +101,7 @@ TiddlyPWA builds standalone HTML bundles via TiddlyWiki CLI as configured in [`t
 			"text/plain",
 			"",
 			"publishFilter",
-			"-[tag:[TiddlyPWA Docs]] -[[$:/SiteTitle]] -[[$:/SiteSubtitle]] -[[$:/StoryList]]",
+			"-[tag:[TiddlyPWA Docs]] -[[$:/SiteTitle]] -[[$:/SiteSubtitle]] -[[$:/StoryList]] -[[$:/DefaultTiddlers]] -[[$:/theme]] -[[$:/palette]] -[[$:/favicon.ico]]",
 			"--render",
 			"$:/plugins/mblackman/tiddlypwa/sw.js",
 			"app/sw.js",

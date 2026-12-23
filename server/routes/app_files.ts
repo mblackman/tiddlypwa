@@ -146,13 +146,26 @@ export async function handleAppFile(
 	}
 	if (filename === 'bootstrap.json') {
 		const activeDeviceCount = ctx.db.listWikiDevices(wiki.token).filter((d) => d.revoked_at === null).length;
+		const state = (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh';
+		const seedMeta = state === 'fresh' && wiki.reauth_required !== 1
+			? ctx.db.getPendingWikiSeedMeta(wiki.token)
+			: undefined;
 		return Response.json({
 			endpoint: ctx.basepath + '/tid.dly',
-			state: (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh',
+			state,
 			salt: wiki.salt,
 			keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
 			keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
 			pairingRequired: activeDeviceCount > 0 || wiki.reauth_required === 1,
+			hasPendingSeed: Boolean(seedMeta),
+			pendingSeedMeta: seedMeta
+				? {
+					templateName: seedMeta.templateName,
+					tiddlerCount: seedMeta.tiddlerCount,
+					pluginCount: seedMeta.pluginCount,
+					themeCount: seedMeta.themeCount,
+				}
+				: null,
 		}, { headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' } });
 	}
 	if (filename === 'manifest.webmanifest') {

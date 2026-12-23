@@ -6,8 +6,6 @@ export const PROTECTED_PLUGIN_TITLES = new Set([
 ]);
 
 export const DEFAULT_BUNDLED_PLUGIN_TITLES = new Set([
-	'$:/plugins/nico/notebook-mobile',
-	'$:/themes/nico/notebook',
 	'$:/themes/tiddlywiki/snowwhite',
 	'$:/themes/tiddlywiki/vanilla',
 ]);

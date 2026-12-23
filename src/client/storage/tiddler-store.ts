@@ -500,7 +500,7 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 	if (tier1LoadedTitles.length > 0) {
 		try {
 			host.wiki.readPluginInfo?.(tier1LoadedTitles);
-			host.wiki.registerPluginTiddlers?.('plugin', tier1LoadedTitles);
+			host.wiki.registerPluginTiddlers?.(null, tier1LoadedTitles);
 			host.wiki.unpackPluginTiddlers?.();
 		} catch (e) {
 			console.warn('Failed to unpack Tier 1 live plugins during initialRead:', e);
