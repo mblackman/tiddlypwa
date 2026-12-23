@@ -62,6 +62,17 @@ async function openPairedDevices(
 	}
 }
 
+async function setContextOnline(context: BrowserContext, page: Page): Promise<void> {
+	await context.setOffline(false);
+	// Playwright's Firefox offline emulation flips navigator.onLine back to true without
+	// always dispatching the window 'online' event when the page was reloaded while offline.
+	await page.evaluate(() => {
+		if (navigator.onLine && window.$tw?.wiki?.getTiddlerText('$:/status/TiddlyPWAOnline') === 'no') {
+			window.dispatchEvent(new Event('online'));
+		}
+	});
+}
+
 async function waitForOnlineStatus(page: Page, expectedOnline: boolean): Promise<void> {
 	await page.waitForFunction(
 		(wantOnline: boolean) => {
@@ -340,7 +351,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			);
 
 			// Reconnect Device B and verify tombstone propagates to server and Device A
-			await deviceB.context.setOffline(false);
+			await setContextOnline(deviceB.context, deviceB.page);
 			await waitForOnlineStatus(deviceB.page, true);
 			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
 
@@ -432,7 +443,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			expect((await getSyncStatus(deviceB.page)).unsyncedCount).toBeGreaterThanOrEqual(1);
 
 			// Bring Device B back online and confirm the surviving unsynced edit replicates to Device A
-			await deviceB.context.setOffline(false);
+			await setContextOnline(deviceB.context, deviceB.page);
 			await waitForOnlineStatus(deviceB.page, true);
 			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
 
