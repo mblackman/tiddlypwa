@@ -18,6 +18,7 @@ declare const self: ServiceWorkerGlobalScope & {
 	TiddlyPWACaptureStore?: {
 		stageCaptureItem?: typeof stageCaptureItem;
 	};
+	__tiddlypwaProtocolUpgradeRebroadcastDelayMs?: number;
 };
 
 export const SW_PROTOCOL_VERSION = 3;
@@ -348,6 +349,41 @@ async function decryptPushEnvelope(ivB64: string, ctB64: string): Promise<Record
 	return JSON.parse(new TextDecoder().decode(plainBuf)) as Record<string, unknown>;
 }
 
+const DEFAULT_PROTOCOL_UPGRADE_REBROADCAST_DELAY_MS = 1500;
+const MAX_PROTOCOL_UPGRADE_REBROADCAST_DELAY_MS = 5000;
+
+function getProtocolUpgradeRebroadcastDelayMs(): number {
+	const override = self.__tiddlypwaProtocolUpgradeRebroadcastDelayMs;
+	if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+		return Math.min(override, MAX_PROTOCOL_UPGRADE_REBROADCAST_DELAY_MS);
+	}
+	return DEFAULT_PROTOCOL_UPGRADE_REBROADCAST_DELAY_MS;
+}
+
+function scheduleDelayedRefreshBroadcast(reason: string, delayMs: number): Promise<void> {
+	return new Promise<void>((resolve) => {
+		const timerId = setTimeout(() => {
+			clearTimeout(timerId);
+			broadcastToClients({ op: 'refresh', reason })
+				.catch(() => {})
+				.finally(() => resolve());
+		}, delayMs);
+	});
+}
+
+async function backfillActiveAppEtag(etag: string | null): Promise<void> {
+	if (!etag) return;
+	const meta = await loadSwMeta();
+	if (meta.activeAppEtag === etag) return;
+	await persistSwMeta((prev) => (
+		prev.activeAppEtag === etag ? prev : {
+			...prev,
+			activeAppEtag: etag,
+			updatedAt: Date.now(),
+		}
+	));
+}
+
 async function broadcastToClients(msg: Record<string, unknown>): Promise<void> {
 	const payload = { protocolVersion: SW_PROTOCOL_VERSION, ...msg };
 	for (const client of await self.clients.matchAll({ includeUncontrolled: true })) {
@@ -371,7 +407,10 @@ async function fromNetCaching(
 				cache: 'no-store',
 				credentials: 'same-origin',
 			});
-			if (response.status === 304 && cacheResp) return cacheResp;
+			if (response.status === 304 && cacheResp) {
+				await backfillActiveAppEtag(etagOld);
+				return cacheResp;
+			}
 		} else {
 			response = await fetch(keyReq, { cache: 'no-cache', credentials: 'same-origin' });
 		}
@@ -398,8 +437,13 @@ async function fromNetCaching(
 						updatedAt: Date.now(),
 					}));
 				}
-			} else if (!returnResponse) {
-				response.body?.cancel?.().catch(() => {});
+			} else {
+				if (etagNew) {
+					await backfillActiveAppEtag(etagNew);
+				}
+				if (!returnResponse) {
+					response.body?.cancel?.().catch(() => {});
+				}
 			}
 			if (changed) {
 				await broadcastToClients({ op: 'refresh' });
@@ -879,17 +923,46 @@ self.addEventListener('activate', (evt) => {
 				)
 				.map((name) => caches.delete(name)),
 		);
-		await persistSwMeta((prev) => ({
-			...prev,
-			protocolVersion: SW_PROTOCOL_VERSION,
-			updatedAt: Date.now(),
-		}));
+		let cachedAppEtag: string | null = null;
+		try {
+			const defaultAppUrl = new URL('app.html', self.registration ? self.registration.scope : self.location.href).href;
+			const cache = await caches.open(CACHE);
+			const cachedApp = await cache.match(cacheKeyFor(defaultAppUrl));
+			cachedAppEtag = cachedApp ? stripWeakEtag(cachedApp.headers.get('etag')) : null;
+		} catch (_e) {
+			// Ignore cache read errors during activation
+		}
+		let upgradedProtocol = false;
+		await persistSwMeta((prev) => {
+			if (prev.protocolVersion !== SW_PROTOCOL_VERSION) {
+				upgradedProtocol = true;
+			}
+			return {
+				...prev,
+				protocolVersion: SW_PROTOCOL_VERSION,
+				activeAppEtag: prev.activeAppEtag ?? cachedAppEtag,
+				updatedAt: Date.now(),
+			};
+		});
 		await self.clients.claim();
+		if (upgradedProtocol) {
+			await broadcastToClients({ op: 'refresh', reason: 'protocol-upgrade' });
+			await scheduleDelayedRefreshBroadcast('protocol-upgrade', getProtocolUpgradeRebroadcastDelayMs());
+		}
 	})());
 });
 
 self.addEventListener('install', (evt) => {
 	evt.waitUntil((async () => {
+		const defaultAppUrl = new URL('app.html', self.registration ? self.registration.scope : self.location.href).href;
+		const cleanReq = cacheKeyFor(defaultAppUrl);
+		let cached: Response | undefined;
+		try {
+			const cache = await caches.open(CACHE);
+			cached = await cache.match(cleanReq);
+		} catch (_e) {
+			// Ignore cache read errors during install
+		}
 		let shouldSkipWaiting = true;
 		try {
 			const prevRaw = await readPushState(SW_META_KEY);
@@ -902,6 +975,14 @@ self.addEventListener('install', (evt) => {
 						await broadcastToClients({ op: 'refresh', reason: 'protocol-upgrade' });
 					}
 				}
+			} else if (cached) {
+				// Pre-swMeta (e.g. v0.8.0) upgrade: mark protocolVersion=0 so activate detects the upgrade
+				// even after fromNetCaching backfills activeAppEtag on 304 or across a SW restart.
+				await persistSwMeta((prev) => ({
+					...prev,
+					protocolVersion: 0,
+					updatedAt: Date.now(),
+				}));
 			}
 		} catch (_e) {
 			// Default to skipping wait on fresh install or inaccessible IDB
@@ -909,11 +990,7 @@ self.addEventListener('install', (evt) => {
 		if (shouldSkipWaiting && typeof self.skipWaiting === 'function') {
 			await self.skipWaiting();
 		}
-		const defaultAppUrl = new URL('app.html', self.registration ? self.registration.scope : self.location.href).href;
-		const cleanReq = cacheKeyFor(defaultAppUrl);
 		try {
-			const cache = await caches.open(CACHE);
-			const cached = await cache.match(cleanReq);
 			await fromNetCaching(cleanReq, cached, { returnResponse: false });
 		} catch (_err) {
 			// Network failure during install must not transition worker to redundant state
