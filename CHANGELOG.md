@@ -2,6 +2,33 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.11.0] - 2026-12-23
+
+### Added
+
+- **Per-Notebook Custom Domains & Host-Based Routing (`server/proxy.ts`, `server/app.ts`, `server/sqlite.ts`, `server/routes/app_files.ts`, `server/routes/admin.ts`):**
+  - Added SQLite schema v15 (`wikis.custom_domain` with partial unique index `idx_wikis_custom_domain`) and `admin_update_domain` / `create` RPC support (`EINVALIDDOMAIN`, `EDOMAINCONFLICT`, `EADMINHOSTCONFLICT`).
+  - Routed matched notebook custom domains directly at root scope (`/`, `/app.html`, `/bootstrap.json`, `/sw.js`, `/manifest.webmanifest`, `/tid.dly`, `/api/events`, `/s/:id`, `/api/shares/:id`) without `/<halftoken>/` or global `BASE_PATH`, while keeping `/:halftoken/*` available on the base/admin host as a backward-compatible fallback.
+  - Updated all Admin UI launch, safe-mode, copy, sync-endpoint, and pairing/QR links to use each wiki's custom domain (preserving ports on `*.localhost`).
+  - Added Custom Domain input in Create Wiki, a Custom Notebook Domain editor with copyable Caddy/Nginx/Traefik config snippets in the Wiki Inspector, domain badges in the wiki table, and a Reverse Proxy Diagnostics card in Server & Maintenance.
+- **Reverse Proxy Hardening, Admin Host Isolation & Multi-Origin CORS (`server/proxy.ts`, `server/app.ts`, `server/run.ts`, `server/admin_webauthn.ts`):**
+  - Added `ADMIN_HOST` / `--adminhost` (fail-closed validation) to restrict the Admin UI and admin RPCs to a single dedicated host, while always blocking admin routes on custom notebook domains (`/healthz` stays reachable on all hosts).
+  - Added RFC 7239 `Forwarded` header parsing alongside `X-Forwarded-*`, multi-hop `TRUST_PROXY_HOPS` / `--trustproxyhops` (for chained CDN/proxy setups such as Cloudflare or Tailscale Funnel in front of Nginx/Caddy), scoped `BASE_PATH` / proxy-stripped `X-Forwarded-Prefix` support, and full CLI flag parity (`--trustproxy`, `--no-trustproxy`, `--maxbodybytes`, `--maxsseperwiki`, `--maxssetotal`, `--defaultappdir`).
+  - Upgraded `CORS_ORIGIN` to accept a comma-separated allowlist with automatic allowlisting of registered wiki custom domains (`Vary: Origin`), per-request CORS on device-auth errors and share RPCs, and strict canonical origin matching.
+- **Root-Scoped Client Pairing & Service Worker Support (`src/client/crypto/bootstrap-flow.ts`, `src/client/pwa/pairing-client.ts`, `src/client/entries/sw.ts`):**
+  - Included `halftoken` in `bootstrap.json` and updated client pairing flows to prefer authoritative `bootstrap.json` / `server.token` halftokens before falling back to pathname extraction.
+  - Added synthetic `302` handling for `GET /` at `SCOPE_PATH`, bypassed `/healthz`, `/admin/*`, and `/api/admin/*` in the Service Worker, prevented caching redirected responses, and updated `notificationclick` fallback to `app.html`.
+
+### Security
+
+- **Share Rate Limiter Anti-Spoofing & Custom-Domain Tenant Isolation (`server/share_routes.ts`, `server/app.ts`):**
+  - Unified `share_routes.ts` IP extraction onto the trusted multi-hop rightmost resolver (fixing spoofable leftmost `X-Forwarded-For` parsing and adding `Forwarded` / `CF-Connecting-IP` support).
+  - Enforced strict per-wiki tenant isolation on custom notebook domains across sync RPCs, pairing halftoken ops, SSE streams, and share viewer/API endpoints (verifying share ownership before burning views), and prevented `X-Forwarded-Prefix` path-ACL smuggling.
+
+### Fixed
+
+- **Admin Inspector Stacked Tabpanel Pointer Interception (`src/admin/styles.css`):** Added `pointer-events: none;` to `[hidden="until-found"]` so inactive stacked grid tabpanels in the Wiki Inspector no longer intercept clicks over the active Overview tab.
+
 ## [0.10.0] - 2026-12-23
 
 ### Added
