@@ -327,39 +327,42 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 			// QA-01: Submit a real multipart POST ./share-target while OFFLINE and UNLOCKED (remembered session).
 			// SW intercepts POST, stages note + PNG into IDB, returns 303 redirect to app.html?share-target=2&captureId=...,
 			// and the app reloads from SW cache, drains both note and PNG, and commits them durably to IDB.
-			await page.evaluate((pngBase64) => {
-				const bin = atob(pngBase64);
-				const bytes = new Uint8Array(bin.length);
-				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-				const file = new File([bytes], 'offline-photo.png', { type: 'image/png' });
-				const dt = new DataTransfer();
-				dt.items.add(file);
+			await Promise.all([
+				page.waitForEvent('domcontentloaded', { timeout: 20_000 }),
+				page.evaluate((pngBase64) => {
+					const bin = atob(pngBase64);
+					const bytes = new Uint8Array(bin.length);
+					for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+					const file = new File([bytes], 'offline-photo.png', { type: 'image/png' });
+					const dt = new DataTransfer();
+					dt.items.add(file);
 
-				const form = document.createElement('form');
-				form.method = 'POST';
-				form.action = './share-target';
-				form.enctype = 'multipart/form-data';
+					const form = document.createElement('form');
+					form.method = 'POST';
+					form.action = './share-target';
+					form.enctype = 'multipart/form-data';
 
-				const addField = (name: string, value: string) => {
-					const input = document.createElement('input');
-					input.type = 'hidden';
-					input.name = name;
-					input.value = value;
-					form.appendChild(input);
-				};
-				addField('title', 'Offline Shared Note');
-				addField('text', 'Captured offline via unlocked POST share-target.');
-				addField('url', 'https://example.org/offline-share');
+					const addField = (name: string, value: string) => {
+						const input = document.createElement('input');
+						input.type = 'hidden';
+						input.name = name;
+						input.value = value;
+						form.appendChild(input);
+					};
+					addField('title', 'Offline Shared Note');
+					addField('text', 'Captured offline via unlocked POST share-target.');
+					addField('url', 'https://example.org/offline-share');
 
-				const fileInput = document.createElement('input');
-				fileInput.type = 'file';
-				fileInput.name = 'media';
-				fileInput.files = dt.files;
-				form.appendChild(fileInput);
+					const fileInput = document.createElement('input');
+					fileInput.type = 'file';
+					fileInput.name = 'media';
+					fileInput.files = dt.files;
+					form.appendChild(fileInput);
 
-				document.body.appendChild(form);
-				form.submit();
-			}, SAMPLE_PNG_BASE64);
+					document.body.appendChild(form);
+					form.submit();
+				}, SAMPLE_PNG_BASE64),
+			]);
 
 			await waitForWikiReady(page, { timeout: 30_000 });
 			await expect.poll(async () => (await getTiddler(page, 'Offline Shared Note'))?.text ?? '', {

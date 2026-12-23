@@ -80,9 +80,21 @@ test.describe('Custom Notebook Domains & Reverse Proxy Diagnostics', () => {
 		const wikiCtx = await browser.newContext({ serviceWorkers: 'allow' });
 		const wikiPage = await wikiCtx.newPage();
 		try {
-			const rootResp = await wikiPage.goto(`${customOrigin}/`, { waitUntil: 'domcontentloaded' });
-			expect(rootResp?.status()).toBe(200);
+			// Single navigation from /?token=... exercises the 302 -> /app.html redirect without aborting mid-boot workers
+			await unlockFreshWiki(
+				wikiPage,
+				`${customOrigin}/?token=${encodeURIComponent(wikiToken)}`,
+				WIKI_PASSPHRASE,
+				{ token: wikiToken },
+			);
 			expect(new URL(wikiPage.url()).pathname).toBe('/app.html');
+
+			await waitForServiceWorkerControlled(wikiPage);
+			const swScope = await wikiPage.evaluate(async () => {
+				const reg = await navigator.serviceWorker.getRegistration();
+				return reg?.scope ?? '';
+			});
+			expect(swScope).toBe(`${customOrigin}/`);
 
 			// Verify admin endpoints and admin RPCs are blocked with 404 on the custom notebook domain, while /healthz returns 200
 			const customDomainChecks = await wikiPage.evaluate(async (adminPassword: string) => {
@@ -105,19 +117,6 @@ test.describe('Custom Notebook Domains & Reverse Proxy Diagnostics', () => {
 			expect(customDomainChecks.adminAssetStatus).toBe(404);
 			expect(customDomainChecks.adminRpcStatus).toBe(404);
 			expect(customDomainChecks.healthzStatus).toBe(200);
-
-			await unlockFreshWiki(
-				wikiPage,
-				`${customOrigin}/app.html?token=${encodeURIComponent(wikiToken)}`,
-				WIKI_PASSPHRASE,
-				{ token: wikiToken },
-			);
-			await waitForServiceWorkerControlled(wikiPage);
-			const swScope = await wikiPage.evaluate(async () => {
-				const reg = await navigator.serviceWorker.getRegistration();
-				return reg?.scope ?? '';
-			});
-			expect(swScope).toBe(`${customOrigin}/`);
 
 			expect(await waitForSyncIdle(wikiPage)).toBe('synced');
 			await expect.poll(
