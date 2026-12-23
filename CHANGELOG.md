@@ -2,6 +2,30 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.9.3] - 2026-12-23
+
+### Added
+
+- **Rebuilt Admin Console (`src/admin/`, `server/routes/admin.ts`, `server/pages.ts`, `server/sqlite.ts`):** Rebuilt the Sync Server Control Panel as a strict-CSP modular TypeScript app with multi-wiki management, a live wiki inspector, passkey security management, server diagnostics, and QR provisioning.
+- **Historical SQL Upgrade Fixtures & QA Regression Suites (`server/fixtures/upgrades/`, `server/upgrade_fixtures.test.ts`, `e2e/specs/`):** Added canonical SQLite upgrade fixtures from v0.4.1 through v0.9.0 verified through schema v13, expanded unit/plugin coverage, and added E2E suites for Admin/WebAuthn, IDB v1-to-v2 upgrades, and scale/fault recovery.
+- **CI, Bundle Budgets & Hardened Docker Smoke (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/build_default_app.ts`):** Pinned Deno 2.9.9 across Dockerfile and workflows, enforced hard Brotli bundle-size budgets for `app.html.br` and `sw.js.br`, expanded PR smoke E2E to Chromium/Firefox/WebKit, added hardened Docker smoke & Trivy scanning, and added `check:plugins` and `check:admin` TypeScript checks.
+
+### Changed
+
+- **Redesigned Device Pairing & Post-Revocation Re-Pair (`src/client/pwa/pairing-client.ts`, `src/client/crypto/bootstrap-flow.ts`, `plugins/tiddlypwa/bootstrap.js`, `plugins/tiddlypwa/config-pair.tid`):** Streamlined the device pairing UX with dedicated pairing banners, clearer SAS verification and status feedback, and seamless post-revocation re-pairing.
+- **Adaptive Streaming `sync_push` & Bulk Import Performance (`src/client/sync/sync-engine.ts`, `src/client/sync/sync-orchestrator.ts`, `src/client/storage/tiddler-store.ts`):** Eliminated O(N^2) save overhead during bulk tiddler imports and added adaptive streaming `sync_push` batching with recursive HTTP `413` bisection and single-item quarantine.
+
+### Security
+
+- **Server RPC Hardening & Schema v13 Re-Enrollment (`server/routes/`, `server/sqlite.ts`, `server/sse.ts`):** Guarded RPC dispatch with `Object.hasOwn`, added strict safe-integer and payload validation, enforced `pushEndpoint` SSRF checks and flow-scoped pairing caps, added schema v13 `wikis.reauth_required` ticket-gated re-enrollment with Admin UI ticket minting, and disconnected active SSE streams on reauth or wiki deletion.
+
+### Fixed
+
+- **Client Sync, Preboot, SW & Cross-Browser Reliability (`src/client/`, `plugins/tiddlypwa/`, `docker-entrypoint.sh`):**
+  - Fixed cross-device conflict origin labels, stale keep-remote protection, monotonic SSE `monitorGen` reconnect/leader-failover catch-up, `EREPLAY` fresh-proof retries, lazy blob error propagation, and disabled `bodyStripped` Trash restores.
+  - Hardened preboot error handling and Stage B URL token scrubbing, Share Target v2 flush ordering, first-plugin rollback baseline snapshots, WebKit SW activation/SSE teardown races, Firefox online-status/manifest cache handling, and `scopePath`-scoped session lock keys.
+  - Fixed `docker-entrypoint.sh gc --vacuum` permissions for Deno 2.9+ `node:sqlite`.
+
 ## [0.9.2] - 2026-12-23
 
 ### Security
