@@ -43,6 +43,11 @@ In Chromium-based browsers this is often granted automatically once you bookmark
 </p>
 </$reveal>
 </$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWASafariInstallRecommended" text="yes" tag="div">
+<p class="tiddlypwa-callout-warning">
+Safari can evict local browser data after 7 days of inactivity unless this wiki is installed as an app. Use Share -> Add to Home Screen (iOS/iPadOS) or File -> Add to Dock (macOS) to protect offline storage.
+</p>
+</$reveal>
 </div>
 <div class="tiddlypwa-card">
 <$transclude tiddler="$:/plugins/mblackman/tiddlypwa/config-trash" mode="inline"/>

@@ -1,8 +1,8 @@
 import { assert, assertEquals } from '@std/assert';
 
 const manifestSource = Deno.readTextFileSync('./plugins/web-app-manifest/main.js');
-const swSource = Deno.readTextFileSync('./plugins/tiddlypwa/sw.js');
-const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
+const swSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/sw.js');
+const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 
 Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_name, and share_target.action', () => {
 	const link = { rel: '', href: '' };
@@ -139,12 +139,51 @@ Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap
 		);
 	};
 
+	const swIdbState = new Map<string, unknown>();
+	const mockSwIndexedDb = {
+		open: () => {
+			const req: Record<string, unknown> = {};
+			queueMicrotask(() => {
+				const db = {
+					objectStoreNames: { contains: () => true },
+					createObjectStore: () => ({}),
+					close: () => {},
+					transaction: () => ({
+						objectStore: () => ({
+							get: (k: string) => {
+								const r: Record<string, unknown> = { result: swIdbState.get(k) };
+								queueMicrotask(() => {
+									if (typeof r.onsuccess === 'function') (r.onsuccess as (e: unknown) => void)({ target: r });
+								});
+								return r;
+							},
+							put: (v: unknown, k: string) => {
+								swIdbState.set(k, v);
+								const r: Record<string, unknown> = {};
+								queueMicrotask(() => {
+									if (typeof r.onsuccess === 'function') (r.onsuccess as (e: unknown) => void)({ target: r });
+								});
+								return r;
+							},
+						}),
+						set oncomplete(fn: () => void) {
+							queueMicrotask(() => fn());
+						},
+					}),
+				};
+				req.result = db;
+				if (typeof req.onsuccess === 'function') (req.onsuccess as (e: unknown) => void)({ target: req });
+			});
+			return req;
+		},
+	};
+
 	new Function('self', 'location', 'caches', 'fetch', 'indexedDB', 'clients', swSource)(
 		selfMock,
 		selfMock.location,
 		cachesMock,
 		fetchMock,
-		{ open: () => ({}) },
+		mockSwIndexedDb,
 		selfMock.clients,
 	);
 
@@ -415,211 +454,287 @@ Deno.test('Wave 2: ArgonWorker lifecycle (prewarm, hashOnce immediate terminate,
 	assert(mainSource.includes('syncAppBadge'));
 });
 
-Deno.test('uploadAppWiki uses op:uploadplugins, handles EFORBIDDEN/ETOOLARGE cleanly, and falls back to uploadapp on EPROTO', async () => {
-	const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
-	const encMod: { exports: Record<string, unknown> } = { exports: {} };
-	new Function('$tw', 'module', encodingSource)({ browser: true }, encMod);
+Deno.test('Service Worker: network-first cache:reload fences stale SWR and ?safe=1 bypasses CacheStorage', async () => {
+	const swSource = await Deno.readTextFile(new URL('../../output/plugins/tiddlypwa/sw.js', import.meta.url));
+	const listeners = new Map<string, Array<(evt: Record<string, unknown>) => void>>();
+	const cacheEntries = new Map<string, Response>();
+	const cacheName = 'tiddlypwa:v2:/wiki/';
+	const mockCache = {
+		match: (req: Request | string) => {
+			const url = typeof req === 'string' ? req : req.url;
+			const resp = cacheEntries.get(url);
+			return Promise.resolve(resp ? resp.clone() : undefined);
+		},
+		put: (req: Request | string, resp: Response) => {
+			const url = typeof req === 'string' ? req : req.url;
+			cacheEntries.set(url, resp.clone());
+			return Promise.resolve();
+		},
+		keys: () => Promise.resolve([...cacheEntries.keys()].map((u) => new Request(u))),
+	};
+	const mockCaches = {
+		open: (name: string) => {
+			assertEquals(name, cacheName);
+			return Promise.resolve(mockCache);
+		},
+		keys: () => Promise.resolve([cacheName]),
+		delete: () => Promise.resolve(true),
+	};
+	const appUrl = 'https://tw.lab.hole/wiki/app.html';
+	cacheEntries.set(
+		appUrl,
+		new Response('<html>v1</html>', {
+			status: 200,
+			headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-v1-b"' },
+		}),
+	);
 
-	const tiddlers = new Map<
-		string,
-		{ title: string; fields: Record<string, unknown>; getFieldString?: (k: string) => string }
-	>();
-	const makeTid = (fields: Record<string, unknown>) => ({
-		title: String(fields.title),
-		fields,
-		getFieldString: (k: string) => String(fields[k] ?? ''),
+	let releaseSlowStale!: () => void;
+	const slowStaleGate = new Promise<void>((r) => {
+		releaseSlowStale = r;
 	});
-	tiddlers.set(
-		'$:/core',
-		makeTid({ title: '$:/core', type: 'application/json', 'plugin-type': 'plugin', text: '{"tiddlers":{}}' }),
-	);
-	tiddlers.set(
-		'$:/plugins/mblackman/tiddlypwa',
-		makeTid({
-			title: '$:/plugins/mblackman/tiddlypwa',
-			type: 'application/json',
-			'plugin-type': 'plugin',
-			text: '{"tiddlers":{}}',
-		}),
-	);
-	tiddlers.set(
-		'$:/plugins/tiddlywiki/highlight',
-		makeTid({
-			title: '$:/plugins/tiddlywiki/highlight',
-			type: 'application/json',
-			'plugin-type': 'plugin',
-			version: '5.4.1',
-			text: '{"tiddlers":{"$:/plugins/tiddlywiki/highlight/readme":{"text":"hi"}}}',
-		}),
-	);
-	tiddlers.set(
-		'$:/plugins/tiddlywiki/markdown/draft',
-		makeTid({
-			title: '$:/plugins/tiddlywiki/markdown/draft',
-			type: 'application/json',
-			'plugin-type': 'plugin',
-			'draft.of': '$:/plugins/tiddlywiki/markdown',
-			text: '{"tiddlers":{}}',
-		}),
-	);
-	tiddlers.set(
-		'$:/temp/info-plugin',
-		makeTid({
-			title: '$:/temp/info-plugin',
-			type: 'application/json',
-			'plugin-type': 'info',
-			text: '{"tiddlers":{}}',
-		}),
-	);
-	tiddlers.set('MyNote', makeTid({ title: 'MyNote', text: 'Normal tiddler' }));
-
-	const alerts: string[] = [];
-	const wiki = {
-		getTiddler: (title: string) => tiddlers.get(title) ?? null,
-		getTiddlerText: (_title: string, def = '') => def,
-		addTiddler: (t: { title: string; text?: string }) => {
-			tiddlers.set(t.title, makeTid(t as unknown as Record<string, unknown>));
-		},
-		renderTiddler: (_type: string, title: string) => (title.endsWith('sw.js') ? '// sw' : '<html>app</html>'),
-		unregisterPluginTiddlers: () => [],
-		readPluginInfo: () => {},
-		registerPluginTiddlers: () => {},
-		unpackPluginTiddlers: () => {},
-		allTitles: () => [...tiddlers.keys()],
-		getTiddlers: () => [...tiddlers.keys()],
-		addEventListener: () => {},
-	};
-	const $tw = {
-		browser: true,
-		wiki,
-		utils: {
-			Logger: class {
-				log() {}
-				alert(msg: string) {
-					alerts.push(msg);
-				}
-			},
-			domMaker: () => ({}),
-		},
-		hooks: { invokeHook: () => {} },
-		rootWidget: { addEventListener: () => {} },
-		syncer: { updateDirtyStatus: () => {} },
-	};
-	const _location = {
-		origin: 'https://tw.lab.hole',
-		pathname: '/half/app.html',
-		href: 'https://tw.lab.hole/half/app.html',
-		toString: () => 'https://tw.lab.hole/half/app.html',
-	};
-	const _document = {
-		location: _location,
-		addEventListener: () => {},
-	};
-	const _window = {
-		addEventListener: () => {},
-		setTimeout,
-		clearTimeout,
-	};
-
-	const mainMod: { exports: { adaptorClass?: new (opts: { wiki: unknown }) => Record<string, unknown> } } = {
-		exports: {},
-	};
-	const recordedRequests: Array<{ url: string; body: Record<string, unknown> | null }> = [];
-	let fetchHandler: (url: string, init?: RequestInit) => Response = () =>
-		new Response(JSON.stringify({ urlprefix: 'other/' }), { status: 200 });
-
-	const mockFetch = (input: string | URL | Request, init?: RequestInit) => {
+	const fetchedUrls: Array<{ url: string; cache?: RequestCache }> = [];
+	const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-		let parsedBody: Record<string, unknown> | null = null;
-		if (typeof init?.body === 'string') {
-			parsedBody = JSON.parse(init.body) as Record<string, unknown>;
+		fetchedUrls.push({ url, cache: init?.cache });
+		if (url.includes('safe=1')) {
+			return new Response('<html>safe</html>', {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-safe-b"' },
+			});
 		}
-		recordedRequests.push({ url, body: parsedBody });
-		return Promise.resolve(fetchHandler(url, init));
+		if (url.includes('rev=2')) {
+			return new Response('<html>v2</html>', {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-v2-b"' },
+			});
+		}
+		if (init?.headers && (init.headers as Record<string, string>)['if-none-match'] === '"etag-v1-b"') {
+			// Simulate a slow in-flight background revalidation returning stale v1.5 AFTER fetch-and-activate commits v2
+			await slowStaleGate;
+			return new Response('<html>stale-v1.5</html>', {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-v1.5-b"' },
+			});
+		}
+		return new Response('<html>v2-reload</html>', {
+			status: 200,
+			headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-v2-reload-b"' },
+		});
 	};
 
-	new Function(
-		'$tw',
-		'require',
-		'document',
-		'window',
-		'navigator',
-		'location',
-		'fetch',
-		'indexedDB',
-		'exports',
-		mainSource,
-	)(
-		$tw,
-		(id: string) => {
-			if (id.endsWith('/encoding.js')) return encMod.exports;
-			if (id.endsWith('/argon2ian.js')) return { ArgonWorker: class {} };
-			if (id.endsWith('/bootstrap.js')) return { BootstrapModal: class {} };
-			return {};
+	const mockSelf: Record<string, unknown> = {
+		registration: { scope: 'https://tw.lab.hole/wiki/' },
+		location: new URL('https://tw.lab.hole/wiki/sw.js'),
+		addEventListener: (type: string, fn: (evt: Record<string, unknown>) => void) => {
+			if (!listeners.has(type)) listeners.set(type, []);
+			listeners.get(type)!.push(fn);
 		},
-		_document,
-		_window,
-		{},
-		_location,
+		skipWaiting: () => Promise.resolve(),
+	};
+	new Function('self', 'location', 'caches', 'fetch', 'clients', swSource)(
+		mockSelf,
+		mockSelf.location,
+		mockCaches,
 		mockFetch,
-		{ open: () => ({}) },
-		mainMod.exports,
+		{ matchAll: () => Promise.resolve([]), claim: () => Promise.resolve() },
 	);
 
-	const adaptor = new mainMod.exports.adaptorClass!({ wiki }) as {
-		collectUserPluginTiddlers: () => Array<Record<string, string>>;
-		uploadAppWiki: (vars?: Record<string, string>) => Promise<void>;
+	// 1. Trigger a normal SWR navigation fetch so a slow background fromNetCaching is in-flight
+	const bgPromises: Promise<unknown>[] = [];
+	const fetchHandlers = listeners.get('fetch') ?? [];
+	assert(fetchHandlers.length === 1);
+	let navRespPromise!: Promise<Response>;
+	fetchHandlers[0]({
+		request: new Request(appUrl),
+		respondWith: (p: Promise<Response>) => {
+			navRespPromise = p;
+		},
+		waitUntil: (p: Promise<unknown>) => bgPromises.push(p),
+	});
+	const navResp = await navRespPromise;
+	assertEquals(await navResp.text(), '<html>v1</html>');
+
+	// 2. While slow background revalidation is in-flight, run a cache:'reload' navigation (network-first)
+	let reloadRespPromise!: Promise<Response>;
+	const reloadReq = new Request(appUrl);
+	Object.defineProperty(reloadReq, 'cache', { value: 'reload' });
+	fetchHandlers[0]({
+		request: reloadReq,
+		respondWith: (p: Promise<Response>) => {
+			reloadRespPromise = p;
+		},
+		waitUntil: () => {},
+	});
+	const reloadResp = await reloadRespPromise;
+	assertEquals(await reloadResp.text(), '<html>v2-reload</html>');
+	assertEquals(await (await mockCache.match(appUrl))?.text(), '<html>v2-reload</html>');
+
+	// 3. Release the older slow background revalidation -> it MUST NOT overwrite v2-reload with stale-v1.5!
+	releaseSlowStale();
+	await Promise.all(bgPromises);
+	assertEquals(await (await mockCache.match(appUrl))?.text(), '<html>v2-reload</html>');
+
+	// 4. Request for ?safe=1 must bypass CacheStorage and NOT overwrite canonical cached app.html
+	let safeRespPromise!: Promise<Response>;
+	fetchHandlers[0]({
+		request: new Request(`${appUrl}?safe=1`),
+		respondWith: (p: Promise<Response>) => {
+			safeRespPromise = p;
+		},
+		waitUntil: () => {},
+	});
+	const safeResp = await safeRespPromise;
+	assertEquals(await safeResp.text(), '<html>safe</html>');
+	assertEquals(await (await mockCache.match(appUrl))?.text(), '<html>v2-reload</html>');
+});
+
+Deno.test('Phase 3 SW hardening: swMeta persists activeAppEtag across SW restart and guards protocolVersion mismatch', async () => {
+	const swIdbState = new Map<string, unknown>();
+	const makeMockIdb = () => ({
+		open: () => {
+			const req: Record<string, unknown> = {};
+			queueMicrotask(() => {
+				const db = {
+					objectStoreNames: { contains: () => true },
+					createObjectStore: () => ({}),
+					close: () => {},
+					transaction: () => ({
+						objectStore: () => ({
+							get: (k: string) => {
+								const r: Record<string, unknown> = { result: swIdbState.get(k) };
+								queueMicrotask(() => {
+									if (typeof r.onsuccess === 'function') (r.onsuccess as (e: unknown) => void)({ target: r });
+								});
+								return r;
+							},
+							put: (v: unknown, k: string) => {
+								swIdbState.set(k, v);
+								const r: Record<string, unknown> = {};
+								queueMicrotask(() => {
+									if (typeof r.onsuccess === 'function') (r.onsuccess as (e: unknown) => void)({ target: r });
+								});
+								return r;
+							},
+						}),
+						set oncomplete(fn: () => void) {
+							queueMicrotask(() => fn());
+						},
+					}),
+				};
+				req.result = db;
+				if (typeof req.onsuccess === 'function') (req.onsuccess as (e: unknown) => void)({ target: req });
+			});
+			return req;
+		},
+	});
+
+	const cacheEntries = new Map<string, Response>();
+	const mockCaches = {
+		open: () =>
+			Promise.resolve({
+				match: (req: string | Request) => Promise.resolve(cacheEntries.get(typeof req === 'string' ? req : req.url)),
+				put: (req: string | Request, resp: Response) => {
+					cacheEntries.set(typeof req === 'string' ? req : req.url, resp);
+					return Promise.resolve();
+				},
+				keys: () => Promise.resolve([...cacheEntries.keys()].map((u) => new Request(u))),
+			}),
+		keys: () => Promise.resolve(['tiddlypwa:v2:/wiki/']),
+		delete: () => Promise.resolve(true),
 	};
 
-	// collectUserPluginTiddlers excludes protected core/tiddlypwa, drafts, temp, and normal tiddlers
-	const collected = adaptor.collectUserPluginTiddlers();
-	assertEquals(collected.map((p) => p.title), ['$:/plugins/tiddlywiki/highlight']);
-
-	// 1. 403 EFORBIDDEN surfaces "Upload failed:" + alert + actionable hint
-	alerts.length = 0;
-	recordedRequests.length = 0;
-	fetchHandler = () => new Response(JSON.stringify({ error: 'EFORBIDDEN' }), { status: 403 });
-	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
-	assertEquals(recordedRequests.length, 1);
-	assertEquals(recordedRequests[0].body?.op, 'uploadplugins');
-	const forbiddenText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
-	assert(forbiddenText.startsWith('Upload failed:'), `Expected Upload failed heading, got: ${forbiddenText}`);
-	assert(forbiddenText.includes('ALLOW_PLUGIN_UPLOAD'), `Expected ALLOW_PLUGIN_UPLOAD hint, got: ${forbiddenText}`);
-	assertEquals(alerts.length, 1);
-	assertEquals(tiddlers.get('$:/status/TiddlyPWAUploading')?.fields.text, 'no');
-
-	// 2. 413 ETOOLARGE surfaces "Upload failed:" + size limit hint
-	alerts.length = 0;
-	fetchHandler = () => new Response(JSON.stringify({ error: 'ETOOLARGE' }), { status: 413 });
-	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
-	const tooLargeText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
-	assert(tooLargeText.startsWith('Upload failed:'));
-	assert(tooLargeText.includes('size limit'));
-	assertEquals(alerts.length, 1);
-
-	// 3. 200 OK from uploadplugins reports Uploaded: and does not call uploadapp
-	alerts.length = 0;
-	recordedRequests.length = 0;
-	fetchHandler = () => new Response(JSON.stringify({ urlprefix: 'other/', pluginCount: 1 }), { status: 200 });
-	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
-	assertEquals(recordedRequests.length, 1);
-	assertEquals(recordedRequests[0].body?.op, 'uploadplugins');
-	const okText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
-	assert(okText.startsWith('Uploaded:'));
-	assert(okText.includes('https://tw.lab.hole/other/app.html'));
-	assertEquals(alerts.length, 0);
-
-	// 4. 400 EPROTO from legacy server falls back to op:uploadapp
-	recordedRequests.length = 0;
-	fetchHandler = (_url, init) => {
-		const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
-		if (body.op === 'uploadplugins') {
-			return new Response(JSON.stringify({ error: 'EPROTO' }), { status: 400 });
-		}
-		return new Response(JSON.stringify({ urlprefix: 'other/' }), { status: 200 });
+	const bootSwInstance = (broadcasts: unknown[]) => {
+		const listeners = new Map<string, Array<(evt: Record<string, unknown>) => void>>();
+		const mockClients = {
+			matchAll: () =>
+				Promise.resolve([
+					{
+						postMessage: (m: unknown) => broadcasts.push(m),
+					},
+				]),
+			claim: () => Promise.resolve(),
+		};
+		const mockSelf: Record<string, unknown> = {
+			registration: { scope: 'https://tw.lab.hole/wiki/' },
+			location: new URL('https://tw.lab.hole/wiki/sw.js'),
+			clients: mockClients,
+			addEventListener: (type: string, fn: (evt: Record<string, unknown>) => void) => {
+				if (!listeners.has(type)) listeners.set(type, []);
+				listeners.get(type)!.push(fn);
+			},
+			skipWaiting: () => Promise.resolve(),
+		};
+		const mockFetch = () =>
+			Promise.resolve(
+				new Response('<html>v7</html>', {
+					status: 200,
+					headers: { 'content-type': 'text/html; charset=utf-8', etag: '"etag-v7-b"' },
+				}),
+			);
+		new Function('self', 'location', 'caches', 'fetch', 'indexedDB', 'clients', swSource)(
+			mockSelf,
+			mockSelf.location,
+			mockCaches,
+			mockFetch,
+			makeMockIdb(),
+			mockClients,
+		);
+		return listeners;
 	};
-	await adaptor.uploadAppWiki({ uploadUrl: 'https://tw.lab.hole/tid.dly', uploadToken: 'abcd1234' });
-	assertEquals(recordedRequests.map((r) => r.body?.op), ['uploadplugins', 'uploadapp']);
-	const fallbackText = String(tiddlers.get('$:/status/TiddlyPWAUploadResult')?.fields.text ?? '');
-	assert(fallbackText.startsWith('Uploaded:'));
+
+	// Instance 1: reload navigation caches v7 and persists activeAppEtag into IDB swMeta
+	const broadcasts1: unknown[] = [];
+	const listeners1 = bootSwInstance(broadcasts1);
+	const appUrl = 'https://tw.lab.hole/wiki/app.html';
+	let reloadRespPromise!: Promise<Response>;
+	const reloadReq = new Request(appUrl);
+	Object.defineProperty(reloadReq, 'cache', { value: 'reload' });
+	listeners1.get('fetch')![0]({
+		request: reloadReq,
+		respondWith: (p: Promise<Response>) => {
+			reloadRespPromise = p;
+		},
+		waitUntil: () => {},
+	});
+	const reloadResp = await reloadRespPromise;
+	assertEquals(await reloadResp.text(), '<html>v7</html>');
+
+	// Instance 2 (simulated SW process restart): must hydrate activeAppEtag from IDB
+	const broadcasts2: unknown[] = [];
+	const listeners2 = bootSwInstance(broadcasts2);
+	const debugReplies: Array<Record<string, unknown>> = [];
+	const waits2: Promise<unknown>[] = [];
+	listeners2.get('message')![0]({
+		data: { protocolVersion: 2, op: 'debug-state' },
+		ports: [{ postMessage: (m: Record<string, unknown>) => debugReplies.push(m) }],
+		waitUntil: (p: Promise<unknown>) => waits2.push(p),
+	});
+	await Promise.all(waits2);
+	assertEquals(debugReplies.length, 1);
+	assertEquals(debugReplies[0].protocolVersion, 2);
+	assertEquals(debugReplies[0].activeAppEtag, '"etag-v7-b"');
+
+	// Protocol mismatch guard: stale client sending protocolVersion=1 gets EPROTOCOL_MISMATCH + refresh broadcast
+	const mismatchReplies: Array<Record<string, unknown>> = [];
+	const waits3: Promise<unknown>[] = [];
+	listeners2.get('message')![0]({
+		data: { protocolVersion: 1, op: 'debug-state' },
+		ports: [{ postMessage: (m: Record<string, unknown>) => mismatchReplies.push(m) }],
+		waitUntil: (p: Promise<unknown>) => waits3.push(p),
+	});
+	await Promise.all(waits3);
+	assertEquals(mismatchReplies.length, 1);
+	assertEquals(mismatchReplies[0].ok, false);
+	assertEquals(mismatchReplies[0].error, 'EPROTOCOL_MISMATCH');
+	assertEquals(mismatchReplies[0].protocolVersion, 2);
+	assertEquals(mismatchReplies[0].reloadRequired, true);
+	assert(
+		broadcasts2.some((b) =>
+			typeof b === 'object' && b !== null &&
+			(b as Record<string, unknown>).op === 'refresh' &&
+			(b as Record<string, unknown>).reason === 'protocol-mismatch'
+		),
+		'SW must broadcast refresh on protocol mismatch',
+	);
 });

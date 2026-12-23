@@ -1,9 +1,9 @@
 // deno-lint-ignore-file no-explicit-any
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import * as encodingMod from '../../src/client/shared/encoding.ts';
 
-const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
-const blobCacheSource = Deno.readTextFileSync('./plugins/tiddlypwa/blob_cache.js');
-const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
+const encodingTsSource = Deno.readTextFileSync('./src/client/shared/encoding.ts');
+const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 const notifDocSource = Deno.readTextFileSync('./plugins/tiddlypwa/notifications.tid');
 
 interface EncodingExports {
@@ -230,14 +230,9 @@ function createPerfHarness() {
 		},
 	};
 
-	const encMod: any = { exports: {} };
-	new Function('$tw', 'module', encodingSource)($tw, encMod);
-
-	const blobCacheMod: any = { exports: {} };
-	new Function('module', 'exports', blobCacheSource)(blobCacheMod, blobCacheMod.exports);
+	const encMod: any = { exports: encodingMod };
 
 	const mockRequire = (id: string) => {
-		if (id.endsWith('/encoding.js')) return encMod.exports;
 		if (id.endsWith('/bootstrap.js')) {
 			return {
 				BootstrapModal: class {
@@ -245,8 +240,6 @@ function createPerfHarness() {
 				},
 			};
 		}
-		if (id.endsWith('/blob_cache.js')) return blobCacheMod.exports;
-		if (id.endsWith('/crypto_envelope.js')) return { validateEnvelopeStructure: () => ({ valid: false }) };
 		return {};
 	};
 
@@ -324,24 +317,22 @@ function createPerfHarness() {
 	return { $tw, adaptor, enc: encMod.exports, idbStores, blobUrls, revokedUrls, tiddlers, mockURL };
 }
 
-Deno.test('P1-5 & P2-1: encoding.js avoids FileReader and enforces 128 MiB decompression guard', async () => {
-	assertEquals(encodingSource.includes('FileReader'), false);
-	const mod: { exports: Partial<EncodingExports> } = { exports: {} };
-	new Function('$tw', 'module', encodingSource)({ browser: true }, mod);
+Deno.test('P1-5 & P2-1: encoding.ts avoids FileReader and enforces 128 MiB decompression guard', async () => {
+	assertEquals(encodingTsSource.includes('FileReader'), false);
 
 	// b64enc works on plain ArrayBuffer even without FileReader global
 	const raw = new TextEncoder().encode('hello tiddlypwa');
-	assertEquals(await mod.exports.b64enc!(raw.buffer), btoa('hello tiddlypwa'));
+	assertEquals(await encodingMod.b64enc(raw.buffer), btoa('hello tiddlypwa'));
 
 	// Forged large gzip payload trips 128 MiB guard cleanly
-	const tinyValid = await mod.exports.encodeData!('a'.repeat(1024), false, 64);
+	const tinyValid = await encodingMod.encodeData('a'.repeat(1024), false, 64);
 	// Craft >128 MiB compressible payload or verify max-size constant/guard in decodeData
-	assert(encodingSource.includes('128 * 1024 * 1024'));
+	assert(encodingTsSource.includes('128 * 1024 * 1024'));
 	assert(tinyValid instanceof Uint8Array);
 	await assertRejects(
 		async () => {
 			// Truncated/invalid buffer still rejects cleanly
-			await mod.exports.decodeDataToBytes!(new Uint8Array([1, 0, 0, 1, 0]));
+			await encodingMod.decodeDataToBytes(new Uint8Array([1, 0, 0, 1, 0]));
 		},
 		Error,
 	);
@@ -350,13 +341,13 @@ Deno.test('P1-5 & P2-1: encoding.js avoids FileReader and enforces 128 MiB decom
 Deno.test('P1-5 & P2-1 & P2-5: main.js history/state exclusion, no-op syncWatchers, safe openStartupStory, O(1) maps, batched sync', () => {
 	assert(mainSource.includes('$:/HistoryList'));
 	assert(mainSource.includes('$:/state/'));
-	assert(mainSource.includes("wTiddler.fields['target-filter'] || wTiddler.fields['config-filter']"));
+	assert(/wTiddler\.fields\[['"]target-filter['"]\] \|\| wTiddler\.fields\[['"]config-filter['"]\]/.test(mainSource));
 	assert(mainSource.includes('if (watchersToUpload.length === 0 && removedWatcherIds.length === 0) return;'));
 	assertEquals(mainSource.includes('startup/story.js'), false);
-	assert(mainSource.includes("$tw.wiki.getTiddler('$:/core')?.fields?.version"));
+	assert(/wiki\.getTiddler\(['"]\$:\/core['"]\)/.test(mainSource));
 	assert(mainSource.includes('tid && tid.text)'));
 	assert(mainSource.includes('hashB64ToTitle'));
-	assert(mainSource.includes('$tw.syncer.storeTiddler(resolvedTid)'));
+	assert(/syncer\?\.storeTiddler\?\.\(resolvedTid\)/.test(mainSource));
 	assert(notifDocSource.includes('config-filter'));
 	assert(notifDocSource.includes('target-filter'));
 });

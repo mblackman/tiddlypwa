@@ -1,7 +1,7 @@
 import { assert, assertEquals } from '@std/assert';
+import * as pushActionsMod from '../../src/client/shared/push_actions.ts';
 
-const pushActionsSource = Deno.readTextFileSync('./plugins/tiddlypwa/push_actions.js');
-const swSource = Deno.readTextFileSync('./plugins/tiddlypwa/sw.js');
+const swSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/sw.js');
 
 interface NotificationActionItem {
 	action: string;
@@ -40,10 +40,7 @@ interface PushActionsExports {
 }
 
 function loadPushActions(): PushActionsExports {
-	const mod: { exports: Partial<PushActionsExports> } = { exports: {} };
-	const globalObj: Record<string, unknown> = {};
-	new Function('module', 'exports', 'globalThis', pushActionsSource)(mod, mod.exports, globalObj);
-	return mod.exports as PushActionsExports;
+	return pushActionsMod as unknown as PushActionsExports;
 }
 
 interface MockWindowClient {
@@ -156,9 +153,7 @@ function createSwHarness(attachSharedModule = false): SwTestHarness {
 		addEventListener: (type: string, fn: (evt: Record<string, unknown>) => void) => listeners.set(type, fn),
 	};
 
-	if (attachSharedModule) {
-		selfMock.TiddlyPWAPushActions = loadPushActions();
-	}
+	void attachSharedModule;
 
 	new Function('self', 'location', 'caches', 'fetch', 'indexedDB', 'clients', swSource)(
 		selfMock,
@@ -467,6 +462,11 @@ Deno.test('sw.js: notificationclick snooze bridges to open client or persists pe
 	assertEquals(client.messages[0].snoozeMinutes, 30);
 	assertEquals(client.messages[0].tiddlerTitle, 'Water Plants');
 	assertEquals(client.messages[0].message, 'tm-pwa-schedule-notification');
+	// Durable persistence even when an open client exists (so reload/lock cannot lose the snooze)
+	const persistedOpen = harness.idbState.get('pendingSnoozes') as Array<Record<string, unknown>>;
+	assertEquals(persistedOpen.length, 1);
+	assertEquals(persistedOpen[0].tiddlerTitle, 'Water Plants');
+	harness.idbState.delete('pendingSnoozes');
 
 	// 2. Without open client: persists pendingSnoozes in IDB and shows confirmation notification
 	harness.setWindowClients([]);
@@ -540,4 +540,16 @@ Deno.test('sw.js: notificationclick preserves openUrl and actionPatches external
 	await extPromise;
 
 	assertEquals(harness.openedWindows, ['https://releases.example.com/v2']);
+});
+
+Deno.test('main.js: handles push-snooze SW message and drains pendingSnoozes', () => {
+	const mainSource = Deno.readTextFileSync(new URL('../../output/plugins/tiddlypwa/main.js', import.meta.url));
+	assert(
+		/data\??\.op === ['"]push-snooze['"]/.test(mainSource),
+		'main.js must listen for push-snooze Service Worker messages',
+	);
+	assert(
+		mainSource.includes('handleServiceWorkerPushSnooze') && mainSource.includes('drainPendingPushSnoozes'),
+		'main.js must implement handleServiceWorkerPushSnooze and drainPendingPushSnoozes',
+	);
 });

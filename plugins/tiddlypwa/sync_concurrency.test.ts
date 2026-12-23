@@ -1,13 +1,13 @@
+/// <reference lib="dom" />
 import { assert, assertEquals } from '@std/assert';
+import * as encodingMod from '../../src/client/shared/encoding.ts';
+import {
+	SseClient,
+	TabCoordinator,
+	type TabCoordinatorOptions as RealTabCoordinatorOptions,
+} from '../../src/client/sync/tab-coord.ts';
 
-const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
-const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
-let tabCoordSource: string | null = null;
-try {
-	tabCoordSource = Deno.readTextFileSync('./plugins/tiddlypwa/tab_coord.js');
-} catch (_e) {
-	tabCoordSource = null;
-}
+const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 
 interface EncodingExports {
 	b64enc(buf: ArrayBuffer | ArrayBufferView): Promise<string>;
@@ -109,6 +109,7 @@ interface MockClassListElement {
 interface SyncServerConfig {
 	url: string;
 	token: string;
+	lastSeq?: number;
 	lastSync: Date;
 }
 
@@ -144,7 +145,7 @@ interface MockAdaptor {
 	titlehash: (title: string) => Promise<ArrayBuffer | Uint8Array>;
 	_saveTiddler: (tiddler: unknown) => Promise<unknown>;
 	_deleteTiddler: (title: string) => Promise<unknown>;
-	_syncOneUnlocked: (server: SyncServerConfig, full: boolean) => Promise<void>;
+	_syncOneUnlocked: (server: SyncServerConfig, full: boolean) => Promise<{ lastSeq: number; lastSync: Date }>;
 	sync: (all?: boolean) => Promise<void> | undefined;
 	backgroundSync: () => void;
 	startRealtimeMonitor: () => void;
@@ -298,8 +299,7 @@ function createMockTabCoordMod(
 }
 
 function createHarness(options: HarnessOptions = {}) {
-	const encMod: { exports: Partial<EncodingExports> } = { exports: {} };
-	new Function('$tw', 'module', encodingSource)({ browser: true }, encMod);
+	const encMod: { exports: Partial<EncodingExports> } = { exports: encodingMod as unknown as Partial<EncodingExports> };
 	const locksMap = options.sharedLocks ?? new Map<string, Promise<void>>();
 	const channelsMap = options.sharedChannels ?? new Map<string, Set<(msg: unknown) => void>>();
 	const syncFromServerCalls: number[] = [];
@@ -315,7 +315,9 @@ function createHarness(options: HarnessOptions = {}) {
 	};
 	const storeFor = (name: string): Map<string | number, unknown> => {
 		if (name === 'tiddlers') return tiddlersStore as unknown as Map<string | number, unknown>;
-		if (name === 'syncservers') return syncServersStore as unknown as Map<string | number, unknown>;
+		if (name === 'syncserver' || name === 'syncservers') {
+			return syncServersStore as unknown as Map<string | number, unknown>;
+		}
 		return metadataStore as unknown as Map<string | number, unknown>;
 	};
 	const makeReq = <T>(val: T): IdbRequest<T> => {
@@ -327,18 +329,24 @@ function createHarness(options: HarnessOptions = {}) {
 		transaction: (names: string | string[]) => {
 			const storeName = Array.isArray(names) ? names[0] : names;
 			const map = storeFor(storeName);
+			const isServerStore = storeName === 'syncserver' || storeName === 'syncservers';
 			const txn: IdbTransaction = {
 				objectStore: () => ({
-					get: (k: unknown) => makeReq(map.get(storeName === 'syncservers' ? Number(k) : toIdbKey(k))),
+					get: (k: unknown) => {
+						const sk = k as string | number;
+						return makeReq(map.get(isServerStore ? (map.has(sk) ? sk : 1) : toIdbKey(k)));
+					},
 					getAll: () => makeReq([...map.values()]),
 					put: (v: unknown, k?: unknown) => {
 						const record = (v && typeof v === 'object') ? v as Record<string, unknown> : null;
-						const key = storeName === 'syncservers' ? (k !== undefined ? Number(k) : 1) : toIdbKey(k ?? record?.thash);
+						const key = isServerStore
+							? (k !== undefined ? (k as string | number) : 'primary')
+							: toIdbKey(k ?? record?.thash);
 						map.set(key, v);
 						return makeReq(key);
 					},
 					delete: (k: unknown) => {
-						map.delete(storeName === 'syncservers' ? Number(k) : toIdbKey(k));
+						map.delete(isServerStore ? (k as string | number) : toIdbKey(k));
 						return makeReq(undefined);
 					},
 					openCursor: () => {
@@ -523,19 +531,24 @@ function createHarness(options: HarnessOptions = {}) {
 	let resolvedTabCoordMod: TabCoordModule;
 	if (options.tabCoordMod) {
 		resolvedTabCoordMod = options.tabCoordMod;
-	} else if (tabCoordSource) {
-		const mod: { exports: Partial<TabCoordModule> } = { exports: {} };
-		new Function(
-			'$tw',
-			'navigator',
-			'BroadcastChannel',
-			'exports',
-			'module',
-			tabCoordSource,
-		)($tw, _navigator, MockBroadcastChannel, mod.exports, mod);
-		resolvedTabCoordMod = mod.exports as TabCoordModule;
 	} else {
-		resolvedTabCoordMod = createMockTabCoordMod(locksMap, channelsMap);
+		class BoundTabCoordinator extends TabCoordinator {
+			constructor(opts: RealTabCoordinatorOptions) {
+				super({
+					...opts,
+					locks: opts.locks !== undefined
+						? opts.locks
+						: (_navigator.locks as unknown as RealTabCoordinatorOptions['locks']),
+					BroadcastChannelImpl: opts.BroadcastChannelImpl !== undefined
+						? opts.BroadcastChannelImpl
+						: (MockBroadcastChannel as unknown as RealTabCoordinatorOptions['BroadcastChannelImpl']),
+				});
+			}
+		}
+		resolvedTabCoordMod = {
+			TabCoordinator: BoundTabCoordinator,
+			SseClient,
+		} as unknown as TabCoordModule;
 	}
 
 	const mainMod: { exports: Partial<MainExports> } = { exports: {} };
@@ -553,7 +566,6 @@ function createHarness(options: HarnessOptions = {}) {
 	)(
 		$tw,
 		(id: string) => {
-			if (id.endsWith('/encoding.js')) return encMod.exports;
 			if (id.endsWith('/argon2ian.js')) return { ArgonWorker: class {} };
 			if (id.endsWith('/bootstrap.js')) return { BootstrapModal: class {} };
 			if (id.endsWith('/tab_coord.js')) return resolvedTabCoordMod;
@@ -592,29 +604,28 @@ async function initCrypto(adaptor: MockAdaptor) {
 	await adaptor.deriveKeysFromBasebits(raw.buffer);
 }
 
-Deno.test('P0-4: Multi-server sync tracks serverSyncState per server and sends explicit baseMtime: null', async () => {
+Deno.test('Sync v2: tracks dirty bit, sends explicit baseSeq: null on new tiddler, and advances syncedSeq cleanly', async () => {
 	const { adaptor, $tw, tiddlersStore, enc } = createHarness();
 	await initCrypto(adaptor);
 	adaptor.storyListHash = await adaptor.titlehash('$:/StoryList');
 
-	const server1 = { url: 'https://s1.example.com/tid.dly', token: 'token-s1', lastSync: new Date(0) };
-	const server2 = { url: 'https://s2.example.com/tid.dly', token: 'token-s2', lastSync: new Date(0) };
+	const server = { url: 'https://s1.example.com/tid.dly', token: 'token-s1', lastSeq: 0, lastSync: new Date(0) };
 
 	await adaptor._saveTiddler(
 		new $tw.Tiddler({
-			title: 'MultiNote',
+			title: 'SyncV2Note',
 			text: 'hello',
 			tags: [],
 		}),
 	);
-	const rawRec = [...tiddlersStore.values()][0];
-	const localMtimeMs = rawRec.mtime.getTime();
-	const thashB64 = await enc.b64enc(rawRec.thash);
+	const rawRec = [...tiddlersStore.values()][0] as unknown as Record<string, unknown>;
+	const localMtimeMs = (rawRec.mtime as Date).getTime();
+	const thashB64 = await enc.b64enc(rawRec.thash as ArrayBuffer);
 
-	const sentBodies: Array<{ url: string; body: SyncRequestBody }> = [];
+	const sentOps: Array<Record<string, unknown>> = [];
 	const origFetch = globalThis.fetch;
-	globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-		const url = String(input);
+	let seq = 0;
+	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
 		const rawBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
 		if (rawBody.op === 'device_register') {
 			return Promise.resolve(
@@ -624,38 +635,54 @@ Deno.test('P0-4: Multi-server sync tracks serverSyncState per server and sends e
 				}),
 			);
 		}
-		const body = rawBody as unknown as SyncRequestBody;
-		sentBodies.push({ url, body });
-		// Server 1 has a clock BEHIND the client (localMtimeMs - 5000); Server 2 is ahead (+ 2000)
-		const srvTime = url.includes('s1.') ? localMtimeMs - 5000 : localMtimeMs + 2000;
+		sentOps.push(rawBody);
+		if (rawBody.op === 'sync_push') {
+			const changesList = (rawBody.changes as Array<{ thash: string }>) || [];
+			const committed = changesList.map((c) => ({
+				thash: c.thash,
+				mtime: new Date(localMtimeMs - 5000).toISOString(),
+				serverSeq: ++seq,
+			}));
+			return Promise.resolve(
+				new Response(JSON.stringify({ committed, conflicts: [], headSeq: seq }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				}),
+			);
+		}
 		return Promise.resolve(
 			new Response(
 				JSON.stringify({
-					serverChanges: [],
-					successes: body.clientChanges.map((c: SyncChangePayload) => ({ thash: c.thash, mtime: srvTime })),
+					appEtag: null,
+					headSeq: seq,
+					nextSeq: seq,
+					hasMore: false,
+					resetRequired: false,
+					changes: [],
 				}),
-				{
-					status: 200,
-					headers: { 'content-type': 'application/json', 'x-server-time': new Date(srvTime).toISOString() },
-				},
+				{ status: 200, headers: { 'content-type': 'application/json' } },
 			),
 		);
 	}) as typeof fetch;
 
 	try {
-		await adaptor._syncOneUnlocked(server1, false);
-		assertEquals(sentBodies[0].body.clientChanges[0].baseMtime, null);
-		const afterS1 = [...tiddlersStore.values()][0];
-		assert(afterS1.mtime.getTime() >= localMtimeMs, 'Slower server1 clock must not lower local mtime');
+		const res1 = await adaptor._syncOneUnlocked(server, false);
+		const push1 = sentOps.find((o) => o.op === 'sync_push') as
+			| { changes: Array<{ baseSeq: number | null }> }
+			| undefined;
+		assert(push1, 'first sync must issue sync_push');
+		assertEquals(push1.changes[0].baseSeq, null);
+		const afterSync1 = [...tiddlersStore.values()][0] as unknown as Record<string, unknown>;
+		assert((afterSync1.mtime as Date).getTime() >= localMtimeMs, 'Slower server clock must not lower local mtime');
+		assertEquals(afterSync1.dirty, 0);
+		assertEquals(afterSync1.syncedSeq, 1);
+		assertEquals(res1.lastSeq, 1);
 
-		// Syncing Server 2 STILL sees MultiNote as dirty and sends baseMtime: null (not Server 1's baseMtime!)
-		await adaptor._syncOneUnlocked(server2, false);
-		assertEquals(sentBodies[1].body.clientChanges.length, 1);
-		assertEquals(sentBodies[1].body.clientChanges[0].baseMtime, null);
-
-		// Re-syncing Server 1 sees NO dirty changes now that both servers have synced this edit
-		await adaptor._syncOneUnlocked(server1, false);
-		assertEquals(sentBodies[2].body.clientChanges.length, 0);
+		// Re-syncing sees NO dirty changes and skips sync_push
+		sentOps.length = 0;
+		await adaptor._syncOneUnlocked({ ...server, lastSeq: 1 }, false);
+		assertEquals(sentOps.filter((o) => o.op === 'sync_push').length, 0);
+		assertEquals(sentOps.filter((o) => o.op === 'sync_pull').length, 1);
 	} finally {
 		globalThis.fetch = origFetch;
 	}
@@ -802,7 +829,7 @@ Deno.test('Multi-tab sync: withSyncLock serializes overlapping sync() calls acro
 		}
 		timeline.push(`${clientId}-end`);
 		return new Response(
-			JSON.stringify({ serverChanges: [], successes: [] }),
+			JSON.stringify({ appEtag: null, headSeq: 0, nextSeq: 0, hasMore: false, resetRequired: false, changes: [] }),
 			{ status: 200, headers: { 'content-type': 'application/json' } },
 		);
 	}) as typeof fetch;
@@ -941,10 +968,13 @@ Deno.test('Security headers: X-Client-Id sent on POST /tid.dly and zero credenti
 	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
 		sentHeaders.push((init?.headers ?? {}) as Record<string, string>);
 		return Promise.resolve(
-			new Response(JSON.stringify({ serverChanges: [], successes: [] }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' },
-			}),
+			new Response(
+				JSON.stringify({ appEtag: null, headSeq: 0, nextSeq: 0, hasMore: false, resetRequired: false, changes: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				},
+			),
 		);
 	}) as typeof fetch;
 

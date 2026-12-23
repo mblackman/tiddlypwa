@@ -1,6 +1,5 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
-
-const blobCacheSource = Deno.readTextFileSync('./plugins/tiddlypwa/blob_cache.js');
+import * as blobCacheMod from '../../src/client/shared/blob_cache.ts';
 
 interface BlobLruCacheStats {
 	entries: number;
@@ -42,9 +41,7 @@ interface BlobCacheExports {
 }
 
 function loadBlobCache(): BlobCacheExports {
-	const mod: { exports: Partial<BlobCacheExports> } = { exports: {} };
-	new Function('module', 'exports', blobCacheSource)(mod, mod.exports);
-	return mod.exports as BlobCacheExports;
+	return blobCacheMod as unknown as BlobCacheExports;
 }
 
 Deno.test('BlobLruCache: constants, get/set, LRU eviction, oversized entries, delete, clear, and stats', () => {

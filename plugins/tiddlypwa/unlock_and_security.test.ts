@@ -2,7 +2,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
-const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
+const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 const qrMacroSource = Deno.readTextFileSync('./plugins/tiddlypwa/macro-qrcode.js');
 const argonSource = Deno.readTextFileSync('./plugins/tiddlypwa/argon2ian.js');
 
@@ -198,10 +198,10 @@ Deno.test('P1-8 & P3-3: macro-qrcode escapes errors and formatBytes(0) returns 0
 	assert(out.includes('&lt;img'));
 
 	// formatBytes(0) and P0-2 / P1-8 checks inside main.js
-	assert(mainSource.includes("if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '0 bytes'"));
+	assert(/if \(!bytes \|\| !Number\.isFinite\(bytes\) \|\| bytes <= 0\) return ['"]0 bytes['"]/.test(mainSource));
 	assert(mainSource.includes('verify_auth'));
-	assert(mainSource.includes('$tw.utils.htmlEncode(endpoint'));
-	assert(mainSource.includes('$tw.utils.htmlEncode(title)'));
+	assert(mainSource.includes('.utils.htmlEncode(endpoint'));
+	assert(mainSource.includes('.utils.htmlEncode(title)'));
 });
 
 Deno.test('P1-3: ArgonWorker rejects ready and pending hashes when Worker emits error', async () => {

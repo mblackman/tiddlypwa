@@ -1,29 +1,13 @@
 import { assertEquals, assertRejects } from '@std/assert';
-
-const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
+import * as encodingMod from '../../src/client/shared/encoding.ts';
 
 interface MockBlobInstance {
 	parts: Uint8Array[];
 	options: { type: string };
 }
 
-interface EncodingExports {
-	decodeDataToBlob(buf: ArrayBuffer | ArrayBufferView, mime: string): Promise<Blob>;
-	encodeBinaryBytes(bytes: Uint8Array, pad: number): Promise<Uint8Array>;
-	decodeDataToBytes(buf: ArrayBuffer | ArrayBufferView): Promise<Uint8Array>;
-}
-
-function loadEncoding(mockAtob = atob): EncodingExports {
-	const _tw = { browser: true };
-	const moduleFn = new Function(
-		'$tw',
-		'module',
-		'atob',
-		encodingSource.replace('(function () {', '').replace('})();', ''),
-	);
-	const module: { exports: Partial<EncodingExports> } = { exports: {} };
-	moduleFn(_tw, module, mockAtob);
-	return module.exports as EncodingExports;
+function loadEncoding() {
+	return encodingMod;
 }
 
 Deno.test('decodeDataToBlob returns correct Blob for binary data', async () => {
@@ -37,7 +21,7 @@ Deno.test('decodeDataToBlob returns correct Blob for binary data', async () => {
 		}
 	} as unknown as typeof Blob;
 	try {
-		const mod = loadEncoding((s: string) => s);
+		const mod = loadEncoding();
 
 		// Create a mock binary buffer
 		// Flags: 1 (isBin)
@@ -60,7 +44,7 @@ Deno.test('decodeDataToBlob returns correct Blob for binary data', async () => {
 });
 
 Deno.test('decodeDataToBlob rejects gzipped data', async () => {
-	const mod = loadEncoding((s: string) => s);
+	const mod = loadEncoding();
 
 	// Flags: 2 (isGzipped)
 	const buffer = new ArrayBuffer(5);

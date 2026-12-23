@@ -8,45 +8,18 @@ caption: Save App Wiki
 <p>TiddlyWiki single-file password must not be used when doing this, please disable it: {{$:/core/ui/Buttons/encryption}}</p>
 </$reveal>
 <$reveal type="nomatch" state="$:/isEncrypted" text="yes">
-<p>TiddlyPWA stores your content tiddlers in browser storage and syncs it with servers, making it all separate from the wiki HTML file.
-However, that file (which we call "the app wiki") still stores ''plugins'' and ''themes'', and you need to update it when installing those.
-<small>Some very basic wiki settings like the title, subtitle, palette, theme and favicon get saved there too.</small></p>
+<p>TiddlyPWA stores your content tiddlers and installed plugins in encrypted browser storage and syncs them automatically. The app shell HTML is served from the server default.</p>
 
-<$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0">
-<p>You do not have sync servers configured, so you can only use the advanced options below to manage it manually.</p>
-</$reveal>
-<$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0">
-<$reveal type="match" state="$:/status/TiddlyPWAUploading" text="yes">
-<p>Uploading…</p>
-</$reveal>
-<$reveal type="nomatch" state="$:/status/TiddlyPWAUploading" text="yes">
-
-You can
-<$button>
-<$action-sendmessage $message="tiddlypwa-upload-app-wiki" publishFilter={{$:/plugins/mblackman/tiddlypwa/app-filter}} />
-upload the app wiki to sync servers
-</$button>
-now.
-</$reveal>
-</$reveal>
-
-<details>
-<summary>Advanced options…</summary>
-<p>You can upload it to a sync server you are not currently syncing with:</p>
-<$transclude $tiddler="$:/plugins/mblackman/tiddlypwa/upload-app-form" $mode="block"/>
 <p>
-You can also
+You can download a standalone copy of the app wiki locally:
 <$button>
 <$action-sendmessage $message="tm-download-file" publishFilter={{$:/plugins/mblackman/tiddlypwa/app-filter}} />
-save it locally
+Save locally
 </$button>.
 </p>
-</details>
-
-<p>{{$:/status/TiddlyPWAUploadResult}}</p>
 
 <details>
-<summary>Which tiddlers are saved in the app wiki?…</summary>
+<summary>Which tiddlers are included in the app wiki?</summary>
 <ul>
 <$list filter={{$:/plugins/mblackman/tiddlypwa/app-filter}}>
 <li><<currentTiddler>></li>

@@ -117,6 +117,9 @@ Formatted with `deno fmt`.
 			// Mark the adaptor as released too (matters if we got here via the timeout)
 			$tw.syncadaptor.releaseBoot?.();
 			callback();
+			if (typeof globalThis !== 'undefined' && typeof globalThis.__tiddlypwaMarkBootHealthy === 'function') {
+				globalThis.__tiddlypwaMarkBootHealthy();
+			}
 			triggerSplashExit();
 		};
 		const timer = setTimeout(release, MAX_WAIT_MS);

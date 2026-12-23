@@ -1,0 +1,91 @@
+title: $:/plugins/mblackman/tiddlypwa/config-plugins
+tags: $:/tags/ControlPanel/TiddlyPWA
+caption: Plugins
+list-after: $:/plugins/mblackman/tiddlypwa/config-storage
+
+!! Plugin Management
+
+Plugins, themes, languages, and custom modules are stored encrypted in browser storage and synced end-to-end with your wiki. Pure themes, languages, and WikiText plugins apply live without reloading; code plugins activate on the next reload.
+
+<$reveal type="match" state="$:/status/TiddlyPWASafeMode" text="yes" tag="div">
+@@.tc-tiddler-info
+''Safe Mode Active'': User plugins are temporarily skipped while your encrypted vault remains accessible. Disable or roll back any problematic plugin below, then reload normally.
+@@
+</$reveal>
+
+<$reveal type="match" state="$:/status/RequireReloadDueToPluginChange" text="yes" tag="div">
+<p>
+''Reload required:'' Plugin changes are saved locally.
+<$button message="tiddlypwa-reload-plugins">Reload now to activate</$button>
+</p>
+</$reveal>
+
+!!! Installed Plugins & Themes
+
+<table>
+<thead>
+<tr>
+<th>Plugin</th>
+<th>Type</th>
+<th>Version</th>
+<th>Status</th>
+<th>Actions</th>
+</tr>
+</thead>
+<tbody>
+<$list filter="[all[tiddlers]has[plugin-type]!prefix[$:/temp/]!title[$:/Import]!title[$:/core]!title[$:/plugins/mblackman/tiddlypwa]!title[$:/plugins/mblackman/web-app-manifest]sort[title]]" variable="pluginTitle">
+<$let disabledFlag={{{ [[$:/config/Plugins/Disabled/]addsuffix<pluginTitle>] }}} isDisabled={{{ [<disabledFlag>get[text]trim[]match[yes]] }}}>
+<tr>
+<td><$link to=<<pluginTitle>>/></td>
+<td><$text text={{{ [<pluginTitle>get[plugin-type]] }}}/></td>
+<td><$text text={{{ [<pluginTitle>get[version]] }}}/></td>
+<td>
+<$list filter="[<isDisabled>match[yes]]" variable="_">Disabled</$list>
+<$list filter="[<isDisabled>!match[yes]]" variable="_">Active</$list>
+</td>
+<td>
+<$button>
+<$action-sendmessage $message="tiddlypwa-toggle-plugin-disabled" title=<<pluginTitle>>/>
+<$list filter="[<isDisabled>match[yes]]" variable="_">Enable</$list>
+<$list filter="[<isDisabled>!match[yes]]" variable="_">Disable</$list>
+</$button>
+</td>
+</tr>
+</$let>
+</$list>
+</tbody>
+</table>
+
+<$list filter="[{$:/status/TiddlyPWARawMarkupWikifiedPlugins}!is[blank]]" variable="rawWarn">
+
+!!! RawMarkupWikified Compatibility Notice
+
+The following plugins use `$:/tags/RawMarkupWikified/*`, which cannot be evaluated before TiddlyWiki boots in encrypted pre-boot mode:
+
+<$list filter="[{$:/status/TiddlyPWARawMarkupWikifiedPlugins}splitregexp[\n]!is[blank]]" variable="warnTitle">
+* <$link to=<<warnTitle>>/>
+</$list>
+</$list>
+
+<$list filter="[{$:/status/TiddlyPWARemovedBundledPlugins}!is[blank]]" variable="removedList">
+
+!!! Removed Default Plugins & Themes
+
+<$list filter="[{$:/status/TiddlyPWARemovedBundledPlugins}splitregexp[\n]!is[blank]]" variable="removedTitle">
+* <$text text=<<removedTitle>>/> <$button><$action-sendmessage $message="tiddlypwa-restore-bundled-plugin" title=<<removedTitle>>/>Restore Default</$button>
+</$list>
+</$list>
+
+!!! Snapshots & Recovery
+
+Rolling back to a prior snapshot writes a new encrypted forward revision so the recovery syncs across all devices.
+
+<$list filter="[{$:/status/TiddlyPWAPluginSnapshots}jsonindexes[]]" variable="idx">
+<$let snapId={{{ [{$:/status/TiddlyPWAPluginSnapshots}jsonget<idx>,[id]] }}} snapReason={{{ [{$:/status/TiddlyPWAPluginSnapshots}jsonget<idx>,[reason]] }}} snapCount={{{ [{$:/status/TiddlyPWAPluginSnapshots}jsonget<idx>,[count]] }}}>
+* <$text text=<<snapReason>>/> (<$text text=<<snapCount>>/> boot items) <$button><$action-sendmessage $message="tiddlypwa-rollback-plugin-snapshot" snapshotId=<<snapId>>/>Roll Back</$button>
+</$let>
+</$list>
+
+<p>
+<$button message="tiddlypwa-open-safe-mode">Open in Safe Mode</$button>
+</p>

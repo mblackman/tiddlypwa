@@ -4,7 +4,7 @@ function readPluginFile(name: string): string {
 	return Deno.readTextFileSync(`./plugins/tiddlypwa/${name}`);
 }
 
-Deno.test('Control Panel settings expose 6 consolidated tabs in deterministic order', () => {
+Deno.test('Control Panel settings expose 7 consolidated tabs in deterministic order', () => {
 	const expectedTabs = [
 		{ file: 'config-sync.tid', caption: 'Sync', after: null },
 		{ file: 'config-devices.tid', caption: 'Devices', after: '$:/plugins/mblackman/tiddlypwa/config-sync' },
@@ -27,6 +27,11 @@ Deno.test('Control Panel settings expose 6 consolidated tabs in deterministic or
 			file: 'config-storage.tid',
 			caption: 'Storage & Trash',
 			after: '$:/plugins/mblackman/tiddlypwa/config-capture',
+		},
+		{
+			file: 'config-plugins.tid',
+			caption: 'Plugins',
+			after: '$:/plugins/mblackman/tiddlypwa/config-storage',
 		},
 	];
 
@@ -149,9 +154,25 @@ Deno.test('Consolidated settings preserve config keys, widget messages, and tran
 		assert(storageSrc.includes(key), `config-storage.tid missing ${key}`);
 	}
 
-	const mainSrc = readPluginFile('main.js');
+	const mainSrc = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 	assert(
-		mainSrc.includes("text: '$:/plugins/mblackman/tiddlypwa/config-sync'"),
+		/text:\s*['"]\$:\/plugins\/mblackman\/tiddlypwa\/config-sync['"]/.test(mainSrc),
 		'openConflictsView() must select config-sync where conflicts are surfaced',
 	);
+	const pluginsSrc = readPluginFile('config-plugins.tid');
+	for (
+		const key of [
+			'tiddlypwa-reload-plugins',
+			'tiddlypwa-toggle-plugin-disabled',
+			'tiddlypwa-restore-bundled-plugin',
+			'tiddlypwa-rollback-plugin-snapshot',
+			'tiddlypwa-open-safe-mode',
+			'$:/status/TiddlyPWAPluginSnapshots',
+			'$:/status/TiddlyPWARemovedBundledPlugins',
+			'$:/status/TiddlyPWARawMarkupWikifiedPlugins',
+		]
+	) {
+		assert(pluginsSrc.includes(key), `config-plugins.tid missing ${key}`);
+	}
+	assertEquals(pluginsSrc.includes('\u2014'), false, 'config-plugins.tid must not contain em-dashes');
 });

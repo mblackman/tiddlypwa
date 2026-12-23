@@ -1,0 +1,731 @@
+/**
+ * Unlock Bootstrap Flow (`_getStatus` + `afterUnlock`):
+ * URL pairing/clip scrubbing, IDB v2 opening, preboot session handoff,
+ * biometric/PRF unlock, bootstrap.json discovery, Argon2id/Recovery Key unlock,
+ * and post-unlock initialization (`src/client/crypto/bootstrap-flow.ts`).
+ */
+
+import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
+import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
+import { b64dec, b64enc } from '../shared/encoding.ts';
+import { adb, type BiometricSessionRecord, getTw, type PwaStorageHost, utfenc } from '../shared/runtime.ts';
+import { IdbStore } from '../storage/idb-store.ts';
+import { clearTwLocationHash, isSafariNonStandalone, suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
+
+interface ArgonWorkerClass {
+	hashOnce: (pw: Uint8Array, salt: Uint8Array, opts: Record<string, number>) => Promise<Uint8Array<ArrayBuffer>>;
+	disposePrewarmed?: () => void;
+}
+
+interface PrebootSessionGlobal {
+	__TIDDLYPWA_PREBOOT_SESSION__?: {
+		basebits?: Uint8Array<ArrayBuffer>;
+		enckeys?: CryptoKey[];
+		mackey?: CryptoKey;
+		pushKey?: CryptoKey | null;
+		deviceMetaKey?: CryptoKey | null;
+		shareMetaKey?: CryptoKey | null;
+	};
+}
+
+export async function runGetStatus(
+	host: PwaStorageHost,
+	getArgonWorker: () => ArgonWorkerClass,
+): Promise<void> {
+	const $tw = getTw();
+	if (!host.browserToken) {
+		host.browserToken = await b64enc(crypto.getRandomValues(new Uint8Array(12)));
+	}
+	host.ensureTabCoordinator();
+	let pairToken: string | null = null;
+	let pairSalt: string | null = null;
+	let pairKey: string | null = null;
+	let searchToken: string | null = null;
+	let isPaired = false;
+
+	if (location.search && location.search.length > 1) {
+		try {
+			const searchParams = new URLSearchParams(location.search);
+			if (searchParams.has('token')) {
+				searchToken = searchParams.get('token');
+				searchParams.delete('token');
+				const remaining = searchParams.toString();
+				history.replaceState(
+					null,
+					'',
+					location.pathname + (remaining ? '?' + remaining : '') + location.hash,
+				);
+			}
+		} catch (e) {
+			console.error('Failed to scrub URL search token param', e);
+		}
+	}
+	if (location.hash.startsWith('#') && location.hash.length > 1) {
+		try {
+			const hashParams = new URLSearchParams(location.hash.slice(1));
+			if (hashParams.has('token')) pairToken = hashParams.get('token');
+			if (hashParams.has('salt')) pairSalt = hashParams.get('salt');
+			if (hashParams.has('key')) pairKey = hashParams.get('key');
+			const pairTicket = hashParams.get('ticket');
+			if (pairTicket) host._pendingPairingTicket = pairTicket;
+			if (pairToken || pairSalt || pairKey || pairTicket) {
+				isPaired = true;
+				history.replaceState(null, '', location.pathname + location.search);
+				clearTwLocationHash($tw);
+			}
+			const rawClipz = hashParams.get('clipz');
+			const rawClip = hashParams.get('clip');
+			if (rawClipz || rawClip) {
+				history.replaceState(null, '', location.pathname + location.search);
+				clearTwLocationHash($tw);
+				try {
+					await host.stageWebClipFromHashParam((rawClipz || rawClip)!, Boolean(rawClipz));
+				} catch (clipErr) {
+					console.error('Failed to decode/stage #clipz=/#clip= fragment:', clipErr);
+				}
+			}
+		} catch (e) {
+			console.error('Failed to parse URL hash pairing params', e);
+		}
+	}
+	try {
+		const osLaunch = host.getOsLaunch();
+		if (osLaunch && typeof osLaunch.parseActionFromUrl === 'function') {
+			const earlyAction = osLaunch.parseActionFromUrl(location.search);
+			if (earlyAction && earlyAction !== 'quick-capture') {
+				osLaunch.captureActionFromLocation?.(globalThis);
+			}
+		}
+	} catch (e) {
+		console.warn('Failed to capture early OS launch action:', e);
+	}
+	host.wiki.addTiddler({
+		title: '$:/status/TiddlyPWABiometricAvailable',
+		text: (typeof globalThis !== 'undefined' && globalThis.PublicKeyCredential && globalThis.isSecureContext)
+			? 'yes'
+			: 'no',
+	});
+	host.wiki.addTiddler({
+		title: '$:/status/TiddlyPWASafariInstallRecommended',
+		text: isSafariNonStandalone() ? 'yes' : 'no',
+	});
+
+	if (!host.db) {
+		try {
+			host.store = new IdbStore({
+				scopePath: host.getScopePath(),
+				legacyPath: location.pathname,
+				onVersionChange: () => {
+					host.db = null;
+				},
+			});
+			host.db = await host.store.open();
+		} catch (e) {
+			console.error(e);
+		}
+	}
+	const freshDb = !host.db || (
+		host.store && host.store.db === host.db
+			? !(await host.store.hasAnyTiddlers())
+			: await new Promise<boolean>((resolve) => {
+				host.db!.transaction('tiddlers').objectStore('tiddlers').openCursor().onsuccess = (evt) =>
+					resolve(!(evt.target as IDBRequest).result);
+			})
+	);
+	if (host.db) {
+		interface LocalMetaRecord {
+			salt?: Uint8Array<ArrayBuffer>;
+			keyEnvelope?: KeyEnvelopeV2 | null;
+			keyEnvelopeVersion?: number;
+		}
+		let lastMeta: LocalMetaRecord | null = null;
+		if (host.store && host.store.db === host.db) {
+			lastMeta = (await host.store.getMetadata()) as LocalMetaRecord | null;
+		} else {
+			const meta = (await adb(host.db.transaction('metadata').objectStore('metadata').getAll())) as LocalMetaRecord[];
+			if (meta.length > 0) lastMeta = meta[meta.length - 1];
+		}
+		if (lastMeta) {
+			if (!host.salt && lastMeta.salt) {
+				host.salt = lastMeta.salt;
+			}
+			if (!host.keyEnvelope && lastMeta.keyEnvelope) {
+				host.keyEnvelope = lastMeta.keyEnvelope;
+				host.keyEnvelopeVersion = lastMeta.keyEnvelopeVersion || 0;
+			}
+		}
+	}
+
+	const gPre = globalThis as unknown as PrebootSessionGlobal;
+	if (!host.enckeys && typeof globalThis !== 'undefined' && gPre.__TIDDLYPWA_PREBOOT_SESSION__) {
+		const preSession = gPre.__TIDDLYPWA_PREBOOT_SESSION__;
+		delete gPre.__TIDDLYPWA_PREBOOT_SESSION__;
+		try {
+			if (preSession.basebits) {
+				host.basebits = preSession.basebits;
+				await host.deriveKeysFromBasebits(host.basebits);
+			} else if (preSession.enckeys && preSession.mackey) {
+				host.enckeys = preSession.enckeys;
+				host.mackey = preSession.mackey;
+				host.pushKey = preSession.pushKey || null;
+				host.deviceMetaKey = preSession.deviceMetaKey || null;
+				host.shareMetaKey = preSession.shareMetaKey || null;
+			}
+		} catch (e) {
+			console.warn('Failed to consume pre-boot session keys:', e);
+		}
+	}
+
+	if (host.db && !host.enckeys) {
+		const lastSession = await host.getSessionRecord();
+		if (lastSession) {
+			if (lastSession.mode === 'biometric_prf') {
+				host.biometricSession = lastSession as unknown as BiometricSessionRecord;
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
+			} else if (lastSession.enckeys && lastSession.mackey) {
+				host.enckeys = lastSession.enckeys as CryptoKey[];
+				host.mackey = lastSession.mackey as CryptoKey;
+				host.pushKey = (lastSession.pushKey as CryptoKey | null) || null;
+				host.deviceMetaKey = (lastSession.deviceMetaKey as CryptoKey | null) || null;
+				host.shareMetaKey = (lastSession.shareMetaKey as CryptoKey | null) || null;
+				host.watcherSignKey = (lastSession.watcherSignKey as CryptoKey | null) || null;
+				host.watcherPubKeyB64 = (lastSession.watcherPubKeyB64 as string | null) || null;
+			}
+		}
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: host.enckeys ? 'yes' : 'no' });
+	}
+
+	if (pairKey && !host.enckeys) {
+		try {
+			const rawKey = b64dec(pairKey);
+			if (rawKey && rawKey.byteLength === 32) {
+				host.basebits = rawKey;
+				if (pairSalt) {
+					host.salt = b64dec(pairSalt);
+				}
+				await host.deriveKeysFromBasebits(host.basebits);
+				let pairServerUrl: string | null = null;
+				if (pairToken) {
+					pairServerUrl = new URL('/tid.dly', document.location.href).href;
+					try {
+						const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
+						if (bResp.ok) {
+							const bData = (await bResp.json()) as {
+								endpoint?: string;
+								keyEnvelope?: KeyEnvelopeV2;
+								keyEnvelopeVersion?: number;
+							};
+							if (typeof bData.endpoint === 'string' && bData.endpoint) {
+								pairServerUrl = new URL(bData.endpoint, document.location.href).href;
+							}
+							if (bData.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid) {
+								host.keyEnvelope = bData.keyEnvelope;
+								host.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
+								if (!host.salt && bData.keyEnvelope.passphraseSlot?.salt) {
+									host.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
+								}
+							}
+						}
+					} catch (_e) {
+						// Fallback to /tid.dly
+					}
+				}
+				let authOk = true;
+				if (freshDb && pairToken && pairServerUrl) {
+					const authRes = await host.verifyAuthWithServer(pairServerUrl, pairToken);
+					if (!authRes.ok && authRes.reason === 'EAUTH') {
+						authOk = false;
+					}
+				}
+				const ok = authOk && (await host.initialRead());
+				if (ok) {
+					host.logger.log('Unlocked directly via instant-pairing key');
+					host.modal?.close();
+					delete host.modal;
+					if (freshDb && host.salt) {
+						await host.saveMetadata();
+					}
+					if (pairToken && pairServerUrl) {
+						await host.putPrimarySyncServer({
+							url: pairServerUrl,
+							token: pairToken,
+							lastSeq: 0,
+							lastSync: new Date(0),
+						});
+						host.backgroundSync();
+					}
+					afterUnlock(host, freshDb);
+					return;
+				} else {
+					host.enckeys = undefined;
+					host.mackey = undefined;
+					host.basebits = undefined;
+				}
+			}
+		} catch (e) {
+			console.error('Instant pairing key failed:', e);
+			host.enckeys = undefined;
+			host.mackey = undefined;
+			host.basebits = undefined;
+		}
+	}
+
+	const hasSyncedPrfSlots = Array.isArray(host.keyEnvelope?.prfSlots) && host.keyEnvelope!.prfSlots!.length > 0;
+	if ((host.biometricSession || hasSyncedPrfSlots) && !host.enckeys) {
+		let bioUnlocked = false;
+		host.releaseBoot();
+		await new Promise<void>((resolve) => {
+			const doBiometric = async () => {
+				host.modal?.setProgress(null, 'Authenticating with biometrics…');
+				try {
+					if (host.biometricSession) {
+						await host.unlockWithBiometrics(host.biometricSession);
+					} else if (host.keyEnvelope?.prfSlots) {
+						await host.unlockWithSyncedPrfSlots(host.keyEnvelope.prfSlots);
+					}
+					bioUnlocked = true;
+					host.modal?.close();
+					delete host.modal;
+					resolve();
+				} catch (e) {
+					const err = e as { name?: string; message?: string } | null;
+					console.warn('Biometric unlock failed or cancelled:', e);
+					const isCancel = err?.name === 'NotAllowedError' || err?.name === 'AbortError';
+					const msg = isCancel
+						? 'Biometric unlock was cancelled. Please use password.'
+						: `Biometric unlock failed (${
+							$tw.utils.htmlEncode(err?.message || 'hardware error')
+						}). Please use password.`;
+					host.modal?.setFeedback(`<p class="tiddlypwa-form-error">${msg}</p>`);
+					host.modal?.clearBiometricPrompt();
+					host.modal?.showForm();
+					resolve();
+				}
+			};
+			host.modal?.showBiometricPrompt(doBiometric, () => {
+				host.modal?.showForm();
+				resolve();
+			});
+		});
+		if (bioUnlocked) {
+			afterUnlock(host, false);
+			return;
+		}
+	}
+
+	if (!host.enckeys) {
+		let bootstrapEndpoint: { url?: string; token?: string } | undefined;
+		let serverState: string | null = null;
+		let envelopeUpdatedFromBootstrap = false;
+		const [weAreScrewed, missingWarning] = host.missingFeaturesWarning();
+		const seemsLikeDocs = $tw.wiki.getTiddlersWithTag('TiddlyPWA Docs').length > 0;
+
+		if (freshDb) {
+			host.modal?.setProgress(null, 'Checking sync server…');
+			const giveUp = new AbortController();
+			host.modal?.showGiveUpButtonDelayed(6900, () => giveUp.abort());
+			if (seemsLikeDocs) {
+				host.modal?.showModalDelayed(6900);
+			}
+			try {
+				const resp = await fetch('bootstrap.json', {
+					signal: giveUp.signal,
+					cache: 'no-store',
+				});
+				const { state, endpoint, salt, keyEnvelope, keyEnvelopeVersion } = (await resp.json()) as {
+					state?: string;
+					endpoint?: string;
+					salt?: string;
+					keyEnvelope?: KeyEnvelopeV2;
+					keyEnvelopeVersion?: number;
+				};
+				serverState = state || null;
+				if (
+					(endpoint && typeof endpoint !== 'string') || (state && typeof state !== 'string') ||
+					(salt && typeof salt !== 'string')
+				) {
+					host.modal?.setFeedback(
+						'<p class="tiddlypwa-form-error">Server returned unexpected types in bootstrap.json.</p>',
+					);
+				}
+				if (keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(keyEnvelope).valid) {
+					host.keyEnvelope = keyEnvelope;
+					host.keyEnvelopeVersion = typeof keyEnvelopeVersion === 'number' ? keyEnvelopeVersion : 0;
+					envelopeUpdatedFromBootstrap = true;
+				}
+				bootstrapEndpoint = endpoint ? { url: endpoint } : undefined;
+				host.modal?.abortGiveUpButton();
+				host.modal?.setFeedback('');
+				let askToken = true;
+				let askSalt = true;
+
+				if (state === 'docs') {
+					host.modal?.close();
+					delete host.modal;
+					if (host.db) {
+						host.db.close();
+						await adb(indexedDB.deleteDatabase(`tiddlypwa:${location.pathname}`));
+					}
+					host.db = undefined;
+					suppressSyncerBeforeUnload($tw);
+					host.wiki.addTiddler({ title: '$:/status/TiddlyPWADocsMode', text: 'yes' });
+					return;
+				}
+				if (weAreScrewed) {
+					host.modal?.setBody('<p>Oops…</p>');
+					host.modal?.setFeedback(missingWarning);
+					host.modal?.showForm(true);
+					return;
+				}
+				const safeEndpointHtml = $tw.utils.htmlEncode(endpoint || '');
+				if (state === 'localonly') {
+					host.modal?.setBody(`
+						<p>Welcome to your new local-only wiki!</p>
+						<p>This wiki is not hosted on a sync server and will not automatically start to synchronize your data. However, you can always add sync servers later in the settings!</p>
+						<p><strong>Make up a strong password</strong> to protect the content of the wiki.</p>
+					`);
+					askToken = false;
+					host.modal?.setFresh();
+				} else if (state === 'fresh') {
+					host.modal?.setBody(`
+						<p>Welcome to your new synchronized wiki!</p>
+						<p>Paste the token given to you by the administrator of the sync server <code>${safeEndpointHtml}</code> and <strong>make up a strong password</strong>.</p>
+						<p>The password will be used to encrypt your data, hiding the content from the server and, if you choose not to use the "remember password" option, against unauthorized users of this device.</p>
+						<p>You will have to use that password to open this wiki on all synchronized devices/browsers.</p>
+					`);
+					host.modal?.setFresh();
+				} else if (state === 'existing') {
+					host.modal?.setBody(`
+						<p>Welcome back to your synchronized wiki!</p>
+						<p>Log in using your credentials below. You are using the sync server <code>${safeEndpointHtml}</code>.</p>
+					`);
+					askSalt = false;
+					if (host.keyEnvelope?.passphraseSlot?.salt) {
+						host.salt = b64dec(host.keyEnvelope.passphraseSlot.salt);
+					} else if (salt) {
+						host.salt = b64dec(salt);
+					}
+					if (host.keyEnvelope?.recoverySlot) {
+						host.modal?.enableRecoveryKeyOption();
+					}
+					host.afterSyncOnceHook = async () => {
+						await host.firstChange();
+						host.openStartupStory();
+					};
+				} else {
+					host.modal?.setBody(`
+						<p>We are not quite sure what happened on the sync server...</p>
+						<p>Try to log in using your credentials below anyway?</p>
+					`);
+				}
+				if (isPaired) {
+					host.modal?.setPairedNotice(
+						'📱 <strong>Device Paired</strong>: Sync server and token configured from pairing link. Enter your master password below.',
+					);
+				}
+				if (pairToken) {
+					if (!bootstrapEndpoint) bootstrapEndpoint = {};
+					bootstrapEndpoint.token = pairToken;
+				}
+				if (pairSalt) {
+					try {
+						host.salt = b64dec(pairSalt);
+						askSalt = false;
+					} catch (e) {
+						console.error('Failed to decode pairSalt', e);
+					}
+				}
+				if (askToken) {
+					if (!bootstrapEndpoint) {
+						host.modal?.setFeedback(
+							`<p class="tiddlypwa-form-error">Server is misconfigured: missing endpoint for state '${
+								$tw.utils.htmlEncode(state || '')
+							}'.</p>`,
+						);
+					}
+					let initialToken = bootstrapEndpoint?.token;
+					if (!initialToken) {
+						initialToken = searchToken || undefined;
+					}
+					if (initialToken && bootstrapEndpoint) {
+						bootstrapEndpoint.token = initialToken;
+					}
+					host.modal?.addTokenInput(
+						(e) => {
+							if (!bootstrapEndpoint) bootstrapEndpoint = {};
+							bootstrapEndpoint.token = e.target.value.trim();
+						},
+						initialToken,
+						isPaired && Boolean(pairToken),
+					);
+				}
+				if (askSalt) {
+					const validateSaltText = (rawSalt: string) => {
+						const saltText = String(rawSalt || '').trim();
+						if (saltText.length === 0) return '';
+						if (saltText.length < 16) return 'The salt is too short';
+						try {
+							b64dec(saltText);
+							return '';
+						} catch (_e) {
+							return 'Could not decode the salt';
+						}
+					};
+					host.modal?.setSaltValidator(validateSaltText);
+					host.modal?.addSaltInput((e) => {
+						const saltText = e.target.value.trim();
+						const errMsg = validateSaltText(saltText);
+						if (saltText.length === 0) {
+							host.salt = undefined;
+							host.modal?.setFeedback('');
+						} else if (errMsg) {
+							host.salt = undefined;
+							host.modal?.setFeedback(`<p class="tiddlypwa-form-error">${$tw.utils.htmlEncode(errMsg)}</p>`);
+						} else {
+							host.salt = b64dec(saltText);
+							host.modal?.setFeedback('');
+						}
+					});
+				}
+				host.modal?.showForm();
+			} catch (e) {
+				console.error(e);
+				host.modal?.abortGiveUpButton();
+				host.modal?.setBody(`
+					<p>Oops, looks like there is no information about the current server to be found!</p>
+					<p>Oh well, synchronization can be set up later in the settings.</p>
+				`);
+				host.modal?.showForm();
+			}
+		} else {
+			try {
+				const ctrl = new AbortController();
+				const timer = setTimeout(() => ctrl.abort(), 2500);
+				try {
+					const resp = await fetch('bootstrap.json', { signal: ctrl.signal, cache: 'no-store' });
+					if (resp.ok) {
+						const bData = (await resp.json()) as {
+							keyEnvelope?: KeyEnvelopeV2;
+							keyEnvelopeVersion?: number;
+						};
+						if (
+							bData.keyEnvelope &&
+							cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid &&
+							(!host.keyEnvelope ||
+								(typeof bData.keyEnvelopeVersion === 'number' &&
+									bData.keyEnvelopeVersion >= (host.keyEnvelopeVersion || 0)))
+						) {
+							host.keyEnvelope = bData.keyEnvelope;
+							host.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
+							host.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
+							envelopeUpdatedFromBootstrap = true;
+						}
+					}
+				} finally {
+					clearTimeout(timer);
+				}
+			} catch (_e) {
+				// Offline or local-only wiki: fall back cleanly to local IndexedDB metadata
+			}
+			if (host.keyEnvelope?.recoverySlot) {
+				host.modal?.enableRecoveryKeyOption();
+			}
+			host.modal?.setBody('<p>Welcome back! Please enter your password.</p>');
+			host.modal?.showForm();
+		}
+
+		host.releaseBoot();
+		const AW = getArgonWorker();
+		try {
+			let checked = false;
+			let createdNewV2 = false;
+			while (!checked && host.modal) {
+				const secret = await host.modal.formSubmitted();
+				const usingRecovery = typeof host.modal.isRecoveryMode === 'function' && host.modal.isRecoveryMode();
+				host.modal.setProgress(null, usingRecovery ? 'Unwrapping recovery key…' : 'Deriving encryption keys…');
+				if (!host.salt) {
+					if (host.keyEnvelope?.passphraseSlot?.salt) {
+						host.salt = b64dec(host.keyEnvelope.passphraseSlot.salt);
+					} else {
+						host.salt = crypto.getRandomValues(new Uint8Array(32));
+						if (freshDb && !host.keyEnvelope && serverState !== 'existing') {
+							createdNewV2 = true;
+						}
+					}
+				}
+				try {
+					let basebits: Uint8Array<ArrayBuffer>;
+					if (host.keyEnvelope) {
+						if (usingRecovery) {
+							basebits = await cryptoEnvelope.unwrapDekWithRecoveryKey({
+								envelope: host.keyEnvelope,
+								recoveryKey: secret,
+							});
+						} else {
+							const kdf = host.keyEnvelope.kdf || cryptoEnvelope.DEFAULT_KDF_PARAMS;
+							const slotSalt = b64dec(host.keyEnvelope.passphraseSlot.salt);
+							host.salt = slotSalt;
+							console.time('hash');
+							const kekBytes = await AW.hashOnce(utfenc.encode(secret), slotSalt, {
+								m: kdf.m,
+								t: kdf.t,
+								p: kdf.p,
+							});
+							console.timeEnd('hash');
+							basebits = await cryptoEnvelope.unwrapDekWithKek({
+								envelope: host.keyEnvelope,
+								kekBytes,
+							});
+						}
+					} else if (createdNewV2 && host.salt) {
+						const kdf = cryptoEnvelope.DEFAULT_KDF_PARAMS;
+						basebits = crypto.getRandomValues(new Uint8Array(32));
+						console.time('hash');
+						const kekBytes = await AW.hashOnce(utfenc.encode(secret), host.salt, {
+							m: kdf.m,
+							t: kdf.t,
+							p: kdf.p,
+						});
+						console.timeEnd('hash');
+						host.keyEnvelope = await cryptoEnvelope.createV2Envelope({
+							dek: basebits,
+							kekBytes,
+							passphraseSalt: host.salt,
+							kdfParams: kdf,
+						});
+						host.keyEnvelopeVersion = 0;
+					} else {
+						throw new Error('Unsupported legacy v1 wiki format (v2 key envelope required).');
+					}
+					host.basebits = basebits;
+					await host.deriveKeysFromBasebits(host.basebits);
+					if (freshDb && bootstrapEndpoint?.url && bootstrapEndpoint?.token && serverState === 'existing') {
+						host.modal.setProgress(null, 'Verifying credentials with sync server…');
+						const authRes = await host.verifyAuthWithServer(bootstrapEndpoint.url, bootstrapEndpoint.token);
+						if (!authRes.ok) {
+							host.enckeys = undefined;
+							host.mackey = undefined;
+							host.basebits = undefined;
+							if (createdNewV2) {
+								host.keyEnvelope = null;
+								host.keyEnvelopeVersion = 0;
+								host.salt = undefined;
+								createdNewV2 = false;
+							}
+							const errMsg = authRes.reason === 'EAUTH'
+								? (usingRecovery ? 'Wrong recovery key or sync token!' : 'Wrong password or sync token!')
+								: `Could not verify password with sync server (${
+									$tw.utils.htmlEncode(authRes.reason || '')
+								}). Check your connection and try again.`;
+							host.modal.setFeedback(`<p class="tiddlypwa-form-error">${errMsg}</p>`);
+							checked = false;
+							continue;
+						}
+					}
+					checked = await host.initialRead();
+					if (!checked) {
+						host.enckeys = undefined;
+						host.mackey = undefined;
+						host.basebits = undefined;
+						if (createdNewV2) {
+							host.keyEnvelope = null;
+							host.keyEnvelopeVersion = 0;
+							host.salt = undefined;
+							createdNewV2 = false;
+						}
+						host.modal.setFeedback(
+							`<p class="tiddlypwa-form-error">${usingRecovery ? 'Wrong recovery key!' : 'Wrong password!'}</p>`,
+						);
+					}
+				} catch (e) {
+					const err = e as { name?: string; message?: string } | null;
+					console.error('Unlock failed:', e);
+					host.enckeys = undefined;
+					host.mackey = undefined;
+					host.basebits = undefined;
+					if (createdNewV2) {
+						host.keyEnvelope = null;
+						host.keyEnvelopeVersion = 0;
+						host.salt = undefined;
+						createdNewV2 = false;
+					}
+					let errMsg: string;
+					if (usingRecovery) {
+						errMsg = 'Invalid or wrong recovery key!';
+					} else if (host.keyEnvelope && err?.name === 'OperationError') {
+						errMsg = 'Wrong password!';
+					} else {
+						errMsg = `Unlock failed: ${$tw.utils.htmlEncode(err?.message || String(e))}`;
+					}
+					host.modal.setFeedback(`<p class="tiddlypwa-form-error">${errMsg}</p>`);
+					checked = false;
+				}
+			}
+		} finally {
+			AW.disposePrewarmed?.();
+		}
+		if (freshDb || envelopeUpdatedFromBootstrap) {
+			await host.saveMetadata();
+		}
+		if (bootstrapEndpoint?.url && bootstrapEndpoint?.token) {
+			await host.putPrimarySyncServer({
+				url: bootstrapEndpoint.url,
+				token: bootstrapEndpoint.token,
+				lastSeq: 0,
+				lastSync: new Date(0),
+			});
+			host.backgroundSync();
+		}
+	} else {
+		host.modal?.setProgress(0, 'Unlocking your wiki…');
+		await host.initialRead();
+	}
+	afterUnlock(host, freshDb);
+}
+
+export function afterUnlock(host: PwaStorageHost, freshDb: boolean): void {
+	const $tw = getTw();
+	host.reflectSplashCache();
+	if (host.modal) {
+		host.modal.close();
+		delete host.modal;
+	}
+	host.releaseBoot();
+	host.initVaultLock();
+	host.syncWakeLockPin();
+	host.syncAppBadge({ clearUnreadPush: true });
+	(async () => {
+		await host.drainStagedCaptures();
+		try {
+			const osLaunch = host.getOsLaunch();
+			if (osLaunch && typeof osLaunch.flushPending === 'function') {
+				await osLaunch.flushPending($tw);
+			}
+		} catch (e) {
+			console.warn('Failed to flush pending OS launch actions:', e);
+		}
+		await host.stripExpiredLocalTrashPayloads();
+		await host.updateTrashCount();
+		await host.reflectSyncServers();
+		host.reflectStorageInfo();
+		if (host.salt) {
+			host.wiki.addTiddler({
+				title: '$:/status/TiddlyPWASalt',
+				text: await b64enc(host.salt),
+			});
+		}
+		await host.probeBiometricCapabilities();
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWAMasterKeyInMemory',
+			text: host.basebits ? 'yes' : 'no',
+		});
+		host.reflectCryptoStatus();
+		await host.reflectPrfSlots();
+		await host.updatePairUrl({ mintTicket: true });
+	})().catch((e) => console.error(e));
+	host.ensureSaverHydrationWrapper();
+	void host.initServiceWorker();
+	if (freshDb && navigator.storage?.persist) {
+		navigator.storage.persist().then(() => host.reflectStorageInfo()).catch(() => {});
+	}
+}

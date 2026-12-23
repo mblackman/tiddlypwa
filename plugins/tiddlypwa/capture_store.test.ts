@@ -1,8 +1,8 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 
-const captureStoreSource = Deno.readTextFileSync('./plugins/tiddlypwa/capture_store.js');
+const captureStoreSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/capture_store.js');
 const shareTargetSource = Deno.readTextFileSync('./plugins/tiddlypwa/share-target.js');
-const swSource = Deno.readTextFileSync('./plugins/tiddlypwa/sw.js');
+const swSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/sw.js');
 
 interface CaptureRecord {
 	id: string;

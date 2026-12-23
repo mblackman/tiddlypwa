@@ -1,6 +1,6 @@
+/// <reference lib="dom" />
 import { assert, assertEquals, assertMatch, assertRejects } from '@std/assert';
-
-const tabCoordSource = Deno.readTextFileSync('./plugins/tiddlypwa/tab_coord.js');
+import * as tabCoordMod from '../../src/client/sync/tab-coord.ts';
 
 type BroadcastEventType = 'tiddlers-updated' | 'sync-status' | 'vault-locked' | 'conflicts-updated';
 
@@ -102,9 +102,7 @@ interface TabCoordExports {
 }
 
 function loadTabCoord(): TabCoordExports {
-	const exportsObj: Partial<TabCoordExports> = {};
-	new Function('exports', tabCoordSource)(exportsObj);
-	return exportsObj as TabCoordExports;
+	return tabCoordMod as unknown as TabCoordExports;
 }
 
 const { TabCoordinator, SseClient, parseSseEvents } = loadTabCoord();
@@ -273,12 +271,10 @@ function createChunkedSseResponse(chunks: string[], keepOpen = false): {
 	};
 }
 
-Deno.test('tab_coord exports via both exports and module.exports', () => {
-	const mod: { exports: Partial<TabCoordExports> } = { exports: {} };
-	new Function('module', 'exports', tabCoordSource)(mod, mod.exports);
-	assertEquals(typeof mod.exports.TabCoordinator, 'function');
-	assertEquals(typeof mod.exports.SseClient, 'function');
-	assertEquals(typeof mod.exports.parseSseEvents, 'function');
+Deno.test('tab_coord exports TabCoordinator, SseClient, and parseSseEvents', () => {
+	assertEquals(typeof tabCoordMod.TabCoordinator, 'function');
+	assertEquals(typeof tabCoordMod.SseClient, 'function');
+	assertEquals(typeof tabCoordMod.parseSseEvents, 'function');
 });
 
 Deno.test('parseSseEvents: handles split chunks, CRLF, multi-line data, and comments', () => {

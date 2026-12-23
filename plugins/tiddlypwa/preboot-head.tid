@@ -1,0 +1,10 @@
+title: $:/plugins/mblackman/tiddlypwa/preboot-head
+tags: $:/tags/RawMarkup
+
+<script>
+if (typeof window !== 'undefined') {
+	window.$tw = window.$tw || Object.create(null);
+	window.$tw.boot = window.$tw.boot || Object.create(null);
+	window.$tw.boot.suppressBoot = true;
+}
+</script>

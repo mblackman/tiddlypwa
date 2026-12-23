@@ -2,8 +2,8 @@ import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } fr
 import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from '../../server/sqlite.ts';
 import { TiddlyPWASyncApp } from '../../server/app.ts';
+import * as cryptoEnvelopeMod from '../../src/client/shared/crypto_envelope.ts';
 
-const envelopeSource = Deno.readTextFileSync('./plugins/tiddlypwa/crypto_envelope.js');
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
 
 interface KdfParams {
@@ -128,9 +128,7 @@ interface CryptoEnvelopeExports {
 }
 
 function loadEnvelopeModule(): CryptoEnvelopeExports {
-	const mod: { exports: Partial<CryptoEnvelopeExports> } = { exports: {} };
-	new Function('module', 'exports', envelopeSource)(mod, mod.exports);
-	return mod.exports as CryptoEnvelopeExports;
+	return cryptoEnvelopeMod as unknown as CryptoEnvelopeExports;
 }
 
 const utfenc = new TextEncoder();
@@ -407,8 +405,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	const halftoken = token.slice(0, 22);
 	db.createWiki(token, 'envelope-test');
 
-	// Verify user_version is 8 and initial bootstrap.json is fresh with null envelope
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 8);
+	// Verify user_version is 9 and initial bootstrap.json is fresh with null envelope
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 10);
 	const freshBoot = await server.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
 	assertEquals(freshBoot.status, 200);
 	const freshBootJson = await freshBoot.json();
@@ -579,21 +577,19 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	assertEquals(upd2.status, 200);
 	assertEquals((await upd2.json()).keyEnvelopeVersion, 2);
 
-	// handleSync trailer includes keyEnvelope & keyEnvelopeVersion
+	// handleSyncPull response includes keyEnvelope & keyEnvelopeVersion
 	const syncResp = await server.handle(
 		new Request('http://localhost/tid.dly', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token,
 				authcode,
 				deviceId,
 				deviceSecret,
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
+				sinceSeq: 0,
 			}),
 		}),
 	);
@@ -959,8 +955,8 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 	const halftoken = token.slice(0, 22);
 	db.createWiki(token, 'prf-envelope-test');
 
-	// Verify SQLite schema version is 8
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 8);
+	// Verify SQLite schema version is 9
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 10);
 
 	const dek = crypto.getRandomValues(new Uint8Array(32));
 	const passSalt = crypto.getRandomValues(new Uint8Array(32));

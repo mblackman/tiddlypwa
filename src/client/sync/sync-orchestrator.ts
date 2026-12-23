@@ -1,0 +1,1336 @@
+/**
+ * Sync v2 Orchestration (`sync_push` + paged `sync_pull` + race-free `resetRequired`),
+ * Sync UI Status, Splash Cache, App Badge, Wake Lock Pin, and Diagnostics
+ * (`src/client/sync/sync-orchestrator.ts`).
+ */
+
+import { processInChunks } from '../shared/blob_cache.ts';
+import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
+import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
+import { b64dec, b64enc } from '../shared/encoding.ts';
+import { classifyPluginTiddler } from '../shared/plugin_manager.ts';
+import {
+	adb,
+	adbiter,
+	arrayEq,
+	type ConflictMeta,
+	FetchError,
+	getTw,
+	isCurrentUrl,
+	isDraftTiddler,
+	isSkinnyFields,
+	KEEPALIVE_MAX_BYTES,
+	KNOWN_ERRORS,
+	PRESERVE_DRAFTS_SESSION_KEY,
+	type PwaStorageHost,
+	SW_PROTOCOL_VERSION,
+	toBufferSource,
+	utfenc,
+	WAKE_LOCK_BULK_SYNC_THRESHOLD,
+} from '../shared/runtime.ts';
+import type { PrimarySyncServerRecord, TiddlerIdbRecord } from '../storage/idb-store.ts';
+import type { Tw5Tiddler } from '../tw5/tw5-bridge.ts';
+import {
+	type PushChangePayload,
+	runChunkedSyncPush,
+	runPagedSyncPull,
+	type RunPushResult,
+	type SyncRpcCaller,
+	type WireTiddlerRow,
+} from './sync-engine.ts';
+
+export interface WakeLockModLike {
+	PINNED_STATE_TIDDLER: string;
+	WAKE_LOCK_REASONS: { READING_PIN: string; SYNC: string; EXPORT: string };
+}
+
+export interface BadgeModLike {
+	readBadgeConfigFromWiki: (wiki: unknown) => Record<string, unknown>;
+	updateAppBadge: (counts: Record<string, number>, config: Record<string, unknown>) => Promise<unknown>;
+	buildSyncBadgeMessage: (
+		counts: Record<string, number>,
+		config: Record<string, unknown>,
+		opts?: { clearUnreadPush?: boolean },
+	) => Record<string, unknown>;
+}
+
+export function getServerSyncKey(server: PrimarySyncServerRecord | null | undefined): string {
+	return `${server?.url || ''}|${server?.token || ''}`;
+}
+
+function isLegacyRecordDirty(tid: Record<string, unknown>): boolean {
+	const mtimeMs = tid?.mtime instanceof Date ? tid.mtime.getTime() : 0;
+	return tid?.baseMtime === null ||
+		(tid?.baseMtime instanceof Date && mtimeMs !== tid.baseMtime.getTime());
+}
+
+export function updateSyncUiStatus(
+	host: PwaStorageHost,
+	opts: { syncing?: boolean; error?: string; serverCount?: number; unsyncedCount?: number } = {},
+): string {
+	const $tw = getTw();
+	if (opts.serverCount !== undefined) host.lastServerCount = Number(opts.serverCount) || 0;
+	if (opts.unsyncedCount !== undefined) host.lastUnsyncedCount = Number(opts.unsyncedCount) || 0;
+	if (opts.error !== undefined) host.lastSyncError = opts.error ? String(opts.error) : '';
+
+	const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+	const isSyncingNow = opts.syncing !== undefined ? Boolean(opts.syncing) : Boolean(host.isSyncing);
+	let state = 'synced';
+	if (isSyncingNow) {
+		state = 'syncing';
+	} else if (host.lastServerCount <= 0) {
+		state = 'local-only';
+	} else if (!isOnline) {
+		state = 'offline';
+	} else if (host.lastSyncError) {
+		state = 'error';
+	} else if (host.lastUnsyncedCount > 0) {
+		state = 'dirty';
+	}
+
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncState', text: state });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWALastSyncError', text: host.lastSyncError });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWAUnsyncedCount', text: String(host.lastUnsyncedCount) });
+
+	if (typeof document !== 'undefined' && document.body) {
+		for (const cls of ['local-only', 'offline', 'syncing', 'dirty', 'error', 'synced']) {
+			$tw.utils.removeClass(document.body, `tiddlypwa-sync-state-${cls}`);
+		}
+		$tw.utils.addClass(document.body, `tiddlypwa-sync-state-${state}`);
+	}
+	host.syncAppBadge();
+	return state;
+}
+
+export function syncWakeLockPin(host: PwaStorageHost, wakeLockMod: WakeLockModLike | null): void {
+	if (!host.wakeLock || !wakeLockMod?.WAKE_LOCK_REASONS || !wakeLockMod.PINNED_STATE_TIDDLER) return;
+	const raw = host.wiki.getTiddlerText(wakeLockMod.PINNED_STATE_TIDDLER, 'no');
+	const pinned = typeof raw === 'string' && raw.trim().toLowerCase() === 'yes';
+	host.wakeLock.setReasonActive?.(wakeLockMod.WAKE_LOCK_REASONS.READING_PIN, pinned).catch(() => {});
+}
+
+export function syncAppBadge(
+	host: PwaStorageHost,
+	badgeMod: BadgeModLike | null,
+	{ clearUnreadPush = false } = {},
+): void {
+	if (!badgeMod || typeof badgeMod.readBadgeConfigFromWiki !== 'function') return;
+	if (clearUnreadPush) {
+		host.unreadPushCount = 0;
+	}
+	const conflictCount = host.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length;
+	const unsyncedCount = Number(host.lastUnsyncedCount) || 0;
+	const config = badgeMod.readBadgeConfigFromWiki(host.wiki);
+	const counts = {
+		conflictCount,
+		unreadPushCount: host.unreadPushCount || 0,
+		unsyncedCount,
+	};
+	badgeMod.updateAppBadge(counts, config).catch(() => {});
+	try {
+		const ctrl = navigator.serviceWorker?.controller;
+		if (ctrl && typeof ctrl.postMessage === 'function') {
+			ctrl.postMessage({
+				protocolVersion: SW_PROTOCOL_VERSION,
+				...badgeMod.buildSyncBadgeMessage(counts, config, { clearUnreadPush }),
+				appliedByClient: true,
+			});
+		}
+	} catch (_e) {
+		// Ignore SW messaging errors
+	}
+}
+
+export function markPreserveDraftsIfOpen(host: PwaStorageHost): void {
+	if (!host.isReady() || !host.wiki) return;
+	try {
+		let hasOpenDraft = false;
+		for (const title of host.wiki.allTitles()) {
+			const tid = host.wiki.getTiddler(title);
+			if (tid && isDraftTiddler(tid.fields)) {
+				hasOpenDraft = true;
+				break;
+			}
+		}
+		if (hasOpenDraft) {
+			globalThis.sessionStorage?.setItem(PRESERVE_DRAFTS_SESSION_KEY, '1');
+		} else {
+			globalThis.sessionStorage?.removeItem(PRESERVE_DRAFTS_SESSION_KEY);
+		}
+	} catch (_e) {
+		// Ignore sessionStorage errors
+	}
+}
+
+export async function refreshUnsyncedCount(
+	host: PwaStorageHost,
+	overrides: Record<string, unknown> = {},
+): Promise<string> {
+	if (!host.db) {
+		return updateSyncUiStatus(host, { ...overrides, serverCount: 0, unsyncedCount: 0 });
+	}
+	const server = await host.getPrimarySyncServer();
+	const serverCount = server ? 1 : 0;
+	let unsyncedCount = 0;
+	if (serverCount > 0) {
+		if (host.store && host.store.db === host.db) {
+			try {
+				unsyncedCount = await host.store.countDirtyFromIndex();
+			} catch (_e) {
+				unsyncedCount = host.store.dirtyCount;
+			}
+		} else {
+			try {
+				const store = host.db.transaction('tiddlers').objectStore('tiddlers');
+				if (typeof store.index === 'function') {
+					try {
+						unsyncedCount = await adb(store.index('by_dirty').count(1));
+					} catch (_e) {
+						const all = (await adb(store.getAll()).catch(() => [])) as Array<Record<string, unknown>>;
+						for (const tid of all) {
+							if (host.storyListHash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)) continue;
+							if (tid.dirty === 1 || (tid.dirty === undefined && isLegacyRecordDirty(tid))) {
+								unsyncedCount++;
+							}
+						}
+					}
+				}
+			} catch (_e) {
+				unsyncedCount = 0;
+			}
+		}
+	}
+	return updateSyncUiStatus(host, {
+		...overrides,
+		serverCount,
+		unsyncedCount,
+	});
+}
+
+export async function reflectSyncServers(host: PwaStorageHost): Promise<void> {
+	host.ensureLocalDeviceIdentity();
+	host.startRealtimeMonitor();
+	for (const tidname of host.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAServer')) {
+		host.wiki.deleteTiddler(tidname);
+	}
+	let cnt = 0;
+	const server = await host.getPrimarySyncServer();
+	if (server) {
+		let { url, token } = server;
+		const { lastSync, lastSeq } = server;
+		if (typeof url === 'string' && typeof token === 'string' && token.length >= 2) {
+			const halftoken = token.slice(0, Math.floor(token.length / 2));
+			try {
+				const parsedUrl = new URL(url, document.location.href);
+				const dupSuffix = `/${halftoken}/tid.dly`;
+				if (halftoken && parsedUrl.pathname.endsWith(dupSuffix)) {
+					parsedUrl.pathname = parsedUrl.pathname.slice(0, -dupSuffix.length) + '/tid.dly';
+					url = parsedUrl.href;
+					await host.putPrimarySyncServer({ ...server, url });
+				}
+			} catch (_e) {
+				// Leave invalid URLs as-is
+			}
+		}
+		const lastSyncDate = lastSync instanceof Date ? lastSync : (lastSync ? new Date(lastSync) : new Date(0));
+		host.wiki.addTiddler({
+			title: '$:/temp/TiddlyPWAServers/primary',
+			tags: ['$:/temp/TiddlyPWAServer'],
+			key: 'primary',
+			url,
+			token,
+			lastSeq: String(lastSeq || 0),
+			lastSync: !Number.isFinite(lastSyncDate.getTime()) || lastSyncDate.getTime() === 0
+				? 'never'
+				: lastSyncDate.toLocaleString(),
+		});
+		cnt = 1;
+	}
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWAServerCount', text: cnt.toString() });
+	await refreshUnsyncedCount(host, { serverCount: cnt });
+	await host.updatePairUrl();
+}
+
+export function reflectSplashCache(host: PwaStorageHost): void {
+	try {
+		const rawTitle = host.wiki.getTiddlerText('$:/SiteTitle', '').trim();
+		const rawSub = host.wiki.getTiddlerText('$:/SiteSubtitle', '').trim();
+		const title = rawTitle && host.wiki.renderText
+			? host.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', rawTitle).trim()
+			: rawTitle;
+		const subtitle = rawSub && host.wiki.renderText
+			? host.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', rawSub).trim()
+			: rawSub;
+		const paletteName = host.wiki.getTiddlerText('$:/palette', '').trim();
+		const paletteTid = paletteName ? host.wiki.getTiddler(paletteName) : null;
+		const paletteData =
+			(paletteName && host.wiki.getTiddlerData ? host.wiki.getTiddlerData(paletteName, {}) : {}) as Record<
+				string,
+				unknown
+			>;
+		const cleanColor = (val: unknown) => {
+			if (!val || typeof val !== 'string') return '';
+			const v = val.trim();
+			if (v.includes('<<') || v.includes('{{')) return '';
+			return v;
+		};
+		const rawAllowLocked = host.wiki.getTiddlerText('$:/config/TiddlyPWA/Capture/AllowLockedCapture', 'yes')
+			.trim()
+			.toLowerCase();
+		const allowLockedCapture = rawAllowLocked !== 'no' && rawAllowLocked !== 'false' && rawAllowLocked !== '0';
+		const cache = {
+			title: (title && title !== 'My TiddlyWiki') ? title : 'TiddlyPWA',
+			subtitle: (subtitle && subtitle !== 'a reusable non-linear personal web notebook')
+				? subtitle
+				: 'Encrypted offline-first personal wiki',
+			bg: cleanColor(paletteData['page-background']),
+			surface: cleanColor(paletteData['tiddler-background']),
+			fg: cleanColor(paletteData['foreground']),
+			muted: cleanColor(paletteData['muted-foreground']),
+			accent: cleanColor(paletteData['primary']),
+			colorScheme: cleanColor(paletteTid?.fields?.['color-scheme']),
+			layout: (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth <= 720) ? 'mobile' : 'desktop',
+			hasBiometric: Boolean(
+				host.biometricSession || host.wiki.getTiddlerText('$:/status/TiddlyPWABiometricConfigured', 'no') === 'yes',
+			),
+			allowLockedCapture,
+		};
+		localStorage.setItem(`tiddlypwa-splash:${location.pathname}`, JSON.stringify(cache));
+		localStorage.setItem(
+			`tiddlypwa-allow-locked-capture:${location.pathname}`,
+			allowLockedCapture ? 'yes' : 'no',
+		);
+	} catch (_e) {
+		// Ignore localStorage quota or private browsing errors
+	}
+}
+
+export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000): Promise<void> {
+	const $tw = getTw();
+	const deadline = Date.now() + timeoutMs;
+	const syncer = $tw?.syncer as
+		| ({
+			isDirty?: () => boolean;
+			numTasksInProgress?: number;
+			processTaskQueue?: () => void;
+			throttleInterval?: number;
+			tiddlerInfo?: Record<string, { timestampLastSaved?: number }>;
+		})
+		| undefined;
+	const isSyncerDirty = () => {
+		if (!syncer) return false;
+		return Boolean(syncer.isDirty?.());
+	};
+	while (Date.now() < deadline) {
+		if (syncer && typeof syncer.processTaskQueue === 'function') {
+			const prevThrottle = syncer.throttleInterval;
+			try {
+				if (typeof prevThrottle === 'number') {
+					syncer.throttleInterval = 0;
+				}
+				if (syncer.tiddlerInfo && typeof syncer.tiddlerInfo === 'object') {
+					for (const info of Object.values(syncer.tiddlerInfo)) {
+						if (info && typeof info === 'object' && 'timestampLastSaved' in info) {
+							info.timestampLastSaved = 0;
+						}
+					}
+				}
+				syncer.processTaskQueue();
+			} finally {
+				if (typeof prevThrottle === 'number') {
+					syncer.throttleInterval = prevThrottle;
+				}
+			}
+		}
+		await host.drainPendingWrites();
+		const inFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
+		const pending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
+		if (inFlight === 0 && pending === 0 && !isSyncerDirty()) {
+			return;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
+export function getDiagnostics(host: PwaStorageHost): Record<string, unknown> {
+	const $tw = getTw();
+	const syncer = $tw?.syncer;
+	const syncerDirty = Boolean(syncer && syncer.isDirty?.());
+	return {
+		ready: host.isReady(),
+		syncState: host.wiki?.getTiddlerText('$:/status/TiddlyPWASyncState') || '',
+		isSyncing: Boolean(host.isSyncing),
+		hasSyncTimer: Boolean(host.syncTimer),
+		unsyncedCount: Number(host.wiki?.getTiddlerText('$:/status/TiddlyPWAUnsyncedCount') || '0'),
+		numTasksInProgress: syncer ? (syncer.numTasksInProgress || 0) : 0,
+		syncerDirty,
+		pendingIdbWrites: host._pendingIdbWrites ? host._pendingIdbWrites.size : 0,
+		realtimeState: host.wiki?.getTiddlerText('$:/status/TiddlyPWARealtimeState') || '',
+		isRealtimeLeader: Boolean(host.isRealtimeLeader),
+		lastError: host.wiki?.getTiddlerText('$:/status/TiddlyPWALastSyncError') || '',
+	};
+}
+
+interface RemoteIdbWriteRecord {
+	thash: Uint8Array<ArrayBuffer>;
+	_b64hash: string;
+	iv?: ArrayBuffer | Uint8Array;
+	ct?: ArrayBuffer | Uint8Array;
+	sbiv?: ArrayBuffer | Uint8Array;
+	sbct?: ArrayBuffer | Uint8Array;
+	hasBlob: boolean;
+	blobSize: number;
+	mtime: Date;
+	baseMtime: Date;
+	deleted: boolean;
+	syncedSeq: number;
+	_isAutoMerged?: boolean;
+}
+
+export async function syncOneUnlocked(
+	host: PwaStorageHost,
+	wakeLockMod: WakeLockModLike | null,
+	server: PrimarySyncServerRecord,
+	all = false,
+	options: { keepalive?: boolean; _deviceRetry?: boolean } = {},
+): Promise<{ lastSeq: number; lastSync: Date }> {
+	if (!host.db || !host.salt) throw new Error('Database or salt not initialized');
+	const $tw = getTw();
+	const { url, token } = server;
+	const initialLastSeq = typeof server.lastSeq === 'number' && Number.isInteger(server.lastSeq) && server.lastSeq >= 0
+		? server.lastSeq
+		: 0;
+	const serverKey = getServerSyncKey(server);
+	host.logger.log('sync v2 started', url, 'sinceSeq:', initialLastSeq, 'all:', all);
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncingWith', text: url });
+	await host.ensureDeviceRegistered(server);
+	await host.ensureInitialKeyEnvelopeUploaded(server);
+
+	// 1. Collect dirty (or all) local changes using `by_dirty` index
+	let changes: Array<Record<string, unknown>> = [];
+	if (all) {
+		const it = adbiter<Record<string, unknown>>(host.db.transaction('tiddlers').objectStore('tiddlers').openCursor());
+		for await (const tid of it) {
+			changes.push(tid);
+		}
+	} else if (host.store && host.store.db === host.db) {
+		changes = (await host.store.getDirtyTiddlers()) as unknown as Array<Record<string, unknown>>;
+	} else {
+		const store = host.db.transaction('tiddlers').objectStore('tiddlers');
+		if (typeof store.index === 'function') {
+			try {
+				changes = (await adb(store.index('by_dirty').getAll(1))) as Array<Record<string, unknown>>;
+			} catch (_e) {
+				const it = adbiter<Record<string, unknown>>(
+					host.db.transaction('tiddlers').objectStore('tiddlers').openCursor(),
+				);
+				for await (const tid of it) {
+					if (tid.dirty === 1 || (tid.dirty === undefined && isLegacyRecordDirty(tid))) {
+						changes.push(tid);
+					}
+				}
+			}
+		} else {
+			const it = adbiter<Record<string, unknown>>(host.db.transaction('tiddlers').objectStore('tiddlers').openCursor());
+			for await (const tid of it) {
+				if (tid.dirty === 1 || (tid.dirty === undefined && isLegacyRecordDirty(tid))) {
+					changes.push(tid);
+				}
+			}
+		}
+	}
+
+	const pushPayloads: PushChangePayload[] = [];
+	const localChangesByHash = new Map<string, Record<string, unknown>>();
+	for (const tid of changes) {
+		const thash = tid.thash as ArrayBuffer | Uint8Array | undefined;
+		if (!thash || (host.storyListHash && arrayEq(thash, host.storyListHash))) continue;
+		const iv = tid.iv as ArrayBuffer | Uint8Array | undefined;
+		const ct = tid.ct as ArrayBuffer | Uint8Array | undefined;
+		const mtime = tid.mtime;
+		const deleted = tid.deleted;
+		const b64hash = await b64enc(thash);
+		let sbiv = tid.sbiv as ArrayBuffer | Uint8Array | undefined;
+		let sbct = tid.sbct as ArrayBuffer | Uint8Array | undefined;
+		if ((!sbiv || !sbct) && tid.hasBlob) {
+			const blobRec = await host.getBlobRecord(thash);
+			if (blobRec) {
+				sbiv = blobRec.sbiv;
+				sbct = blobRec.sbct;
+			}
+		}
+		const isDeleted = Boolean(deleted);
+		const hasSyncedSeq = typeof tid.syncedSeq === 'number' && tid.syncedSeq > 0;
+		const baseMtimeVal = tid.baseMtime instanceof Date
+			? tid.baseMtime.toISOString()
+			: (tid.baseMtime ? new Date(tid.baseMtime as string | number).toISOString() : null);
+		const decodedBytes = (thash.byteLength || 0) +
+			(iv?.byteLength || 0) +
+			(ct?.byteLength || 0) +
+			(sbiv?.byteLength || 0) +
+			(sbct?.byteLength || 0);
+		const tidjson: PushChangePayload = {
+			thash: b64hash,
+			ct: ct ? await b64enc(ct) : null,
+			iv: iv ? await b64enc(iv) : null,
+			sbct: sbct ? await b64enc(sbct) : null,
+			sbiv: sbiv ? await b64enc(sbiv) : null,
+			mtime: mtime instanceof Date ? mtime.toISOString() : new Date((mtime as string | number) || 0).toISOString(),
+			deleted: isDeleted,
+			...(isDeleted && iv && ct ? { retainPayload: true } : {}),
+			...(hasSyncedSeq
+				? { baseSeq: tid.syncedSeq as number }
+				: (baseMtimeVal ? { baseMtime: baseMtimeVal } : { baseSeq: null })),
+			_decodedBytes: decodedBytes,
+		};
+		pushPayloads.push(tidjson);
+		localChangesByHash.set(b64hash, {
+			...tid,
+			...(sbiv && sbct ? { sbiv, sbct } : {}),
+		});
+	}
+
+	const isBulkSync = Boolean(
+		all ||
+			pushPayloads.length >= WAKE_LOCK_BULK_SYNC_THRESHOLD ||
+			pushPayloads.some((c) => Boolean(c.sbct)),
+	);
+	const acquiredSyncWakeLock = isBulkSync && Boolean(host.wakeLock && wakeLockMod);
+	if (acquiredSyncWakeLock && wakeLockMod) {
+		host.wakeLock?.acquireWakeLock?.(wakeLockMod.WAKE_LOCK_REASONS.SYNC).catch(() => {});
+	}
+
+	const authcode = await b64enc(await host.titlehash(token));
+	const saltB64 = await b64enc(host.salt);
+	const ackPatchesPayload = host.ackedPatchIds.size > 0 ? [...host.ackedPatchIds] : undefined;
+	const wantKeepalive = Boolean(
+		options?.keepalive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'),
+	);
+	let retryDeviceAuth = false;
+
+	const rpc: SyncRpcCaller = {
+		postJson: async <T>(body: Record<string, unknown>, rpcOpts: { keepalive?: boolean } = {}): Promise<T> => {
+			host.syncAbort = new AbortController();
+			const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : null;
+			const syncSignal = (typeof AbortSignal.any === 'function' && timeoutSignal)
+				? AbortSignal.any([host.syncAbort.signal, timeoutSignal])
+				: host.syncAbort.signal;
+			let syncTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+			if (!AbortSignal.any || !timeoutSignal) {
+				syncTimeoutTimer = setTimeout(() => host.syncAbort?.abort(), 30000);
+			}
+			const bodyStr = JSON.stringify(body);
+			const bodyBytes = utfenc.encode(bodyStr).byteLength;
+			const useKeepalive = Boolean((rpcOpts.keepalive ?? wantKeepalive) && bodyBytes < KEEPALIVE_MAX_BYTES);
+			try {
+				const resp = await fetch(url, {
+					signal: syncSignal,
+					method: 'POST',
+					...(useKeepalive ? { keepalive: true } : {}),
+					headers: {
+						'Content-Type': 'application/json',
+						...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
+						...host.getDeviceAuthHeaders(),
+					},
+					body: bodyStr,
+				});
+				if (!resp.ok) {
+					const errCode = await resp
+						.json()
+						.then((d: { error?: string }) => d?.error ?? null)
+						.catch(() => null);
+					if (errCode === 'EDEVICEREVOKED') {
+						if (!options?._deviceRetry && host._registeredDeviceServers?.has(serverKey)) {
+							retryDeviceAuth = true;
+							throw Object.assign(new Error('EDEVICEREVOKED_RETRY'), { _deviceRetry: true });
+						}
+						host.handleDeviceRevoked();
+					}
+					throw new Error(
+						(errCode && (KNOWN_ERRORS[errCode] || errCode)) || 'Server returned error ' + resp.status,
+					);
+				}
+				const json = (await resp.json()) as T;
+				if (Array.isArray(body.ackPatches) && body.ackPatches.length > 0) {
+					for (const pId of body.ackPatches as string[]) {
+						host.ackedPatchIds.delete(pId);
+					}
+				}
+				return json;
+			} catch (e) {
+				const errObj = e as { _deviceRetry?: boolean; name?: string; message?: string } | null;
+				if (errObj?._deviceRetry) throw e;
+				if (errObj?.name === 'AbortError') throw e;
+				if (errObj?.message && Object.values(KNOWN_ERRORS).includes(errObj.message)) throw e;
+				throw new FetchError(e);
+			} finally {
+				if (syncTimeoutTimer) clearTimeout(syncTimeoutTimer);
+			}
+		},
+	};
+
+	const conflictTiddlersToAdd: Tw5Tiddler[] = [];
+	const conflictedTitlesInPass = new Set<string>();
+	const autoMergedHashes = new Set<string>();
+	const titleHashesToDelete = new Set<string>();
+	const syncedModifiedTitles: string[] = [];
+	const syncedDeletedTitles: string[] = [];
+	const handledConflictHashes = new Set<string>();
+	let autoMergedInPass = false;
+	let remoteTier2Changed = false;
+	const remoteTier1Titles: string[] = [];
+	const hasBlobsStore = Boolean(host.db.objectStoreNames?.contains?.('blobs'));
+
+	const commitRemoteBatchToIdb = async (
+		idbWrites: RemoteIdbWriteRecord[],
+		skippedByNewerLocalEdit: Set<RemoteIdbWriteRecord>,
+	) => {
+		if (idbWrites.length === 0) return;
+		const txStores = hasBlobsStore ? ['tiddlers', 'blobs'] : ['tiddlers'];
+		const chunkSize = 50;
+		for (let i = 0; i < idbWrites.length; i += chunkSize) {
+			const slice = idbWrites.slice(i, i + chunkSize);
+			const deltas: Array<{ prev: Record<string, unknown> | null; next: Record<string, unknown> }> = [];
+			await new Promise<void>((resolve, reject) => {
+				const txn = host.db!.transaction(txStores, 'readwrite');
+				const store = txn.objectStore('tiddlers');
+				const blobStore = hasBlobsStore ? txn.objectStore('blobs') : null;
+				for (const tid of slice) {
+					const isAutoMerged = Boolean(tid._isAutoMerged);
+					const serverCanonicalMtime = isAutoMerged ? tid.baseMtime : tid.mtime;
+					const getReq = store.get(tid.thash);
+					getReq.onsuccess = () => {
+						const current = getReq.result as Record<string, unknown> | undefined;
+						const prevClone = current ? { ...current } : null;
+						const snapshotEntry = localChangesByHash.get(tid._b64hash);
+						if (current && current.mtime instanceof Date && snapshotEntry) {
+							const snapMs = snapshotEntry.mtime instanceof Date
+								? snapshotEntry.mtime.getTime()
+								: new Date((snapshotEntry.mtime as string | number) || 0).getTime();
+							if (current.mtime.getTime() > snapMs) {
+								current.syncedSeq = tid.syncedSeq || (current.syncedSeq as number) || 0;
+								current.baseMtime = serverCanonicalMtime;
+								current.dirty = 1;
+								if (!isAutoMerged && !tid.deleted && tid.iv && tid.ct) {
+									current.baseEnc = {
+										iv: tid.iv,
+										ct: tid.ct,
+										...(tid.sbiv && tid.sbct ? { sbiv: tid.sbiv, sbct: tid.sbct } : {}),
+									};
+								} else {
+									delete current.baseEnc;
+								}
+								if (current.mtime.getTime() <= serverCanonicalMtime.getTime()) {
+									current.mtime = new Date(serverCanonicalMtime.getTime() + 1);
+								}
+								store.put(current);
+								deltas.push({ prev: prevClone, next: { ...current } });
+								skippedByNewerLocalEdit.add(tid);
+								return;
+							}
+						}
+						const hasBlob = Boolean(tid.hasBlob || (tid.sbiv && tid.sbct));
+						const blobSize = tid.sbct ? tid.sbct.byteLength : (tid.blobSize || 0);
+						const recordToStore: Record<string, unknown> = {
+							thash: tid.thash,
+							...(tid.iv ? { iv: tid.iv } : {}),
+							...(tid.ct ? { ct: tid.ct } : {}),
+							...(hasBlob ? { hasBlob: true, blobSize } : { hasBlob: false, blobSize: 0 }),
+							mtime: tid.mtime,
+							deleted: tid.deleted ? 1 : 0,
+							dirty: isAutoMerged ? 1 : 0,
+							syncedSeq: tid.syncedSeq || 0,
+							baseMtime: serverCanonicalMtime,
+							...(!hasBlobsStore && tid.sbiv && tid.sbct ? { sbiv: tid.sbiv, sbct: tid.sbct } : {}),
+						};
+						store.put(recordToStore);
+						if (blobStore) {
+							if (tid.sbiv && tid.sbct) {
+								blobStore.put({ thash: tid.thash, sbiv: tid.sbiv, sbct: tid.sbct, size: tid.sbct.byteLength });
+							} else if (!hasBlob) {
+								blobStore.delete(tid.thash);
+							}
+						}
+						deltas.push({ prev: prevClone, next: recordToStore });
+					};
+				}
+				txn.oncomplete = () => resolve();
+				txn.onerror = () => reject(txn.error);
+			});
+			if (host.store && host.store.countersHydrated) {
+				for (const { prev, next } of deltas) {
+					const pDirty = prev?.dirty === 1 ? 1 : 0;
+					const nDirty = next?.dirty === 1 ? 1 : 0;
+					host.store.dirtyCount = Math.max(0, host.store.dirtyCount + (nDirty - pDirty));
+					const pTrash = Boolean(prev && prev.deleted === 1 && prev.iv && prev.ct);
+					const nTrash = Boolean(next && next.deleted === 1 && next.iv && next.ct);
+					const pB = pTrash
+						? (((prev!.ct as { byteLength?: number }).byteLength || 0) +
+							(prev!.hasBlob ? (typeof prev!.blobSize === 'number' ? prev!.blobSize : 0) : 0))
+						: 0;
+					const nB = nTrash
+						? (((next.ct as { byteLength?: number }).byteLength || 0) +
+							(next.hasBlob ? (typeof next.blobSize === 'number' ? next.blobSize : 0) : 0))
+						: 0;
+					host.store.trashCount = Math.max(0, host.store.trashCount + ((nTrash ? 1 : 0) - (pTrash ? 1 : 0)));
+					host.store.trashBytes = Math.max(0, host.store.trashBytes + (nB - pB));
+				}
+			}
+			if (i + chunkSize < idbWrites.length) {
+				await new Promise((r) => setTimeout(r, 0));
+			}
+		}
+	};
+
+	const applyWireChanges = async (wireRows: WireTiddlerRow[], conflictSet: Set<string>) => {
+		if (!wireRows || wireRows.length === 0) return;
+		const toDecrypt: RemoteIdbWriteRecord[] = [];
+		const idbWrites: RemoteIdbWriteRecord[] = [];
+
+		for (const row of wireRows) {
+			const { thash, iv, ct, sbiv, sbct, hasBlob, blobSize, mtime, deleted, serverSeq } = row;
+			const dhash = b64dec(thash);
+			if (!dhash || (host.storyListHash && arrayEq(dhash, host.storyListHash))) continue;
+			const serverMtime = new Date(mtime);
+			const remotetid: RemoteIdbWriteRecord = {
+				thash: dhash,
+				_b64hash: thash,
+				ct: ct ? b64dec(ct).buffer : undefined,
+				iv: iv ? b64dec(iv).buffer : undefined,
+				sbct: sbct ? b64dec(sbct).buffer : undefined,
+				sbiv: sbiv ? b64dec(sbiv).buffer : undefined,
+				hasBlob: Boolean(hasBlob || (sbiv && sbct)),
+				blobSize: typeof blobSize === 'number' ? blobSize : (sbct ? b64dec(sbct).byteLength : 0),
+				mtime: serverMtime,
+				baseMtime: serverMtime,
+				deleted: Boolean(deleted),
+				syncedSeq: typeof serverSeq === 'number' ? serverSeq : 0,
+			};
+
+			const ourtid = localChangesByHash.get(thash);
+			const isServerConflict = conflictSet.has(thash);
+			if (isServerConflict) handledConflictHashes.add(thash);
+
+			if (ourtid || isServerConflict) {
+				const ourMtime = ourtid
+					? (ourtid.mtime instanceof Date ? ourtid.mtime : new Date(ourtid.mtime as string | number))
+					: new Date(0);
+				if (ourtid && ourtid.deleted && remotetid.deleted) {
+					idbWrites.push(remotetid);
+					titleHashesToDelete.add(thash);
+				} else if (ourtid) {
+					const baseDecrypted = await host.decryptBaseAncestor(ourtid);
+					const localDecrypted = ourtid.deleted ? null : await host.decryptRawTiddler(ourtid);
+					const remoteDecrypted = remotetid.deleted
+						? null
+						: await host.decryptRawTiddler(remotetid as unknown as Record<string, unknown>);
+
+					if (localDecrypted && remoteDecrypted && host.tiddlersAreEqual(localDecrypted, remoteDecrypted)) {
+						host.revokeTempBlob(baseDecrypted);
+						host.revokeTempBlob(localDecrypted);
+						host.revokeTempBlob(remoteDecrypted);
+						idbWrites.push(remotetid);
+						toDecrypt.push(remotetid);
+					} else {
+						const engine = host.getMergeEngine();
+						const mergeResult = engine
+							? (engine.mergeTiddler(baseDecrypted, localDecrypted, remoteDecrypted) as {
+								status?: string;
+								mergedFields?: Record<string, unknown> | null;
+								kind?: string;
+								deleteSide?: string | null;
+								conflictingFields?: string[];
+								autoMergedFields?: string[];
+							})
+							: null;
+
+						if (mergeResult && mergeResult.status === 'clean') {
+							if (mergeResult.mergedFields === null) {
+								host.revokeTempBlob(baseDecrypted);
+								host.revokeTempBlob(localDecrypted);
+								host.revokeTempBlob(remoteDecrypted);
+								idbWrites.push(remotetid);
+								titleHashesToDelete.add(thash);
+							} else if (mergeResult.mergedFields) {
+								const mergedTitle = String(
+									mergeResult.mergedFields.title || localDecrypted?.title || remoteDecrypted?.title || 'Untitled',
+								);
+								const encMerged = await host.encryptTiddlerFields(mergeResult.mergedFields, dhash.buffer);
+								const mergedMtime = new Date(
+									Math.max(Date.now(), serverMtime.getTime() + 1, ourMtime.getTime() + 1),
+								);
+								const mergedRecord: RemoteIdbWriteRecord = {
+									thash: dhash,
+									_b64hash: thash,
+									iv: encMerged.iv,
+									ct: encMerged.ct,
+									sbiv: encMerged.sbiv,
+									sbct: encMerged.sbct,
+									hasBlob: Boolean(encMerged.sbiv && encMerged.sbct),
+									blobSize: encMerged.sbct ? encMerged.sbct.byteLength : 0,
+									mtime: mergedMtime,
+									baseMtime: serverMtime,
+									syncedSeq: remotetid.syncedSeq,
+									deleted: false,
+									_isAutoMerged: true,
+								};
+								host.revokeTempBlob(baseDecrypted);
+								host.revokeTempBlob(localDecrypted);
+								host.revokeTempBlob(remoteDecrypted);
+								idbWrites.push(mergedRecord);
+								toDecrypt.push(mergedRecord);
+								host.recordAutoMerge(mergedTitle);
+								autoMergedHashes.add(thash);
+								autoMergedInPass = true;
+							}
+						} else {
+							const isDeleteConflict = mergeResult?.kind === 'delete-conflict' ||
+								(localDecrypted === null) !== (remoteDecrypted === null);
+							const deleteSide = mergeResult?.deleteSide ||
+								(isDeleteConflict ? (localDecrypted === null ? 'local' : 'remote') : null);
+							const conflictKind = mergeResult?.kind && mergeResult.kind !== 'merged'
+								? mergeResult.kind
+								: (isDeleteConflict ? 'delete-conflict' : 'field-conflict');
+							const conflictMeta: ConflictMeta = {
+								kind: conflictKind,
+								deleteSide,
+								conflictingFields: mergeResult?.conflictingFields || (isDeleteConflict ? ['*'] : []),
+								autoMergedFields: mergeResult?.autoMergedFields || [],
+								base: baseDecrypted || null,
+								local: localDecrypted || null,
+								remote: remoteDecrypted || null,
+							};
+							const originalTitle = String(
+								localDecrypted?.title || remoteDecrypted?.title || baseDecrypted?.title || 'Untitled',
+							);
+
+							if (isDeleteConflict) {
+								if (localDecrypted && !remoteDecrypted) {
+									const conflictTid = host.createConflictTiddler(
+										localDecrypted,
+										originalTitle,
+										'local',
+										ourMtime,
+										conflictMeta,
+									);
+									if (
+										typeof conflictTid.fields._canonical_uri === 'string' &&
+										conflictTid.fields._canonical_uri.startsWith('blob:')
+									) {
+										host.bindBlobTitle(String(conflictTid.fields.title), conflictTid.fields._canonical_uri);
+									}
+									conflictTiddlersToAdd.push(conflictTid);
+									conflictedTitlesInPass.add(originalTitle);
+									host.revokeTempBlob(baseDecrypted);
+									if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
+										idbWrites.push(remotetid);
+										titleHashesToDelete.add(thash);
+									}
+								} else if (!localDecrypted && remoteDecrypted) {
+									const conflictTid = host.createConflictTiddler(
+										remoteDecrypted,
+										originalTitle,
+										'remote',
+										remotetid.mtime,
+										conflictMeta,
+									);
+									if (
+										typeof conflictTid.fields._canonical_uri === 'string' &&
+										conflictTid.fields._canonical_uri.startsWith('blob:')
+									) {
+										host.bindBlobTitle(String(conflictTid.fields.title), conflictTid.fields._canonical_uri);
+									}
+									conflictTiddlersToAdd.push(conflictTid);
+									conflictedTitlesInPass.add(originalTitle);
+									host.revokeTempBlob(baseDecrypted);
+									if (isServerConflict || remotetid.mtime.getTime() > ourMtime.getTime()) {
+										idbWrites.push(remotetid);
+										toDecrypt.push(remotetid);
+									}
+								} else {
+									host.revokeTempBlob(baseDecrypted);
+									idbWrites.push(remotetid);
+									if (remotetid.deleted) titleHashesToDelete.add(thash);
+									else toDecrypt.push(remotetid);
+								}
+							} else if (isServerConflict || remotetid.mtime.getTime() >= ourMtime.getTime()) {
+								if (localDecrypted) {
+									const conflictTid = host.createConflictTiddler(
+										localDecrypted,
+										originalTitle,
+										'local',
+										ourMtime,
+										conflictMeta,
+									);
+									if (
+										typeof conflictTid.fields._canonical_uri === 'string' &&
+										conflictTid.fields._canonical_uri.startsWith('blob:')
+									) {
+										host.bindBlobTitle(String(conflictTid.fields.title), conflictTid.fields._canonical_uri);
+									}
+									conflictTiddlersToAdd.push(conflictTid);
+									conflictedTitlesInPass.add(originalTitle);
+								}
+								host.revokeTempBlob(baseDecrypted);
+								host.revokeTempBlob(remoteDecrypted);
+								idbWrites.push(remotetid);
+								toDecrypt.push(remotetid);
+							} else {
+								if (remoteDecrypted) {
+									const conflictTid = host.createConflictTiddler(
+										remoteDecrypted,
+										originalTitle,
+										'remote',
+										remotetid.mtime,
+										conflictMeta,
+									);
+									if (
+										typeof conflictTid.fields._canonical_uri === 'string' &&
+										conflictTid.fields._canonical_uri.startsWith('blob:')
+									) {
+										host.bindBlobTitle(String(conflictTid.fields.title), conflictTid.fields._canonical_uri);
+									}
+									conflictTiddlersToAdd.push(conflictTid);
+									conflictedTitlesInPass.add(originalTitle);
+								}
+								host.revokeTempBlob(baseDecrypted);
+								host.revokeTempBlob(localDecrypted);
+							}
+						}
+					}
+				} else {
+					idbWrites.push(remotetid);
+					if (remotetid.deleted) titleHashesToDelete.add(thash);
+					else toDecrypt.push(remotetid);
+				}
+			} else {
+				idbWrites.push(remotetid);
+				if (remotetid.deleted) titleHashesToDelete.add(thash);
+				else toDecrypt.push(remotetid);
+			}
+		}
+
+		const skippedByNewerLocalEdit = new Set<RemoteIdbWriteRecord>();
+		await commitRemoteBatchToIdb(idbWrites, skippedByNewerLocalEdit);
+
+		const eligibleToDecrypt = toDecrypt.filter((x) => !skippedByNewerLocalEdit.has(x));
+		const decryptedResults = await processInChunks(
+			eligibleToDecrypt,
+			async (x) => {
+				if (!x.iv || !x.ct) return null;
+				const tid = await host.parseEncryptedTiddler({ thash: x.thash, iv: x.iv, ct: x.ct });
+				const title = typeof tid?.title === 'string' ? tid.title : '';
+				if (!title || isDraftTiddler(tid)) return null;
+				const b64thash = x._b64hash || (await b64enc(x.thash));
+				host.registerTitleHash(title, x.thash.buffer, b64thash);
+				if (title === '$:/StoryList') return null;
+				let resolvedTid: Record<string, unknown> = tid;
+				if (x.hasBlob || (x.sbiv && x.sbct)) {
+					host.blobCache.delete(b64thash);
+					const lazyProbe = x.sbct ? x : { ...x, sbct: { byteLength: x.blobSize || 0 } };
+					if (!x.sbiv || !x.sbct || host.shouldLazyLoadRecord(tid, lazyProbe as unknown as Partial<TiddlerIdbRecord>)) {
+						const estBytes = x.blobSize ||
+							host.estimateRecordBodyBytes(tid, lazyProbe as unknown as Partial<TiddlerIdbRecord>);
+						host.binaryByteSizes.set(title, estBytes);
+						resolvedTid = { ...tid, _is_skinny: '', _blob_size: String(estBytes) };
+					} else {
+						resolvedTid =
+							(await host.decryptRawTiddler(x as unknown as Record<string, unknown>, { registerForTitle: true })) ||
+							tid;
+					}
+				}
+				return { x, title, resolvedTid };
+			},
+			{ chunkSize: 32, concurrency: 8, yieldToEventLoop: true },
+		);
+
+		for (const entry of decryptedResults) {
+			if (!entry) continue;
+			const { x, title, resolvedTid } = entry;
+			const remoteTier = classifyPluginTiddler(resolvedTid);
+			if (remoteTier === 'tier2-boot') {
+				await host.mirrorBootPluginRecord(x as unknown as Record<string, unknown>, title, { skipSnapshot: true });
+				remoteTier2Changed = true;
+				continue;
+			}
+			if (title === '$:/config/TiddlyPWA/RemovedBundledPlugins') {
+				$tw.syncer?.storeTiddler?.(resolvedTid);
+				await host.syncRemovedBaseToPluginsDb();
+				remoteTier2Changed = true;
+				continue;
+			}
+			const draftTitle = host.wiki.findDraft?.(title) || `Draft of '${title}'`;
+			if (host.wiki.tiddlerExists(draftTitle) && !conflictedTitlesInPass.has(title)) {
+				host.checkDraftCollision(title, resolvedTid, x.mtime);
+			}
+			if (
+				!isSkinnyFields(resolvedTid) && typeof resolvedTid._canonical_uri === 'string' &&
+				resolvedTid._canonical_uri.startsWith('blob:')
+			) {
+				host.bindBlobTitle(title, resolvedTid._canonical_uri);
+			} else if (!isSkinnyFields(resolvedTid)) {
+				host.releaseBlobForTitle(title);
+			} else {
+				host.releaseBlobForTitle(title);
+				if ($tw.syncer?.titlesHaveBeenLazyLoaded) {
+					delete $tw.syncer.titlesHaveBeenLazyLoaded[title];
+				}
+			}
+			$tw.syncer?.storeTiddler?.(resolvedTid);
+			if (remoteTier === 'tier1-live') {
+				remoteTier1Titles.push(title);
+			}
+			syncedModifiedTitles.push(title);
+		}
+	};
+
+	let pushResult: RunPushResult = {
+		committedByHash: new Map(),
+		conflictsByHash: new Map(),
+		headSeq: initialLastSeq,
+		batchCount: 0,
+	};
+	let pullResult: Awaited<ReturnType<typeof runPagedSyncPull>>;
+
+	try {
+		if (pushPayloads.length > 0) {
+			pushResult = await runChunkedSyncPush({
+				rpc,
+				token,
+				authcode,
+				saltB64,
+				browserToken: host.browserToken,
+				changes: pushPayloads,
+				ackPatches: ackPatchesPayload,
+				keepalive: wantKeepalive,
+				onBatchCommitted: async (res) => {
+					const committedItems = (res.committed || [])
+						.map((c) => {
+							const snap = localChangesByHash.get(c.thash);
+							return snap
+								? {
+									thash: toBufferSource(snap.thash as ArrayBuffer | Uint8Array),
+									b64hash: c.thash,
+									mtime: new Date(c.mtime),
+									serverSeq: c.serverSeq,
+								}
+								: null;
+						})
+						.filter((x): x is NonNullable<typeof x> => x !== null);
+					if (committedItems.length === 0) return;
+					if (host.store && host.store.db === host.db) {
+						await host.store.reconcileCommittedBatch(
+							committedItems,
+							localChangesByHash as unknown as Map<string, TiddlerIdbRecord>,
+						);
+					} else {
+						await host.writeIdbInChunks(committedItems, (store, item) => {
+							const getReq = store.get(item.thash);
+							getReq.onsuccess = () => {
+								const current = getReq.result as Record<string, unknown> | undefined;
+								const snap = localChangesByHash.get(item.b64hash);
+								if (!current || !snap) return;
+								const oldMs = snap.mtime instanceof Date
+									? snap.mtime.getTime()
+									: new Date((snap.mtime as string | number) || 0).getTime();
+								const curMs = current.mtime instanceof Date ? current.mtime.getTime() : 0;
+								const unchangedDuringFetch = curMs === oldMs;
+								current.syncedSeq = item.serverSeq;
+								current.baseMtime = item.mtime;
+								if (unchangedDuringFetch) {
+									current.dirty = 0;
+									delete current.baseEnc;
+								} else if (!snap.deleted && snap.iv && snap.ct) {
+									current.dirty = 1;
+									current.baseEnc = { iv: snap.iv, ct: snap.ct };
+								}
+								store.put(current);
+							};
+						});
+					}
+				},
+			});
+		}
+
+		const conflictSet = new Set(pushResult.conflictsByHash.keys());
+
+		pullResult = await runPagedSyncPull({
+			rpc,
+			token,
+			authcode,
+			saltB64,
+			sinceSeq: initialLastSeq,
+			includeBlobs: true,
+			ackPatches: pushPayloads.length === 0 ? ackPatchesPayload : undefined,
+			onPage: async (page) => {
+				const incomingRows = (page.changes || []).filter((row) => {
+					const c = pushResult.committedByHash.get(row.thash);
+					if (c && row.serverSeq === c.serverSeq) return false;
+					return true;
+				});
+				await applyWireChanges(incomingRows, conflictSet);
+				const pageSeq = typeof page.nextSeq === 'number' ? page.nextSeq : initialLastSeq;
+				if (pageSeq > (server.lastSeq || 0)) {
+					server.lastSeq = pageSeq;
+					await host.putPrimarySyncServer({ ...server, lastSeq: pageSeq });
+				}
+			},
+			onResetSnapshotDrained: async (liveThashes, snapshotSeq) => {
+				const resetTombstones: Array<{ localTid: Record<string, unknown>; b64hash: string }> = [];
+				const it = adbiter<Record<string, unknown>>(
+					host.db!.transaction('tiddlers').objectStore('tiddlers').openCursor(),
+				);
+				for await (const localTid of it) {
+					if (
+						localTid.deleted ||
+						localTid.dirty === 1 ||
+						(host.storyListHash && arrayEq(localTid.thash as ArrayBuffer | Uint8Array, host.storyListHash))
+					) {
+						continue;
+					}
+					if (((localTid.syncedSeq as number) || 0) > snapshotSeq) continue;
+					const b64hash = await b64enc(localTid.thash as ArrayBuffer | Uint8Array);
+					if (liveThashes.has(b64hash) || localChangesByHash.has(b64hash)) continue;
+					resetTombstones.push({ localTid, b64hash });
+				}
+				if (resetTombstones.length > 0) {
+					await host.writeIdbInChunks(resetTombstones, (store, { localTid, b64hash }) => {
+						const nowDate = new Date(
+							Math.max(Date.now(), (localTid.mtime instanceof Date ? localTid.mtime.getTime() : 0) + 1),
+						);
+						store.put({
+							thash: localTid.thash,
+							iv: undefined,
+							ct: undefined,
+							hasBlob: false,
+							blobSize: 0,
+							mtime: nowDate,
+							deleted: 1,
+							dirty: 0,
+							syncedSeq: snapshotSeq,
+							baseMtime: nowDate,
+						});
+						titleHashesToDelete.add(b64hash);
+					});
+					if (hasBlobsStore) {
+						const tx = host.db!.transaction('blobs', 'readwrite');
+						const bStore = tx.objectStore('blobs');
+						for (const { localTid } of resetTombstones) {
+							bStore.delete(toBufferSource(localTid.thash as ArrayBuffer | Uint8Array));
+						}
+						await new Promise<void>((resolve, reject) => {
+							tx.oncomplete = () => resolve();
+							tx.onerror = () => reject(tx.error);
+						});
+					}
+				}
+			},
+		});
+
+		const unhandledConflicts: WireTiddlerRow[] = [];
+		for (const [thash, serverRow] of pushResult.conflictsByHash) {
+			if (!handledConflictHashes.has(thash) && serverRow) {
+				unhandledConflicts.push(serverRow);
+			}
+		}
+		if (unhandledConflicts.length > 0) {
+			await applyWireChanges(unhandledConflicts, conflictSet);
+		}
+	} catch (e) {
+		if (retryDeviceAuth && !options?._deviceRetry) {
+			host._registeredDeviceServers.delete(serverKey);
+			await host.ensureDeviceRegistered(server);
+			if (host.keyEnvelope && host.keyEnvelopeVersion) {
+				host.keyEnvelopeVersion = 0;
+			}
+			return await syncOneUnlocked(host, wakeLockMod, server, all, { ...options, _deviceRetry: true });
+		}
+		throw e;
+	} finally {
+		if (acquiredSyncWakeLock && wakeLockMod) {
+			host.wakeLock?.releaseWakeLock?.(wakeLockMod.WAKE_LOCK_REASONS.SYNC).catch(() => {});
+		}
+	}
+
+	if (
+		pullResult.keyEnvelope &&
+		cryptoEnvelope.validateEnvelopeStructure(pullResult.keyEnvelope).valid &&
+		(!host.keyEnvelope ||
+			(typeof pullResult.keyEnvelopeVersion === 'number' &&
+				pullResult.keyEnvelopeVersion > (host.keyEnvelopeVersion || 0)))
+	) {
+		const env = pullResult.keyEnvelope as KeyEnvelopeV2;
+		host.keyEnvelope = env;
+		host.keyEnvelopeVersion = typeof pullResult.keyEnvelopeVersion === 'number' ? pullResult.keyEnvelopeVersion : 0;
+		host.salt = b64dec(env.passphraseSlot.salt);
+		await host.saveMetadata();
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(host.salt) });
+		host.reflectCryptoStatus();
+		await host.reflectPrfSlots();
+	}
+
+	if (autoMergedInPass) {
+		if (host.isSyncing) {
+			host.wantResync = true;
+		} else {
+			host.backgroundSync();
+		}
+	}
+
+	for (const conflictTid of conflictTiddlersToAdd) {
+		host.wiki.addTiddler(conflictTid);
+	}
+	if (conflictTiddlersToAdd.length > 0) {
+		host.updateConflictCount(true);
+		host.wiki.deleteTiddler('$:/temp/HideConflictBanner');
+		host.logger.log(`Sync conflict detected: ${conflictTiddlersToAdd.length} conflict copies preserved.`);
+	}
+
+	if (titleHashesToDelete.size > 0) {
+		const unresolved = new Set<string>();
+		for (const h of titleHashesToDelete) {
+			const cachedTitle = host.hashB64ToTitle.get(h);
+			if (cachedTitle) {
+				if (host.isBundledRuntimeTiddler(cachedTitle, host.wiki.getTiddler(cachedTitle))) continue;
+				host.deletedQueue.add(cachedTitle);
+				syncedDeletedTitles.push(cachedTitle);
+			} else {
+				unresolved.add(h);
+			}
+		}
+		if (unresolved.size > 0) {
+			for (const title of $tw.wiki.allTitles()) {
+				const thashBuf = await host.titlehash(title);
+				const h = await b64enc(thashBuf);
+				if (unresolved.has(h)) {
+					host.registerTitleHash(title, thashBuf, h);
+					if (host.isBundledRuntimeTiddler(title, host.wiki.getTiddler(title))) continue;
+					host.deletedQueue.add(title);
+					syncedDeletedTitles.push(title);
+				}
+			}
+		}
+	}
+
+	if (remoteTier1Titles.length > 0) {
+		try {
+			host.wiki.readPluginInfo?.(remoteTier1Titles);
+			host.wiki.registerPluginTiddlers?.('plugin', remoteTier1Titles);
+			host.wiki.unpackPluginTiddlers?.();
+		} catch (e) {
+			console.warn('Failed to hot-apply synced Tier 1 plugins:', e);
+		}
+	}
+	if (remoteTier2Changed) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPluginUpdatePending', text: 'yes' });
+		host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+		host.broadcastTabEvent({ type: 'plugins-updated' });
+		await host.reflectPluginStatus();
+	}
+	if (syncedModifiedTitles.length > 0 || syncedDeletedTitles.length > 0) {
+		host.broadcastTabEvent({
+			type: 'tiddlers-updated',
+			titles: syncedModifiedTitles,
+			deletedTitles: syncedDeletedTitles,
+		});
+	}
+	if (pullResult.appEtag && navigator.serviceWorker?.controller) {
+		const stripWeak = (x: string | null | undefined) => x && (x.startsWith('W/') ? x.slice(2) : x);
+		const cache = await caches.open(host.getScopedCacheName());
+		for (const req of await cache.keys()) {
+			if (!isCurrentUrl(req.url)) continue;
+			const resp = await cache.match(req);
+			const cachedEtag = stripWeak(resp?.headers?.get('etag'));
+			if (!cachedEtag || cachedEtag === stripWeak(pullResult.appEtag)) continue;
+			navigator.serviceWorker.controller.postMessage({
+				protocolVersion: SW_PROTOCOL_VERSION,
+				op: 'update',
+				url: req.url,
+			});
+		}
+	}
+	if (pullResult.pendingPatches && pullResult.pendingPatches.length > 0) {
+		await host.applyPendingWatcherPatches(pullResult.pendingPatches as unknown as Record<string, unknown>[]);
+	}
+
+	const finalSeq = Math.max(initialLastSeq, pullResult.finalSeq || 0, pushResult.headSeq || 0);
+	const syncedAt = new Date();
+	host.logger.log('sync v2 done', url, 'seq:', finalSeq);
+	return { lastSeq: finalSeq, lastSync: syncedAt };
+}
+
+export async function syncManyUnlocked(
+	host: PwaStorageHost,
+	wakeLockMod: WakeLockModLike | null,
+	all: boolean,
+	options: { keepalive?: boolean } = {},
+): Promise<void> {
+	const $tw = getTw();
+	let hadSuccess = false;
+	let lastError = '';
+	try {
+		const server = await host.getPrimarySyncServer();
+		if (server) {
+			try {
+				const wasFirstSync = !server.lastSync || new Date(server.lastSync).getTime() === 0;
+				const nextCursor = await syncOneUnlocked(host, wakeLockMod, server, all, options);
+				server.lastSeq = nextCursor.lastSeq;
+				server.lastSync = nextCursor.lastSync;
+				await host.putPrimarySyncServer(server);
+				if (wasFirstSync && host.sseClient && !host.monitorUsingHalftoken && host.isRealtimeLeader) {
+					host.sseClient.disconnect();
+					host.sseClient = null;
+					void host._startRealtimeMonitor();
+				}
+				hadSuccess = true;
+			} catch (e) {
+				const err = e as { name?: string; message?: string } | null;
+				if (err?.name === 'AbortError') {
+					lastError = 'Sync cancelled or timed out';
+				} else if (err?.name === 'FetchError') {
+					lastError = `Could not reach sync server "${server.url}"`;
+					if (!host.hadFetchError) {
+						host.logger.alert(
+							`Could not sync with server "${server.url}"! You might be offline (or the server is).`,
+						);
+						console.error(e);
+						host.hadFetchError = true;
+					}
+				} else {
+					lastError = err?.message || String(e);
+					host.logger.alert(`Could not sync with server "${server.url}"!`, e);
+					console.error(e);
+				}
+			}
+		}
+		if (!lastError && hadSuccess) {
+			host.hadFetchError = false;
+		}
+		$tw.syncer?.syncFromServer?.();
+		await reflectSyncServers(host);
+		await host.updateTrashCount(true);
+		host.reflectStorageInfo();
+		if (host.afterSyncOnceHook && hadSuccess) {
+			host.afterSyncOnceHook();
+			delete host.afterSyncOnceHook;
+		}
+		if (Array.isArray(host.deferredPushClicks) && host.deferredPushClicks.length > 0) {
+			await host.firstChange();
+		}
+		await host.drainPendingPushClicks(true);
+		host.scheduleNotificationRuleSync();
+		host.scheduleWatcherSync();
+	} finally {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncing', text: 'no' });
+		if (typeof document !== 'undefined' && document.body) {
+			$tw.utils.removeClass(document.body, 'tiddlypwa-syncing');
+		}
+		host.isSyncing = false;
+		await refreshUnsyncedCount(host, { syncing: false, error: lastError });
+		if (host.wantResync) {
+			host.wantResync = false;
+			host.backgroundSync();
+		}
+	}
+}

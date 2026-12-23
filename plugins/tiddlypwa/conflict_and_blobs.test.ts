@@ -1,9 +1,9 @@
 // deno-lint-ignore-file no-explicit-any
 import { assert, assertEquals, assertNotEquals } from '@std/assert';
+import * as encodingMod from '../../src/client/shared/encoding.ts';
 
-const encodingSource = Deno.readTextFileSync('./plugins/tiddlypwa/encoding.js');
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
-const mainSource = Deno.readTextFileSync('./plugins/tiddlypwa/main.js');
+const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 
 function loadMergeEngineForTests(): any {
 	try {
@@ -190,8 +190,9 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 	const idbStores: Record<string, Map<string, any>> = {
 		metadata: new Map(),
 		session: new Map(),
-		syncservers: new Map(),
+		syncserver: new Map(),
 		tiddlers: new Map(),
+		blobs: new Map(),
 	};
 	const blobUrls = new Map<string, Blob>();
 	const revokedUrls: string[] = [];
@@ -218,8 +219,9 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 	}
 
 	const mockDb: any = {
-		transaction(name: string) {
-			const storeMap = idbStores[name];
+		objectStoreNames: { contains: (n: string) => n in idbStores },
+		transaction(names: string | string[]) {
+			const defaultName = Array.isArray(names) ? names[0] : names;
 			const txn: any = { oncomplete: null, onerror: null, error: null };
 			let scheduled = false;
 			const scheduleComplete = () => {
@@ -227,62 +229,65 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 				scheduled = true;
 				setTimeout(() => txn.oncomplete?.({ target: txn }), 0);
 			};
-			txn.objectStore = () => ({
-				get(k: any) {
-					scheduleComplete();
-					return makeReq(() => {
-						const v = storeMap.get(toKey(k));
-						return v ? structuredClone(v) : undefined;
-					});
-				},
-				put(val: any, k?: any) {
-					scheduleComplete();
-					return makeReq(() => {
-						const key = k !== undefined ? toKey(k) : (val.thash ? toKey(val.thash) : String(storeMap.size + 1));
-						storeMap.set(key, structuredClone(val));
-						return key;
-					});
-				},
-				delete(k: any) {
-					scheduleComplete();
-					return makeReq(() => {
-						storeMap.delete(toKey(k));
-					});
-				},
-				getAll() {
-					scheduleComplete();
-					return makeReq(() => [...storeMap.values()].map((v) => structuredClone(v)));
-				},
-				openCursor() {
-					scheduleComplete();
-					const vals = [...storeMap.entries()];
-					let idx = 0;
-					const req: any = { onsuccess: null, onerror: null };
-					const next = () => {
-						queueMicrotask(() => {
-							if (idx >= vals.length) {
-								req.onsuccess?.({ target: { result: null } });
-								return;
-							}
-							const [k, v] = vals[idx++];
-							const cursor = {
-								key: k,
-								value: structuredClone(v),
-								update(nextVal: any) {
-									storeMap.set(k, structuredClone(nextVal));
-								},
-								delete() {
-									storeMap.delete(k);
-								},
-								continue: next,
-							};
-							req.onsuccess?.({ target: { result: cursor } });
+			txn.objectStore = (storeName?: string) => {
+				const storeMap = idbStores[storeName || defaultName];
+				return {
+					get(k: any) {
+						scheduleComplete();
+						return makeReq(() => {
+							const v = storeMap.get(toKey(k));
+							return v ? structuredClone(v) : undefined;
 						});
-					};
-					next();
-					return req;
-				},
-			});
+					},
+					put(val: any, k?: any) {
+						scheduleComplete();
+						return makeReq(() => {
+							const key = k !== undefined ? toKey(k) : (val.thash ? toKey(val.thash) : String(storeMap.size + 1));
+							storeMap.set(key, structuredClone(val));
+							return key;
+						});
+					},
+					delete(k: any) {
+						scheduleComplete();
+						return makeReq(() => {
+							storeMap.delete(toKey(k));
+						});
+					},
+					getAll() {
+						scheduleComplete();
+						return makeReq(() => [...storeMap.values()].map((v) => structuredClone(v)));
+					},
+					openCursor() {
+						scheduleComplete();
+						const vals = [...storeMap.entries()];
+						let idx = 0;
+						const req: any = { onsuccess: null, onerror: null };
+						const next = () => {
+							queueMicrotask(() => {
+								if (idx >= vals.length) {
+									req.onsuccess?.({ target: { result: null } });
+									return;
+								}
+								const [k, v] = vals[idx++];
+								const cursor = {
+									key: k,
+									value: structuredClone(v),
+									update(nextVal: any) {
+										storeMap.set(k, structuredClone(nextVal));
+									},
+									delete() {
+										storeMap.delete(k);
+									},
+									continue: next,
+								};
+								req.onsuccess?.({ target: { result: cursor } });
+							});
+						};
+						next();
+						return req;
+					},
+				};
+			};
 			return txn;
 		},
 		close() {},
@@ -427,8 +432,7 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 		__update_tiddlypwa_manifest__() {},
 	};
 
-	const encMod: any = { exports: {} };
-	new Function('$tw', 'module', encodingSource)($tw, encMod);
+	const encMod: any = { exports: encodingMod };
 	const bootMod: any = { exports: {} };
 	const mockDoc: any = {
 		body: {
@@ -466,7 +470,6 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 		close() {}
 	}
 	const mockRequire = (id: string) => {
-		if (id.endsWith('/encoding.js')) return encMod.exports;
 		if (id.endsWith('/bootstrap.js')) return bootMod.exports;
 		if (id.endsWith('/merge_engine.js')) {
 			return options.mergeEngine !== undefined ? options.mergeEngine : defaultTestMergeEngine;
@@ -613,7 +616,15 @@ Deno.test('P0-1: Binary blob lifecycle preserves conflict payload, suppresses id
 
 		const conflictHash = await h.adaptor.titlehash(conflictTid.fields.title);
 		const conflictRec = h.idbStores.tiddlers.get(h.toKey(conflictHash));
-		assert(conflictRec?.sbiv && conflictRec?.sbct, 'Conflict binary tiddler must persist sbiv/sbct');
+		const conflictBlobRec = h.idbStores.blobs.get(h.toKey(conflictHash));
+		assert(
+			conflictRec?.hasBlob === true && conflictRec?.sbct === undefined,
+			'IDB v2 tiddlers store must reference blob without storing sbct inline',
+		);
+		assert(
+			conflictBlobRec?.sbiv && conflictBlobRec?.sbct,
+			'Conflict binary tiddler must persist sbiv/sbct in blobs store',
+		);
 
 		// 6. Resolving conflict via tiddlypwa-resolve-conflict (keep-conflict) must write altPngBytes into Photo.png
 		h.$tw.rootWidget.dispatch('tiddlypwa-resolve-conflict', {
@@ -706,7 +717,6 @@ Deno.test('Ancestor baseEnc capture, preservation across offline edits, and prun
 	const h = createTestHarness();
 	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(11));
 	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-base-1', lastSync: new Date(0) };
-	const serverKey = h.adaptor.getServerSyncKey(server);
 
 	// 1. Seed a tiddler and simulate it being cleanly synced at t1
 	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'TrackedNote', text: 'v1 base', tags: ['Alpha'] }));
@@ -716,7 +726,8 @@ Deno.test('Ancestor baseEnc capture, preservation across offline edits, and prun
 	const rec1 = h.idbStores.tiddlers.get(thashKey);
 	rec1.mtime = t1;
 	rec1.baseMtime = t1;
-	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	rec1.dirty = 0;
+	rec1.syncedSeq = 1;
 	delete rec1.baseEnc;
 	h.idbStores.tiddlers.set(thashKey, rec1);
 
@@ -740,16 +751,30 @@ Deno.test('Ancestor baseEnc capture, preservation across offline edits, and prun
 	const origFetch = globalThis.fetch;
 	const b64Hash = await h.enc.b64enc(thash);
 	const t2 = new Date(Date.now() + 1000);
-	globalThis.fetch = (() =>
-		Promise.resolve(
+	globalThis.fetch = ((_u: any, init?: RequestInit) => {
+		const reqBody = JSON.parse(String(init?.body || '{}'));
+		if (reqBody.op === 'device_register') {
+			return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+		}
+		if (reqBody.op === 'sync_push') {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						committed: [{ thash: b64Hash, mtime: t2.toISOString(), serverSeq: 2 }],
+						conflicts: [],
+						headSeq: 2,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				),
+			);
+		}
+		return Promise.resolve(
 			new Response(
-				JSON.stringify({
-					serverChanges: [],
-					successes: [{ thash: b64Hash, mtime: t2.toISOString() }],
-				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': t2.toISOString() } },
+				JSON.stringify({ appEtag: null, headSeq: 2, nextSeq: 2, hasMore: false, resetRequired: false, changes: [] }),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
 			),
-		)) as any;
+		);
+	}) as any;
 	try {
 		await h.adaptor._syncOneUnlocked(server, false);
 	} finally {
@@ -761,22 +786,36 @@ Deno.test('Ancestor baseEnc capture, preservation across offline edits, and prun
 	// 5. Local delete on cleanly synced tiddler captures baseEnc, then clean sync prunes it
 	await h.adaptor._deleteTiddler('TrackedNote');
 	const afterDel = h.idbStores.tiddlers.get(thashKey);
-	assertEquals(afterDel.deleted, true);
+	assertEquals(Boolean(afterDel.deleted), true);
 	assert(afterDel.baseEnc?.iv && afterDel.baseEnc?.ct, 'baseEnc must be captured on local delete');
 	const decDelBase = await h.adaptor.decryptBaseAncestor(afterDel);
 	assertEquals(decDelBase.text, 'v3 local');
 
 	const t3 = new Date(Date.now() + 2000);
-	globalThis.fetch = (() =>
-		Promise.resolve(
+	globalThis.fetch = ((_u: any, init?: RequestInit) => {
+		const reqBody = JSON.parse(String(init?.body || '{}'));
+		if (reqBody.op === 'device_register') {
+			return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+		}
+		if (reqBody.op === 'sync_push') {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						committed: [{ thash: b64Hash, mtime: t3.toISOString(), serverSeq: 3 }],
+						conflicts: [],
+						headSeq: 3,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				),
+			);
+		}
+		return Promise.resolve(
 			new Response(
-				JSON.stringify({
-					serverChanges: [],
-					successes: [{ thash: b64Hash, mtime: t3.toISOString() }],
-				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': t3.toISOString() } },
+				JSON.stringify({ appEtag: null, headSeq: 3, nextSeq: 3, hasMore: false, resetRequired: false, changes: [] }),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
 			),
-		)) as any;
+		);
+	}) as any;
 	try {
 		await h.adaptor._syncOneUnlocked(server, false);
 	} finally {
@@ -788,8 +827,7 @@ Deno.test('Ancestor baseEnc capture, preservation across offline edits, and prun
 Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly without conflict tiddler', async () => {
 	const h = createTestHarness();
 	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(13));
-	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-automerge', lastSync: new Date(0) };
-	const serverKey = h.adaptor.getServerSyncKey(server);
+	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-automerge', lastSeq: 1, lastSync: new Date(0) };
 
 	// 1. Seed base v1 synced state
 	await h.adaptor._saveTiddler(
@@ -807,7 +845,8 @@ Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly wi
 	const rec1 = h.idbStores.tiddlers.get(thashKey);
 	rec1.mtime = t1;
 	rec1.baseMtime = t1;
-	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	rec1.dirty = 0;
+	rec1.syncedSeq = 1;
 	h.idbStores.tiddlers.set(thashKey, rec1);
 
 	// 2. Local offline edit modifies line 1 and priority
@@ -833,22 +872,49 @@ Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly wi
 	const origFetch = globalThis.fetch;
 	const remoteIvB64 = await h.enc.b64enc(encRemote.iv);
 	const remoteCtB64 = await h.enc.b64enc(encRemote.ct);
-	globalThis.fetch = (() =>
-		Promise.resolve(
+	const remoteWireRow = {
+		thash: b64Hash,
+		iv: remoteIvB64,
+		ct: remoteCtB64,
+		sbiv: null,
+		sbct: null,
+		hasBlob: false,
+		blobSize: 0,
+		mtime: tRemote.toISOString(),
+		deleted: false,
+		serverSeq: 2,
+	};
+	globalThis.fetch = ((_u: any, init?: RequestInit) => {
+		const reqBody = JSON.parse(String(init?.body || '{}'));
+		if (reqBody.op === 'device_register') {
+			return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+		}
+		if (reqBody.op === 'sync_push') {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						committed: [],
+						conflicts: [{ thash: b64Hash, serverRow: remoteWireRow }],
+						headSeq: 2,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				),
+			);
+		}
+		return Promise.resolve(
 			new Response(
 				JSON.stringify({
-					conflicts: [b64Hash],
-					serverChanges: [{
-						thash: b64Hash,
-						iv: remoteIvB64,
-						ct: remoteCtB64,
-						mtime: tRemote.toISOString(),
-						deleted: false,
-					}],
+					appEtag: null,
+					headSeq: 2,
+					nextSeq: 2,
+					hasMore: false,
+					resetRequired: false,
+					changes: [remoteWireRow],
 				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tRemote.toISOString() } },
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
 			),
-		)) as any;
+		);
+	}) as any;
 	try {
 		await h.adaptor._syncOneUnlocked(server, false);
 	} finally {
@@ -868,7 +934,7 @@ Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly wi
 
 	const idbRec = h.idbStores.tiddlers.get(thashKey);
 	assertEquals(idbRec.baseEnc, undefined, 'baseEnc must be pruned on auto-merge');
-	assertEquals(idbRec.serverSyncState[serverKey].syncedLocalMtime, null, 'auto-merged record must stay dirty for push');
+	assertEquals(idbRec.dirty, 1, 'auto-merged record must stay dirty for push');
 	const decIdb = await h.adaptor._loadTiddler('AutoMergeDoc');
 	assertEquals(decIdb.text, 'Line 1 (local)\nLine 2\nLine 3 (remote)');
 	assertEquals(decIdb.priority, 'high');
@@ -877,8 +943,12 @@ Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly wi
 Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all resolveConflict actions', async () => {
 	const h = createTestHarness();
 	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(17));
-	const server = { url: 'https://sync.example.com/tid.dly', token: 'tok-conflict-actions', lastSync: new Date(0) };
-	const serverKey = h.adaptor.getServerSyncKey(server);
+	const server = {
+		url: 'https://sync.example.com/tid.dly',
+		token: 'tok-conflict-actions',
+		lastSeq: 1,
+		lastSync: new Date(0),
+	};
 
 	// --- Part 1: Field conflict escalation payload ---
 	await h.adaptor._saveTiddler(
@@ -891,7 +961,8 @@ Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all
 	const rec1 = h.idbStores.tiddlers.get(thashKey);
 	rec1.mtime = t1;
 	rec1.baseMtime = t1;
-	rec1.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	rec1.dirty = 0;
+	rec1.syncedSeq = 1;
 	h.idbStores.tiddlers.set(thashKey, rec1);
 
 	// Local edit
@@ -907,22 +978,49 @@ Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all
 	const origFetch = globalThis.fetch;
 	const remoteIvB64 = await h.enc.b64enc(encRemote.iv);
 	const remoteCtB64 = await h.enc.b64enc(encRemote.ct);
-	globalThis.fetch = (() =>
-		Promise.resolve(
+	const remoteWireRow = {
+		thash: b64Hash,
+		iv: remoteIvB64,
+		ct: remoteCtB64,
+		sbiv: null,
+		sbct: null,
+		hasBlob: false,
+		blobSize: 0,
+		mtime: tRemote.toISOString(),
+		deleted: false,
+		serverSeq: 2,
+	};
+	globalThis.fetch = ((_u: any, init?: RequestInit) => {
+		const reqBody = JSON.parse(String(init?.body || '{}'));
+		if (reqBody.op === 'device_register') {
+			return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+		}
+		if (reqBody.op === 'sync_push') {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						committed: [],
+						conflicts: [{ thash: b64Hash, serverRow: remoteWireRow }],
+						headSeq: 2,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				),
+			);
+		}
+		return Promise.resolve(
 			new Response(
 				JSON.stringify({
-					conflicts: [b64Hash],
-					serverChanges: [{
-						thash: b64Hash,
-						iv: remoteIvB64,
-						ct: remoteCtB64,
-						mtime: tRemote.toISOString(),
-						deleted: false,
-					}],
+					appEtag: null,
+					headSeq: 2,
+					nextSeq: 2,
+					hasMore: false,
+					resetRequired: false,
+					changes: [remoteWireRow],
 				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tRemote.toISOString() } },
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
 			),
-		)) as any;
+		);
+	}) as any;
 	try {
 		await h.adaptor._syncOneUnlocked(server, false);
 	} finally {
@@ -1007,26 +1105,56 @@ Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all
 	const delRec = h.idbStores.tiddlers.get(delKey);
 	delRec.mtime = t1;
 	delRec.baseMtime = t1;
-	delRec.serverSyncState = { [serverKey]: { baseMtime: t1, syncedLocalMtime: t1.getTime() } };
+	delRec.dirty = 0;
+	delRec.syncedSeq = 2;
 	h.idbStores.tiddlers.set(delKey, delRec);
 
 	// Local edits while remote deletes
 	await h.adaptor._saveTiddler(new h.$tw.Tiddler({ title: 'DeleteDoc', text: 'Important local edit' }));
 	const tDel = new Date(Date.now() + 500);
-	globalThis.fetch = (() =>
-		Promise.resolve(
+	const delWireRow = {
+		thash: delB64,
+		iv: null,
+		ct: null,
+		sbiv: null,
+		sbct: null,
+		hasBlob: false,
+		blobSize: 0,
+		mtime: tDel.toISOString(),
+		deleted: true,
+		serverSeq: 3,
+	};
+	globalThis.fetch = ((_u: any, init?: RequestInit) => {
+		const reqBody = JSON.parse(String(init?.body || '{}'));
+		if (reqBody.op === 'device_register') {
+			return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+		}
+		if (reqBody.op === 'sync_push') {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						committed: [],
+						conflicts: [{ thash: delB64, serverRow: delWireRow }],
+						headSeq: 3,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				),
+			);
+		}
+		return Promise.resolve(
 			new Response(
 				JSON.stringify({
-					conflicts: [delB64],
-					serverChanges: [{
-						thash: delB64,
-						mtime: tDel.toISOString(),
-						deleted: true,
-					}],
+					appEtag: null,
+					headSeq: 3,
+					nextSeq: 3,
+					hasMore: false,
+					resetRequired: false,
+					changes: [delWireRow],
 				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json', 'x-server-time': tDel.toISOString() } },
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
 			),
-		)) as any;
+		);
+	}) as any;
 	try {
 		await h.adaptor._syncOneUnlocked(server, false);
 	} finally {

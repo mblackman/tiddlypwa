@@ -1,0 +1,4 @@
+title: $:/plugins/mblackman/tiddlypwa/preboot-body
+tags: $:/tags/RawMarkupWikified/BottomBody
+
+`<script>`<$text text={{$:/plugins/mblackman/tiddlypwa/preboot.js}}/>`</script>`
