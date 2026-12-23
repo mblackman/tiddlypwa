@@ -480,6 +480,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			});
 			expect(count).toBe(1);
 		}).toPass({ timeout: 15_000 });
+		expect(await waitForSyncIdle(page)).toBe('synced');
 
 		// Simulate lost boot_records in tiddlypwa-plugins: (clear boot_records completely)
 		await page.evaluate(async () => {
@@ -528,5 +529,6 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		}));
 		expect(afterHealReload.bootedCount).toBe(12);
 		expect(afterHealReload.reloadRequired).not.toBe('yes');
+		expect(await waitForSyncIdle(page)).toBe('synced');
 	});
 });

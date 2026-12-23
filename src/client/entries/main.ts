@@ -711,16 +711,20 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				clearTimeout(this.syncTimer);
 				this.syncTimer = null;
 			}
+			let reloading = false;
 			try {
 				try {
 					await this.flushLocalWrites(timeoutMs);
 				} catch (e) {
 					console.warn('Failed to flush local writes before reload:', e);
 				}
+				this.syncAbort?.abort();
+				await new Promise((resolve) => setTimeout(resolve, 0));
 				suppressSyncerBeforeUnload($tw);
+				reloading = true;
 				location.reload();
 			} finally {
-				this._isReloading = false;
+				if (!reloading) this._isReloading = false;
 			}
 		}
 		getCaptureStore() {
