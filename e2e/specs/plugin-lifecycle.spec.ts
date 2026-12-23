@@ -87,6 +87,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 
 			// Click real reload warning banner ONCE -> verify active on the VERY FIRST reload
 			await clickPluginReloadBannerAndWait(session.page, PASSPHRASE);
+			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
 			const afterFirstReload = await session.page.evaluate(() => ({
 				probe: globalThis.__e2eJsProbe,

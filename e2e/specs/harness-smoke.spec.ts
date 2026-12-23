@@ -45,6 +45,10 @@ test.describe('E2E harness smoke @smoke', () => {
 		expect(status.unsyncedCount).toBe(0);
 		expect(status.lastError).toBe('');
 
+		// Close the wiki page before revoking/deleting the wiki so its active SSE stream
+		// cannot reconnect into a 401/403 after server-side invalidation.
+		await page.goto('about:blank');
+
 		// Verify admin reauth and delete endpoints work cleanly
 		await server.reauthWiki(wiki.token);
 		await server.deleteWiki(wiki.token);
