@@ -1,0 +1,14 @@
+title: $:/plugins/mblackman/tiddlypwa/banner-upgrade
+tags: $:/tags/PageTemplate
+
+<$reveal type="match" state="$:/status/TiddlyPWAAppUpdateRequired" text="yes" tag="div">
+<div class="tc-plugin-reload-warning tiddlypwa-banner-warning" role="alert" data-testid="app-upgrade-banner">
+  <div>
+    <strong>App update required:</strong>
+    Your sync server requires a newer version of TiddlyPWA to sync.
+    <$button message="tiddlypwa-reload-plugins" class="tc-btn-small" data-testid="app-upgrade-reload-btn">
+      Reload to Update
+    </$button>
+  </div>
+</div>
+</$reveal>

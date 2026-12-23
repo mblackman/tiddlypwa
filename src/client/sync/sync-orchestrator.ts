@@ -539,6 +539,10 @@ export async function syncOneUnlocked(
 						.json()
 						.then((d: { error?: string }) => d?.error ?? null)
 						.catch(() => null);
+					if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
+						host.handleUpgradeRequired?.();
+						throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
+					}
 					if (errCode === 'EDEVICEREVOKED') {
 						if (!options?._deviceRetry && host._registeredDeviceServers?.has(serverKey)) {
 							retryDeviceAuth = true;

@@ -827,6 +827,10 @@ Formatted with `deno fmt`.
 		recoveryLbl = null;
 		recoveryInput = null;
 		recoveryToggleBtn = null;
+		trustDeviceDefault = true;
+		trustDeviceInput = null;
+		trustDeviceLbl = null;
+		iosInstallNoticeShown = false;
 		submit = dm('button', { class: 'tiddlypwa-btn-primary', attributes: { type: 'submit' }, text: 'Log in' });
 		feedback = dm('div', {});
 
@@ -1372,6 +1376,57 @@ Formatted with `deno fmt`.
 		}
 
 		/**
+		 * Prepends an iOS Safari Home-Screen onboarding notice to the modal body (at most once).
+		 * @param {string} message - Trusted HTML message for the notice.
+		 * @returns {void}
+		 */
+		setIosInstallNotice(message) {
+			if (this.iosInstallNoticeShown || !message) return;
+			this.iosInstallNoticeShown = true;
+			const notice = dm('div', {
+				class: 'tiddlypwa-paired-notice',
+				attributes: { 'data-testid': 'ios-install-notice' },
+				innerHTML: message,
+			});
+			this.modalBody.insertBefore(notice, this.modalBody.firstChild);
+		}
+
+		/**
+		 * Sets whether the "Trust this device (Instant Open)" checkbox defaults to checked.
+		 * @param {boolean} checked - Default checked state.
+		 * @returns {void}
+		 */
+		setTrustDeviceDefault(checked) {
+			this.trustDeviceDefault = Boolean(checked);
+			if (this.trustDeviceInput) {
+				this.trustDeviceInput.checked = this.trustDeviceDefault;
+			}
+		}
+
+		/**
+		 * Shows or hides the "Trust this device (Instant Open)" checkbox row.
+		 * @param {boolean} visible - True to show, false to hide.
+		 * @returns {void}
+		 */
+		setTrustDeviceVisible(visible) {
+			this.trustDeviceVisible = Boolean(visible);
+			if (this.trustDeviceLbl) {
+				this.trustDeviceLbl.style.display = this.trustDeviceVisible ? 'flex' : 'none';
+			}
+		}
+
+		/**
+		 * Returns true if the user left "Trust this device (Instant Open)" checked.
+		 * @returns {boolean}
+		 */
+		isTrustDeviceChecked() {
+			if (this.trustDeviceInput) {
+				return Boolean(this.trustDeviceInput.checked);
+			}
+			return Boolean(this.trustDeviceDefault);
+		}
+
+		/**
 		 * Sets feedback HTML inside the form and mirrors plain text to the splash status when closed.
 		 * @param {string} html - Trusted HTML feedback content.
 		 * @returns {void}
@@ -1507,6 +1562,40 @@ Formatted with `deno fmt`.
 					this.recoveryLbl.appendChild(this.recoveryInput);
 					this.form.appendChild(this.recoveryLbl);
 				}
+				this.trustDeviceInput = dm('input', {
+					attributes: {
+						id: 'tiddlypwa-remember',
+						type: 'checkbox',
+						name: 'trust-device',
+						'data-testid': 'unlock-trust-device-checkbox',
+					},
+					style: {
+						width: 'auto',
+						margin: '0.2rem 0 0 0',
+						flexShrink: '0',
+					},
+				});
+				this.trustDeviceInput.checked = Boolean(this.trustDeviceDefault);
+				this.trustDeviceLbl = dm('label', {
+					class: 'tiddlypwa-trust-device-row',
+					attributes: { for: 'tiddlypwa-remember' },
+					style: {
+						display: this.trustDeviceVisible === false ? 'none' : 'flex',
+						alignItems: 'flex-start',
+						gap: '0.55rem',
+						margin: '0.75rem 0',
+						cursor: 'pointer',
+						fontSize: '0.9rem',
+						lineHeight: '1.35',
+					},
+				});
+				const trustText = dm('span', {
+					innerHTML:
+						'<strong>Trust this device (Instant Open)</strong><br><span style="font-size:0.82rem;opacity:0.8;">Stay unlocked on this device without re-entering your password.</span>',
+				});
+				this.trustDeviceLbl.appendChild(this.trustDeviceInput);
+				this.trustDeviceLbl.appendChild(trustText);
+				this.form.appendChild(this.trustDeviceLbl);
 				this.form.appendChild(this.submit);
 				if (this.recoveryEnabled && !this.isFresh) {
 					this.recoveryToggleBtn = dm('button', {

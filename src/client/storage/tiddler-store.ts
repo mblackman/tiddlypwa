@@ -567,6 +567,8 @@ export function dropDb(host: PwaStorageHost): void {
 				globalThis.localStorage?.removeItem(`tiddlypwa:bootState:${p}`);
 				globalThis.localStorage?.removeItem(`tiddlypwa-splash:${p}`);
 				globalThis.localStorage?.removeItem(`tiddlypwa-allow-locked-capture:${p}`);
+				globalThis.localStorage?.removeItem(`tiddlypwa-device:${p}`);
+				globalThis.localStorage?.removeItem(`tiddlypwa:manual-lock-required:${p}`);
 			}
 		} catch (_e) {
 			// ignore

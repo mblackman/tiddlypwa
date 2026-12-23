@@ -400,28 +400,15 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				$tw.rootWidget.addEventListener(event, fn);
 			};
 			on('tiddlypwa-remember', () => {
-				if (!confirm('Are you sure you want to remember the password?')) return;
-				this.putSessionRecord({
-					enckeys: this.enckeys,
-					mackey: this.mackey,
-					pushKey: this.pushKey,
-					deviceMetaKey: this.deviceMetaKey,
-					shareMetaKey: this.shareMetaKey,
-					watcherSignKey: this.watcherSignKey,
-					watcherPubKeyB64: this.watcherPubKeyB64,
-				}).then(() => {
-					this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'yes' });
-					this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
-					this.biometricSession = null;
-					$tw.notifier.display('$:/plugins/mblackman/tiddlypwa/notif-remembered');
-					this.broadcastTabEvent({ type: 'session-updated', remembered: true, biometric: false });
-				}).catch((e) => console.error('Failed to remember session:', e));
+				this.persistTrustedDeviceSession({ silent: false }).catch((e) => console.error('Failed to trust device:', e));
 			});
 			on('tiddlypwa-forget', () => {
 				this.clearSessionRecord().catch(() => {});
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 				this.biometricSession = null;
+				this.initVaultLock();
 				this.broadcastTabEvent({ type: 'session-updated', remembered: false, biometric: false });
 				this.broadcastTabEvent({ type: 'vault-locked' });
 			});
@@ -829,6 +816,15 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		deriveKeysFromBasebits(basebits: Uint8Array | ArrayBuffer) {
 			return sessionMod.deriveKeysFromBasebits(this, basebits, shareLinkMod);
 		}
+		persistTrustedDeviceSession(opts?: { silent?: boolean }) {
+			return sessionMod.persistTrustedDeviceSession(this, opts);
+		}
+		withStepUpBasebits<T>(
+			reason: string,
+			fn: (basebits: Uint8Array<ArrayBuffer>) => Promise<T>,
+		): Promise<T | null> {
+			return sessionMod.withStepUpBasebits(this, getArgonWorker, reason, fn);
+		}
 		probeBiometricCapabilities() {
 			return sessionMod.probeBiometricCapabilities(this);
 		}
@@ -836,16 +832,16 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			return sessionMod.reflectPrfSlots(this);
 		}
 		handleEnableBiometrics() {
-			return sessionMod.handleEnableBiometrics(this);
+			return sessionMod.handleEnableBiometrics(this, getArgonWorker);
 		}
 		handleConfirmBiometricsStep2() {
-			return sessionMod.handleConfirmBiometricsStep2(this);
+			return sessionMod.handleConfirmBiometricsStep2(this, getArgonWorker);
 		}
 		handleDisableBiometrics() {
 			return sessionMod.handleDisableBiometrics(this);
 		}
 		handleRemovePrfSlot(slotId: string) {
-			return sessionMod.handleRemovePrfSlot(this, slotId);
+			return sessionMod.handleRemovePrfSlot(this, slotId, getArgonWorker);
 		}
 		unlockWithBiometrics(sessionRecord: BiometricSessionRecord) {
 			return sessionMod.unlockWithBiometrics(this, sessionRecord);
@@ -1176,6 +1172,9 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		}
 		handleDeviceRevoked() {
 			return devicesSharing.handleDeviceRevoked(this);
+		}
+		handleUpgradeRequired() {
+			return devicesSharing.handleUpgradeRequired(this);
 		}
 		ensureDeviceRegistered(server: PrimarySyncServerRecord) {
 			return devicesSharing.ensureDeviceRegistered(this, server);

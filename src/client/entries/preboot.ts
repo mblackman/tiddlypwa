@@ -859,9 +859,18 @@ function runPreboot(): void {
 								]);
 								const sess = Array.isArray(sessions) && sessions.length > 0 ? sessions[sessions.length - 1] : null;
 								wikiMeta = Array.isArray(metas) && metas.length > 0 ? metas[metas.length - 1] : null;
+								let manualLockRequired = false;
+								try {
+									const scopePath = getScopePathname();
+									manualLockRequired =
+										globalThis.localStorage?.getItem(`tiddlypwa:manual-lock-required:${scopePath}`) === '1' ||
+										globalThis.sessionStorage?.getItem('tiddlypwa:manual-lock-required') === '1';
+								} catch (_e) {
+									manualLockRequired = false;
+								}
 								if (sess?.mode === 'biometric_prf' && sess.credId && sess.prfSalt) {
 									biometricSession = sess as BiometricPrfSessionRecord;
-								} else if (sess && Array.isArray(sess.enckeys) && sess.enckeys.length > 0) {
+								} else if (!manualLockRequired && sess && Array.isArray(sess.enckeys) && sess.enckeys.length > 0) {
 									enckeys = sess.enckeys;
 								}
 							} finally {

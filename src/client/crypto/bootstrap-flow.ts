@@ -8,7 +8,15 @@
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc } from '../shared/encoding.ts';
-import { adb, type BiometricSessionRecord, getTw, type PwaStorageHost, utfenc } from '../shared/runtime.ts';
+import {
+	adb,
+	type BiometricSessionRecord,
+	getManualLockStorageKey,
+	getTw,
+	MANUAL_LOCK_SESSION_KEY,
+	type PwaStorageHost,
+	utfenc,
+} from '../shared/runtime.ts';
 import { IdbStore } from '../storage/idb-store.ts';
 import { clearTwLocationHash, isSafariNonStandalone, suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
 
@@ -25,7 +33,22 @@ interface PrebootSessionGlobal {
 		pushKey?: CryptoKey | null;
 		deviceMetaKey?: CryptoKey | null;
 		shareMetaKey?: CryptoKey | null;
+		watcherSignKey?: CryptoKey | null;
+		watcherPubKeyB64?: string | null;
 	};
+}
+
+function clearManualLockFlag(host: PwaStorageHost): void {
+	try {
+		globalThis.sessionStorage?.removeItem(MANUAL_LOCK_SESSION_KEY);
+	} catch (_e) {
+		// ignore sessionStorage errors
+	}
+	try {
+		globalThis.localStorage?.removeItem(getManualLockStorageKey(host.getScopePath()));
+	} catch (_e) {
+		// ignore localStorage errors
+	}
 }
 
 export async function runGetStatus(
@@ -156,6 +179,14 @@ export async function runGetStatus(
 		}
 	}
 
+	let manualLockRequired = false;
+	try {
+		manualLockRequired = globalThis.localStorage?.getItem(getManualLockStorageKey(host.getScopePath())) === '1' ||
+			globalThis.sessionStorage?.getItem(MANUAL_LOCK_SESSION_KEY) === '1';
+	} catch (_e) {
+		manualLockRequired = false;
+	}
+
 	const gPre = globalThis as unknown as PrebootSessionGlobal;
 	if (!host.enckeys && typeof globalThis !== 'undefined' && gPre.__TIDDLYPWA_PREBOOT_SESSION__) {
 		const preSession = gPre.__TIDDLYPWA_PREBOOT_SESSION__;
@@ -164,35 +195,57 @@ export async function runGetStatus(
 			if (preSession.basebits) {
 				host.basebits = preSession.basebits;
 				await host.deriveKeysFromBasebits(host.basebits);
-			} else if (preSession.enckeys && preSession.mackey) {
+				clearManualLockFlag(host);
+			} else if (preSession.enckeys && preSession.mackey && !manualLockRequired) {
 				host.enckeys = preSession.enckeys;
 				host.mackey = preSession.mackey;
 				host.pushKey = preSession.pushKey || null;
 				host.deviceMetaKey = preSession.deviceMetaKey || null;
 				host.shareMetaKey = preSession.shareMetaKey || null;
+				host.watcherSignKey = preSession.watcherSignKey || null;
+				host.watcherPubKeyB64 = preSession.watcherPubKeyB64 || null;
 			}
 		} catch (e) {
 			console.warn('Failed to consume pre-boot session keys:', e);
 		}
 	}
 
-	if (host.db && !host.enckeys) {
+	let hasTrustedSession = false;
+	if (host.db) {
 		const lastSession = await host.getSessionRecord();
 		if (lastSession) {
 			if (lastSession.mode === 'biometric_prf') {
 				host.biometricSession = lastSession as unknown as BiometricSessionRecord;
 				host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
 			} else if (lastSession.enckeys && lastSession.mackey) {
-				host.enckeys = lastSession.enckeys as CryptoKey[];
-				host.mackey = lastSession.mackey as CryptoKey;
-				host.pushKey = (lastSession.pushKey as CryptoKey | null) || null;
-				host.deviceMetaKey = (lastSession.deviceMetaKey as CryptoKey | null) || null;
-				host.shareMetaKey = (lastSession.shareMetaKey as CryptoKey | null) || null;
-				host.watcherSignKey = (lastSession.watcherSignKey as CryptoKey | null) || null;
-				host.watcherPubKeyB64 = (lastSession.watcherPubKeyB64 as string | null) || null;
+				hasTrustedSession = true;
+				if (!host.enckeys && !manualLockRequired) {
+					host.enckeys = lastSession.enckeys as CryptoKey[];
+					host.mackey = lastSession.mackey as CryptoKey;
+					host.pushKey = (lastSession.pushKey as CryptoKey | null) || null;
+					host.deviceMetaKey = (lastSession.deviceMetaKey as CryptoKey | null) || null;
+					host.shareMetaKey = (lastSession.shareMetaKey as CryptoKey | null) || null;
+					host.watcherSignKey = (lastSession.watcherSignKey as CryptoKey | null) || null;
+					host.watcherPubKeyB64 = (lastSession.watcherPubKeyB64 as string | null) || null;
+				} else if (host.enckeys) {
+					if (!host.pushKey && lastSession.pushKey) host.pushKey = lastSession.pushKey as CryptoKey;
+					if (!host.deviceMetaKey && lastSession.deviceMetaKey) {
+						host.deviceMetaKey = lastSession.deviceMetaKey as CryptoKey;
+					}
+					if (!host.shareMetaKey && lastSession.shareMetaKey) {
+						host.shareMetaKey = lastSession.shareMetaKey as CryptoKey;
+					}
+					if (!host.watcherSignKey && lastSession.watcherSignKey) {
+						host.watcherSignKey = lastSession.watcherSignKey as CryptoKey;
+					}
+					if (!host.watcherPubKeyB64 && lastSession.watcherPubKeyB64) {
+						host.watcherPubKeyB64 = lastSession.watcherPubKeyB64 as string;
+					}
+				}
 			}
 		}
-		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: host.enckeys ? 'yes' : 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: hasTrustedSession ? 'yes' : 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: hasTrustedSession ? 'yes' : 'no' });
 	}
 
 	if (pairKey && !host.enckeys) {
@@ -240,10 +293,14 @@ export async function runGetStatus(
 				const ok = authOk && (await host.initialRead());
 				if (ok) {
 					host.logger.log('Unlocked directly via instant-pairing key');
+					clearManualLockFlag(host);
 					host.modal?.close();
 					delete host.modal;
 					if (freshDb && host.salt) {
 						await host.saveMetadata();
+					}
+					if (!host.biometricSession && host.persistTrustedDeviceSession) {
+						await host.persistTrustedDeviceSession({ silent: true });
 					}
 					if (pairToken && pairServerUrl) {
 						await host.putPrimarySyncServer({
@@ -270,22 +327,26 @@ export async function runGetStatus(
 		}
 	}
 
-	const hasSyncedPrfSlots = Array.isArray(host.keyEnvelope?.prfSlots) && host.keyEnvelope!.prfSlots!.length > 0;
-	if ((host.biometricSession || hasSyncedPrfSlots) && !host.enckeys) {
+	const runBiometricPrompt = async (
+		useSyncedSlots: boolean,
+		{ keepModalOpen = false } = {},
+	): Promise<boolean> => {
 		let bioUnlocked = false;
 		host.releaseBoot();
 		await new Promise<void>((resolve) => {
 			const doBiometric = async () => {
 				host.modal?.setProgress(null, 'Authenticating with biometrics…');
 				try {
-					if (host.biometricSession) {
+					if (!useSyncedSlots && host.biometricSession) {
 						await host.unlockWithBiometrics(host.biometricSession);
 					} else if (host.keyEnvelope?.prfSlots) {
 						await host.unlockWithSyncedPrfSlots(host.keyEnvelope.prfSlots);
 					}
 					bioUnlocked = true;
-					host.modal?.close();
-					delete host.modal;
+					if (!keepModalOpen) {
+						host.modal?.close();
+						delete host.modal;
+					}
 					resolve();
 				} catch (e) {
 					const err = e as { name?: string; message?: string } | null;
@@ -307,7 +368,13 @@ export async function runGetStatus(
 				resolve();
 			});
 		});
+		return bioUnlocked;
+	};
+
+	if (host.biometricSession && !host.enckeys) {
+		const bioUnlocked = await runBiometricPrompt(false);
 		if (bioUnlocked) {
+			clearManualLockFlag(host);
 			afterUnlock(host, false);
 			return;
 		}
@@ -319,6 +386,15 @@ export async function runGetStatus(
 		let envelopeUpdatedFromBootstrap = false;
 		const [weAreScrewed, missingWarning] = host.missingFeaturesWarning();
 		const seemsLikeDocs = $tw.wiki.getTiddlersWithTag('TiddlyPWA Docs').length > 0;
+
+		let formAlreadyShown = false;
+		if (isSafariNonStandalone()) {
+			host.modal?.setIosInstallNotice?.(
+				'<strong>Using Safari on iOS?</strong> Add this app to your <strong>Home Screen</strong> first, then open the installed app to trust or pair so iOS does not isolate or evict your wiki.',
+			);
+		}
+		host.modal?.setTrustDeviceDefault?.(!host.biometricSession);
+		host.modal?.setTrustDeviceVisible?.(!host.biometricSession);
 
 		if (freshDb) {
 			host.modal?.setProgress(null, 'Checking sync server…');
@@ -487,7 +563,14 @@ export async function runGetStatus(
 						}
 					});
 				}
-				host.modal?.showForm();
+				const canPromptSyncedPrf = !host.biometricSession &&
+					Array.isArray(host.keyEnvelope?.prfSlots) &&
+					host.keyEnvelope!.prfSlots!.length > 0 &&
+					(!askToken || Boolean(bootstrapEndpoint?.token));
+				if (!canPromptSyncedPrf) {
+					host.modal?.showForm();
+					formAlreadyShown = true;
+				}
 			} catch (e) {
 				console.error(e);
 				host.modal?.abortGiveUpButton();
@@ -496,6 +579,7 @@ export async function runGetStatus(
 					<p>Oh well, synchronization can be set up later in the settings.</p>
 				`);
 				host.modal?.showForm();
+				formAlreadyShown = true;
 			}
 		} else {
 			try {
@@ -531,7 +615,68 @@ export async function runGetStatus(
 				host.modal?.enableRecoveryKeyOption();
 			}
 			host.modal?.setBody('<p>Welcome back! Please enter your password.</p>');
-			host.modal?.showForm();
+			const hasSyncedPrfSlots = !host.biometricSession &&
+				Array.isArray(host.keyEnvelope?.prfSlots) &&
+				host.keyEnvelope!.prfSlots!.length > 0;
+			if (!hasSyncedPrfSlots) {
+				host.modal?.showForm();
+				formAlreadyShown = true;
+			}
+		}
+
+		if (
+			!formAlreadyShown && !host.enckeys && Array.isArray(host.keyEnvelope?.prfSlots) &&
+			host.keyEnvelope!.prfSlots!.length > 0
+		) {
+			const syncedBioUnlocked = await runBiometricPrompt(true, { keepModalOpen: true });
+			if (syncedBioUnlocked) {
+				let authOk = true;
+				let authFailureReason: string | undefined;
+				if (freshDb && bootstrapEndpoint?.url && bootstrapEndpoint?.token && serverState === 'existing') {
+					host.modal?.setProgress(null, 'Verifying credentials with sync server…');
+					const authRes = await host.verifyAuthWithServer(bootstrapEndpoint.url, bootstrapEndpoint.token);
+					if (!authRes.ok) {
+						authOk = false;
+						authFailureReason = authRes.reason;
+						host.enckeys = undefined;
+						host.mackey = undefined;
+						host.basebits = undefined;
+						host.biometricSession = null;
+						try {
+							await host.clearSessionRecord();
+						} catch (_e) {
+							// ignore cleanup failure
+						}
+					}
+				}
+				if (authOk) {
+					clearManualLockFlag(host);
+					host.modal?.close();
+					delete host.modal;
+					if (freshDb || envelopeUpdatedFromBootstrap) {
+						await host.saveMetadata();
+					}
+					if (bootstrapEndpoint?.url && bootstrapEndpoint?.token) {
+						await host.putPrimarySyncServer({
+							url: bootstrapEndpoint.url,
+							token: bootstrapEndpoint.token,
+							lastSeq: 0,
+							lastSync: new Date(0),
+						});
+						host.backgroundSync();
+					}
+					afterUnlock(host, freshDb);
+					return;
+				}
+				const errMsg = authFailureReason === 'EAUTH'
+					? 'Passkey unlocked local key, but sync server rejected the token. Please verify credentials.'
+					: `Passkey unlocked local key, but could not verify with sync server (${
+						$tw.utils.htmlEncode(authFailureReason || '')
+					}). Check your connection and try again.`;
+				host.modal?.clearBiometricPrompt();
+				host.modal?.showForm();
+				host.modal?.setFeedback(`<p class="tiddlypwa-form-error">${errMsg}</p>`);
+			}
 		}
 
 		host.releaseBoot();
@@ -664,8 +809,18 @@ export async function runGetStatus(
 		} finally {
 			AW.disposePrewarmed?.();
 		}
+		clearManualLockFlag(host);
+		const wantTrustDevice = Boolean(host.modal?.isTrustDeviceChecked?.());
 		if (freshDb || envelopeUpdatedFromBootstrap) {
 			await host.saveMetadata();
+		}
+		if (wantTrustDevice && !host.biometricSession && host.persistTrustedDeviceSession) {
+			await host.persistTrustedDeviceSession({ silent: true });
+		} else if (hasTrustedSession && !wantTrustDevice && !host.biometricSession) {
+			await host.clearSessionRecord();
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
+			host.broadcastTabEvent({ type: 'session-updated', remembered: false, biometric: false });
 		}
 		if (bootstrapEndpoint?.url && bootstrapEndpoint?.token) {
 			await host.putPrimarySyncServer({

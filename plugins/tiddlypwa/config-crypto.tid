@@ -12,11 +12,16 @@ caption: Security & Lock
 <p class="tiddlypwa-callout-info" data-testid="crypto-notice">{{$:/status/TiddlyPWACryptoNotice}}</p>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<div class="tiddlypwa-callout-warning tiddlypwa-status-callout" data-testid="autolock-remembered-warning">
+<div class="tiddlypwa-callout-info tiddlypwa-status-callout" data-testid="autolock-remembered-warning">
 <div class="tiddlypwa-status-callout-row">
-<div><strong>Password is remembered on this device.</strong> Your unlock key is saved in this browser so your wiki opens automatically, which disables Auto-Lock. Click <strong>Forget it</strong> to require unlocking again.</div>
-<$button message="tiddlypwa-forget" class="tiddlypwa-btn tiddlypwa-btn-secondary">Forget it</$button>
+<div><strong>Trusted Device (Instant Open) is active.</strong> Your wiki opens automatically on this device without password prompts (Auto-Lock timers are disabled; OS lock protects this profile). Click <strong>Lock Now</strong> below to lock manually, or <strong>Forget this device</strong> to require unlocking on every visit.</div>
+<$button message="tiddlypwa-forget" class="tiddlypwa-btn tiddlypwa-btn-secondary">Forget this device</$button>
 </div>
+</div>
+</$reveal>
+<$reveal type="match" state="$:/status/TiddlyPWASafariInstallRecommended" text="yes" tag="div">
+<div class="tiddlypwa-callout-warning" data-testid="safari-install-notice">
+<strong>Using Safari on iOS?</strong> Add this app to your <strong>Home Screen</strong> first, then open the installed app to trust or pair so iOS does not isolate or evict your wiki storage.
 </div>
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWAEncryptionVersion" text="v2" tag="div">
@@ -59,11 +64,6 @@ This browser does not support passkey encryption yet. Use your master passphrase
 <$reveal type="match" state="$:/status/TiddlyPWABiometricConfigured" text="yes" tag="div">
 <p class="tiddlypwa-callout-success" data-testid="biometric-active-banner">
 <strong>Passkey unlock is active on this device.</strong> You can unlock immediately with Touch ID, Face ID, Windows Hello, or your registered passkey.
-</p>
-</$reveal>
-<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no" tag="div">
-<p class="tiddlypwa-callout-warning">
-To add a passkey, click <strong>Forget it</strong> above and unlock once with your master passphrase.
 </p>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWABiometricPendingStep2" text="yes" tag="div">
@@ -137,6 +137,9 @@ Remove
 <$button message="tiddlypwa-lock-now" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="lock-now-btn">Lock Now</$button>
 </div>
 <p class="tiddlypwa-card-desc">Lock your wiki automatically when you step away, and obscure your notes in app switchers.</p>
+<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
+<p class="tiddlypwa-text-muted" data-testid="autolock-paused-hint">Auto-lock timers are paused while Trusted Device (Instant Open) is active. Privacy Screen settings below still apply.</p>
+</$reveal>
 <div class="tiddlypwa-security-grid">
 <label class="tiddlypwa-security-field">
 <span class="tiddlypwa-field-label">Auto-lock after inactivity</span>
@@ -186,11 +189,6 @@ Also hide contents when this desktop window loses focus
 <div class="tiddlypwa-subsection">
 <h4 class="tiddlypwa-subsection-title">Change Master Passphrase</h4>
 <p class="tiddlypwa-text-muted">Update your master passphrase anytime without re-encrypting your notes.</p>
-<$reveal type="match" state="$:/status/TiddlyPWAMasterKeyInMemory" text="no" tag="div">
-<p class="tiddlypwa-callout-warning">
-To change your passphrase or create a recovery key, click <strong>Forget it</strong> above and unlock once with your master passphrase.
-</p>
-</$reveal>
 <div class="tiddlypwa-field-stack">
 <label class="tiddlypwa-field">
 <span class="tiddlypwa-field-label">Current passphrase</span>
@@ -251,14 +249,14 @@ To change your passphrase or create a recovery key, click <strong>Forget it</str
 <summary>Advanced</summary>
 <div class="tiddlypwa-details-body">
 <div class="tiddlypwa-subsection">
-<h4 class="tiddlypwa-subsection-title">Remember Password on This Device</h4>
+<h4 class="tiddlypwa-subsection-title">Trusted Device (Instant Open)</h4>
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<p class="tiddlypwa-text-muted">The unlock key is currently saved in this browser. Use the <strong>Forget it</strong> button in the banner at the top of this tab to require unlocking again.</p>
+<p class="tiddlypwa-text-muted">Instant Open is currently active in this browser. Use <strong>Forget this device</strong> in the banner at the top of this tab to switch back to Temporary mode.</p>
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes" tag="div">
-<p class="tiddlypwa-text-muted">Open this wiki automatically on a trusted device without typing your password. Turning this on disables Auto-Lock and leaves your notes readable to anyone with access to this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
+<p class="tiddlypwa-text-muted">Open this wiki automatically on a personal device without typing your password. Turning this on disables Auto-Lock timers and relies on your OS lock screen to protect this browser profile on <code>{{$:/status/TiddlyPWAOrigin}}</code>.</p>
 <div class="tiddlypwa-actions-row">
-<$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Remember it</$button>
+<$button message="tiddlypwa-remember" class="tiddlypwa-btn tiddlypwa-btn-secondary">Trust this device (Instant Open)</$button>
 </div>
 </$reveal>
 </div>

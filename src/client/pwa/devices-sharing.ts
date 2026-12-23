@@ -24,8 +24,9 @@ export interface ShareLinkModLike {
 	deriveShareMetaKey?: (basekey: CryptoKey) => Promise<CryptoKey>;
 }
 
-export function deviceStorageKey(): string {
-	return `tiddlypwa-device:${location.pathname}`;
+export function deviceStorageKey(host?: PwaStorageHost): string {
+	const scopePath = host?.getScopePath?.() || location.pathname;
+	return `tiddlypwa-device:${scopePath}`;
 }
 
 export function detectDefaultDevicePlatform(): string {
@@ -55,10 +56,16 @@ export function detectDefaultDevicePlatform(): string {
 
 export function ensureLocalDeviceIdentity(host: PwaStorageHost): DeviceIdentity {
 	if (host._localDeviceIdentity) return host._localDeviceIdentity;
-	const key = deviceStorageKey();
+	const key = deviceStorageKey(host);
+	const legacyKey = `tiddlypwa-device:${location.pathname}`;
 	let stored: DeviceIdentity | null = null;
+	let migratedFromLegacy = false;
 	try {
-		const raw = localStorage.getItem(key);
+		let raw = localStorage.getItem(key);
+		if (!raw && legacyKey !== key) {
+			raw = localStorage.getItem(legacyKey);
+			if (raw) migratedFromLegacy = true;
+		}
 		if (raw) {
 			const parsed = JSON.parse(raw) as Partial<DeviceIdentity>;
 			if (
@@ -71,6 +78,13 @@ export function ensureLocalDeviceIdentity(host: PwaStorageHost): DeviceIdentity 
 					deviceName: parsed.deviceName || parsed.name || parsed.platform || 'Web Browser',
 					platform: parsed.platform || detectDefaultDevicePlatform(),
 				};
+				if (migratedFromLegacy) {
+					try {
+						localStorage.setItem(key, JSON.stringify(stored));
+					} catch (_e) {
+						// ignore storage quota errors
+					}
+				}
 			}
 		}
 	} catch (_e) {
@@ -148,6 +162,29 @@ export async function decryptDeviceMeta(
 		// ignore decryption failure
 	}
 	return null;
+}
+
+export function handleUpgradeRequired(host: PwaStorageHost): void {
+	host.stopRealtimeMonitor('paused');
+	try {
+		if (typeof navigator !== 'undefined' && navigator.serviceWorker?.getRegistration) {
+			navigator.serviceWorker.getRegistration().then((reg) => reg?.update?.()).catch(() => {});
+		}
+	} catch (_e) {
+		// ignore SW update errors
+	}
+	if (host.wiki) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAAppUpdateRequired', text: 'yes' });
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'App update required to sync with this server (EUPGRADEREQUIRED). Reload to apply the latest version.',
+		});
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWASyncError',
+			text: KNOWN_ERRORS.EUPGRADEREQUIRED,
+		});
+	}
+	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EUPGRADEREQUIRED });
 }
 
 export function handleDeviceRevoked(host: PwaStorageHost): void {
@@ -240,8 +277,12 @@ export async function rpcToServer(
 	}
 	const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
 	if (!resp.ok) {
-		const errCode = typeof json?.error === 'string' ? json.error : `HTTP_${resp.status}`;
-		if (errCode === 'EDEVICEREVOKED') {
+		const errCode = typeof json?.error === 'string'
+			? json.error
+			: (resp.status === 426 ? 'EUPGRADEREQUIRED' : `HTTP_${resp.status}`);
+		if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
+			handleUpgradeRequired(host);
+		} else if (errCode === 'EDEVICEREVOKED') {
 			const serverKey = host.getServerSyncKey(server);
 			if (
 				payload?.op !== 'device_register' && !retriedDeviceAuth && host._registeredDeviceServers?.has(serverKey)

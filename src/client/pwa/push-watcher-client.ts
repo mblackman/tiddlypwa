@@ -1406,9 +1406,14 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 			title: '$:/status/TiddlyPWABiometricConfigured',
 			text: evt.biometric ? 'yes' : 'no',
 		});
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWATrustedDevice',
+			text: evt.remembered && !evt.biometric ? 'yes' : 'no',
+		});
 		if (!evt.biometric) {
 			host.biometricSession = null;
 		}
+		host.syncVaultLockConfig?.();
 	} else if (evt.type === 'plugins-updated') {
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPluginUpdatePending', text: 'yes' });
 		host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
@@ -1441,8 +1446,10 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 			return;
 		}
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 		host.biometricSession = null;
+		host.syncVaultLockConfig?.();
 	}
 }
 
@@ -1558,6 +1565,10 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 				});
 			}
 			let resp = await fetch(input, init);
+			if (resp.status === 426) {
+				host.handleUpgradeRequired?.();
+				return resp;
+			}
 			if (resp.status === 403) {
 				const errCode = await resp.clone().json().then((d: { error?: string }) => d?.error).catch(() => null);
 				if (errCode === 'EDEVICEREVOKED') {

@@ -34,11 +34,11 @@ Try clicking the above button after adding the bookmark.
 </$reveal>
 
 <$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
-You have remembered the password on this device/browser. <$button message="tiddlypwa-forget">Undo</$button>?
+''Trusted Device (Instant Open)'' is active on this device/browser. <$button message="tiddlypwa-forget">Forget this device</$button>?
 </$reveal>
 <$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes">
-If you do not want to type the password here every time, you can <$button message="tiddlypwa-remember">remember it</$button>, but be warned:
-this would leave the contents of this wiki unprotected on this device/browser, and it would be possible to access them from any web page hosted on this
+If you do not want to enter your password here every time, you can <$button message="tiddlypwa-remember">trust this device (Instant Open)</$button>, but be warned:
+this relies on your OS lock screen to protect this browser profile and allows access from any web page hosted on this
 [[origin|https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy]] (<code>{{$:/status/TiddlyPWAOrigin}}</code>).
 For stronger security on supported devices, enable ''Passkey & Biometric Unlock'' in ''Security & Lock'' instead.
 </$reveal>

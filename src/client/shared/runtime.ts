@@ -15,6 +15,7 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	EAUTH: 'Wrong password, salt, and/or sync token',
 	EPROTO: 'Protocol incompatibility',
 	EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
+	EUPGRADEREQUIRED: 'App update required to sync with this server (EUPGRADEREQUIRED)',
 	EPAIRINGREQUIRED: 'A pairing ticket is required to register a new device on this wiki (EPAIRINGREQUIRED)',
 	EFORBIDDEN: 'Operation forbidden on this server (EFORBIDDEN)',
 	ETOOLARGE: 'Upload rejected: payload exceeds the server size limit (ETOOLARGE)',
@@ -35,6 +36,10 @@ export const MAX_TRASH_RETENTION_DAYS = 90;
 export const TRASH_DAY_MS = 24 * 60 * 60 * 1000;
 export const PRESERVE_DRAFTS_SESSION_KEY = 'tiddlypwa:preserve-drafts';
 export const LOCKED_REASON_SESSION_KEY = 'tiddlypwa:locked-reason';
+export const MANUAL_LOCK_SESSION_KEY = 'tiddlypwa:manual-lock-required';
+export function getManualLockStorageKey(scopePath: string): string {
+	return `${MANUAL_LOCK_SESSION_KEY}:${scopePath || '/'}`;
+}
 export const KEEPALIVE_MAX_BYTES = 60 * 1024;
 export const WAKE_LOCK_BULK_SYNC_THRESHOLD = 20;
 
@@ -304,6 +309,10 @@ export interface BootstrapModalLike {
 	abortGiveUpButton(): void;
 	enableRecoveryKeyOption(): void;
 	setPairedNotice(html: string): void;
+	setIosInstallNotice?(html: string): void;
+	setTrustDeviceDefault?(checked: boolean): void;
+	setTrustDeviceVisible?(visible: boolean): void;
+	isTrustDeviceChecked?(): boolean;
 	addTokenInput(
 		onChange: (evt: { target: { value: string } }) => void,
 		initial?: string | null,
@@ -451,6 +460,8 @@ export interface PwaStorageHost {
 
 	// Crypto & session
 	deriveKeysFromBasebits(basebits: Uint8Array | ArrayBuffer): Promise<void>;
+	persistTrustedDeviceSession?(opts?: { silent?: boolean }): Promise<boolean>;
+	withStepUpBasebits?<T>(reason: string, fn: (basebits: Uint8Array<ArrayBuffer>) => Promise<T>): Promise<T | null>;
 	reflectCryptoStatus(): void;
 	reflectPrfSlots(): Promise<void>;
 	updatePairUrl(opts?: { mintTicket?: boolean }): Promise<void>;
@@ -556,6 +567,7 @@ export interface PwaStorageHost {
 	ensureLocalDeviceIdentity(): DeviceIdentity;
 	getDeviceAuthHeaders(): Record<string, string>;
 	handleDeviceRevoked(): void;
+	handleUpgradeRequired?(): void;
 	rpcToServer(
 		server: PrimarySyncServerRecord,
 		payload: Record<string, unknown>,
@@ -601,6 +613,7 @@ export interface PwaStorageHost {
 	openStartupStory(): void;
 	initServiceWorker(): Promise<void>;
 	initVaultLock(): void;
+	syncVaultLockConfig?(): void;
 	probeBiometricCapabilities(): Promise<'yes' | 'unknown' | 'no'>;
 	stripExpiredLocalTrashPayloads(): Promise<number>;
 	stageWebClipFromHashParam(rawValue: string, compressed: boolean): Promise<boolean>;
