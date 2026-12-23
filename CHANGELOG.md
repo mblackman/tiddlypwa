@@ -2,6 +2,16 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.9.1] - 2026-12-22
+
+### Fixed
+
+- **Concurrent Gzip UTF-8 Decompression Corruption:** Replaced shared module-level streaming `TextDecoder` instances with per-stream decoders in `src/client/shared/encoding.ts`, `plugins/tiddlypwa/share_link.js`, `scripts/decrypt_backup.ts`, and `scripts/bench_scale.ts`, preventing cross-stream UTF-8 byte corruption when decrypting multiple large plugins or snapshots concurrently.
+- **Bulk Plugin Import Persistence & Self-Healing Preboot:**
+  - Debounced and coalesced `capturePluginSnapshot()` during bulk plugin imports so large bundles no longer trigger redundant multi-megabyte snapshot storms, with automatic oldest-snapshot trimming on `QuotaExceededError`.
+  - Updated reload handlers (`tiddlypwa-reload-plugins`, `tm-browser-refresh`, `tiddlypwa-browser-refresh`) to flush queued/throttled `$tw.syncer` saves and pending plugin mirrors/snapshots before reloading, with ref-counted `syncer.throttleInterval` handling.
+  - Serialized per-host `tiddlypwa-plugins` `boot_records` mutations with sequence tracking and full ciphertext verification, self-healed missing or corrupt `boot_records` during `initialRead()`, pruned `boot_records` on remote Tier-2 plugin deletions, and added `onblocked` guards in `preboot.ts`.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added
