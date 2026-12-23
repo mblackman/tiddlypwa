@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test';
 import {
 	expect,
+	getIndexedDbStats,
 	getTiddler,
 	putTiddler,
 	test,
@@ -28,7 +29,7 @@ async function openControlPanelTiddlyPwaTab(page: Page, tabName: string): Promis
 }
 
 test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler Sharing', () => {
-	test('Device A revokes Device B -> Device B SSE drops and subsequent sync returns EDEVICEREVOKED', async ({
+	test('Device A revokes Device B -> Device B locks and reloads to unlock modal with local encrypted IDB preserved', async ({
 		browser,
 		server,
 	}) => {
@@ -66,6 +67,13 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 				return st?.text ?? '';
 			}, { timeout: 20_000 }).toBe('connected');
 
+			// Ensure Device B has an encrypted local tiddler in IndexedDB before non-wipe revocation
+			await putTiddler(pageB, {
+				title: 'RevokedDeviceLocalNote',
+				text: 'Encrypted local note that must remain in IDB across non-wipe revocation.',
+			});
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+
 			// On Device A, open Control Panel -> Storage and Sync -> Devices and refresh list
 			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
 			await expect(pageA.locator('[data-testid="devices-advanced-policy"]')).toHaveCount(0);
@@ -82,34 +90,21 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
 
-			// Device B's SSE stream drops and transitions out of 'connected' (and gets 403 EDEVICEREVOKED on reconnect)
-			await expect.poll(async () => {
-				const st = await getTiddler(pageB, '$:/status/TiddlyPWARealtimeState');
-				return st?.text ?? '';
-			}, { timeout: 20_000 }).not.toBe('connected');
+			// Device B's SSE stream drops, gets 403 EDEVICEREVOKED on reconnect, and immediately locks + reloads to the unlock modal
+			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 25_000 });
 
-			// Subsequent sync from Device B returns 403 EDEVICEREVOKED
-			const syncResp = await pageB.evaluate(async () => {
-				const sa = window.$tw.syncadaptor;
-				const srv = await sa.getPrimarySyncServer();
-				const authcode = await sa.rpcToServer(srv, { op: 'verify_auth' }).then(
-					() => ({ ok: true, code: null }),
-					(err: { code?: string; status?: number; message?: string }) => ({
-						ok: false,
-						code: err?.code ?? null,
-						status: err?.status ?? null,
-						message: err?.message ?? String(err),
-					}),
-				);
-				return authcode;
-			});
-			expect(syncResp.ok).toBe(false);
-			expect(syncResp.status).toBe(403);
-			expect(syncResp.code).toBe('EDEVICEREVOKED');
+			// Device B must not remain unlocked in a keyless state
+			const deviceBReady = await pageB.evaluate(() => Boolean(window.$tw?.syncadaptor?.isReady?.()));
+			expect(deviceBReady).toBe(false);
 
-			// Device B surfaces clear revoked notice
-			const revokedNotice = await getTiddler(pageB, '$:/status/TiddlyPWADevicesNotice');
-			expect(revokedNotice?.text ?? '').toContain('EDEVICEREVOKED');
+			// Lock reason is recorded as 'revoked' for the post-lock notice
+			const lockedReason = await pageB.evaluate(() => sessionStorage.getItem('tiddlypwa:locked-reason'));
+			expect(lockedReason).toBe('revoked');
+
+			// Non-wipe revocation preserves local encrypted notes in IndexedDB while clearing the remembered session
+			const idbStats = await getIndexedDbStats(pageB);
+			expect(idbStats.tiddlerCount).toBeGreaterThan(0);
+			expect(idbStats.hasSession).toBe(false);
 		} finally {
 			await ctxA.close();
 			await ctxB.close();

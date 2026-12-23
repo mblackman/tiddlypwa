@@ -228,12 +228,28 @@ export function handleUpgradeRequired(host: PwaStorageHost): void {
 	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EUPGRADEREQUIRED });
 }
 
+function clearRevokedKeyMaterial(host: PwaStorageHost): void {
+	if (host.basebits instanceof Uint8Array) {
+		host.basebits.fill(0);
+	}
+	host.basebits = undefined;
+	host.enckeys = undefined;
+	host.mackey = undefined;
+	host.pushKey = null;
+	host.deviceMetaKey = null;
+	host.shareMetaKey = null;
+	host.watcherSignKey = null;
+	host.watcherPubKeyB64 = null;
+	host.biometricSession = null;
+}
+
 export async function handleDeviceRevoked(
 	host: PwaStorageHost,
 	opts: { wipeRequested?: boolean } = {},
 ): Promise<void> {
 	const wipeRequested = Boolean(opts.wipeRequested);
 	host.deviceRevoked = true;
+	host.ready = false;
 	host.stopRealtimeMonitor('disabled');
 	try {
 		await host.clearSessionRecord?.();
@@ -287,21 +303,12 @@ export async function handleDeviceRevoked(
 			host.deleteDatabaseSafe?.(`tiddlypwa-plugins:${scopePath}`),
 			host.deleteDatabaseSafe?.(`tiddlypwa-capture:${scopePath}`),
 		]).catch(() => {});
+		// Zero keys before lockVault so lockVault skips persisting drafts into the wiped IDB.
+		clearRevokedKeyMaterial(host);
+	} else {
+		host.biometricSession = null;
 	}
-	if (host.basebits instanceof Uint8Array) {
-		host.basebits.fill(0);
-	}
-	host.basebits = undefined;
-	host.enckeys = undefined;
-	host.mackey = undefined;
-	host.pushKey = null;
-	host.deviceMetaKey = null;
-	host.shareMetaKey = null;
-	host.watcherSignKey = null;
-	host.watcherPubKeyB64 = null;
-	host.biometricSession = null;
 	host.broadcastTabEvent?.({ type: 'session-updated', remembered: false, biometric: false });
-	host.broadcastTabEvent?.({ type: 'vault-locked', reason: 'revoked' });
 	if (host.wiki) {
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
@@ -319,6 +326,16 @@ export async function handleDeviceRevoked(
 		});
 	}
 	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EDEVICEREVOKED });
+	if (typeof host.lockVault === 'function') {
+		try {
+			await host.lockVault({ reason: 'revoked' });
+		} finally {
+			clearRevokedKeyMaterial(host);
+		}
+	} else {
+		clearRevokedKeyMaterial(host);
+		host.broadcastTabEvent?.({ type: 'vault-locked', reason: 'revoked' });
+	}
 }
 
 export async function ensureDeviceRegistered(

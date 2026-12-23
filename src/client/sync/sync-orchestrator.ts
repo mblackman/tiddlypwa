@@ -4,6 +4,7 @@
  * (`src/client/sync/sync-orchestrator.ts`).
  */
 
+import { SKINNY_IMAGE_PLACEHOLDER_URI } from '../blobs/blob-manager.ts';
 import { processInChunks } from '../shared/blob_cache.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
@@ -425,6 +426,8 @@ export async function syncOneUnlocked(
 	options: { keepalive?: boolean; _deviceRetry?: boolean } = {},
 ): Promise<{ lastSeq: number; lastSync: Date }> {
 	if (!host.db || !host.salt) throw new Error('Database or salt not initialized');
+	if (host.deviceRevoked) throw new Error(KNOWN_ERRORS.EDEVICEREVOKED);
+	if (!host.mackey || !host.enckeys) throw new Error('Vault is locked');
 	const $tw = getTw();
 	const { url, token } = server;
 	const initialLastSeq = typeof server.lastSeq === 'number' && Number.isInteger(server.lastSeq) && server.lastSeq >= 0
@@ -519,6 +522,9 @@ export async function syncOneUnlocked(
 			...(sbiv && sbct ? { sbiv, sbct } : {}),
 		});
 	}
+
+	if (host.deviceRevoked) throw new Error(KNOWN_ERRORS.EDEVICEREVOKED);
+	if (!host.mackey || !host.enckeys) throw new Error('Vault is locked');
 
 	const isBulkSync = Boolean(
 		all ||
@@ -987,7 +993,13 @@ export async function syncOneUnlocked(
 						const estBytes = x.blobSize ||
 							host.estimateRecordBodyBytes(tid, lazyProbe as unknown as Partial<TiddlerIdbRecord>);
 						host.binaryByteSizes.set(title, estBytes);
-						resolvedTid = { ...tid, _is_skinny: '', _blob_size: String(estBytes) };
+						const isSkinnyImage = typeof tid.type === 'string' && tid.type.toLowerCase().startsWith('image/');
+						resolvedTid = {
+							...tid,
+							_is_skinny: '',
+							_blob_size: String(estBytes),
+							...(isSkinnyImage && !tid._canonical_uri ? { _canonical_uri: SKINNY_IMAGE_PLACEHOLDER_URI } : {}),
+						};
 					} else {
 						resolvedTid =
 							(await host.decryptRawTiddler(x as unknown as Record<string, unknown>, { registerForTitle: true })) ||
