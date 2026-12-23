@@ -4,6 +4,7 @@ export interface AdminWikiSummary {
 	reauthRequired: boolean;
 	salt?: string;
 	note?: string;
+	customDomain?: string | null;
 	watcher_pubkey?: string;
 	tidsize: number;
 	encryptionVersion: 0 | 1 | 2;
@@ -155,6 +156,31 @@ export interface AdminPasskeyListResponse {
 	currentSessionExpiresAt: number | null;
 }
 
+export interface AdminProxyDiagnostics {
+	effectiveHost: string;
+	effectiveProto: 'http' | 'https';
+	effectiveOrigin: string;
+	effectiveBasepath: string;
+	effectiveClientIp: string;
+	sources: {
+		host: string;
+		proto: string;
+		clientIp: string;
+		prefix: string;
+	};
+	rawHeaders: {
+		host: string | null;
+		xForwardedHost: string | null;
+		xForwardedProto: string | null;
+		xForwardedFor: string | null;
+		xForwardedPrefix: string | null;
+		xRealIp: string | null;
+		cfConnectingIp: string | null;
+		forwarded: string | null;
+	};
+	warnings: string[];
+}
+
 export interface AdminServerStatus {
 	nowMs: number;
 	startedAt: number;
@@ -169,7 +195,13 @@ export interface AdminServerStatus {
 	};
 	basepath: string;
 	corsOrigin: string;
+	corsMode?: 'wildcard' | 'allowlist';
+	corsOrigins?: string[];
 	trustProxy: boolean;
+	trustProxyHops?: number;
+	adminHost?: string | null;
+	customDomainCount?: number;
+	proxyDiagnostics?: AdminProxyDiagnostics;
 	maxBodyBytes: number;
 	vapidConfigured: boolean;
 	vapidSubject: string;

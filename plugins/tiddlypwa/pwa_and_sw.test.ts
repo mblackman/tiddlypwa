@@ -738,3 +738,108 @@ Deno.test('Phase 3 SW hardening: swMeta persists activeAppEtag across SW restart
 		'SW must broadcast refresh on protocol mismatch',
 	);
 });
+
+Deno.test('Service Worker root-scope custom domain: GET / returns synthetic 302 to /app.html, /admin/* and /healthz bypass SW, redirected responses never cached', async () => {
+	const swSource = await Deno.readTextFile('output/app/sw.js');
+	const listeners = new Map<string, Array<(evt: Record<string, unknown>) => void>>();
+	const cacheStore = new Map<string, Response>();
+	const fetchedUrls: string[] = [];
+
+	const fakeCaches = {
+		open: (_name: string) =>
+			Promise.resolve({
+				match: (req: Request | string) => {
+					const key = typeof req === 'string' ? req : req.url;
+					return Promise.resolve(cacheStore.get(key));
+				},
+				put: (req: Request | string, resp: Response) => {
+					const key = typeof req === 'string' ? req : req.url;
+					cacheStore.set(key, resp);
+					return Promise.resolve();
+				},
+				keys: () => Promise.resolve([...cacheStore.keys()].map((u) => new Request(u))),
+			}),
+		keys: () => Promise.resolve([]),
+		delete: () => Promise.resolve(true),
+	};
+
+	const fakeSelf: Record<string, unknown> = {
+		location: { origin: 'https://notes.example.com', href: 'https://notes.example.com/sw.js' },
+		registration: { scope: 'https://notes.example.com/' },
+		caches: fakeCaches,
+		clients: {
+			matchAll: () => Promise.resolve([]),
+			claim: () => Promise.resolve(),
+			openWindow: () => Promise.resolve(null),
+		},
+		skipWaiting: () => Promise.resolve(),
+		addEventListener: (type: string, fn: (evt: Record<string, unknown>) => void) => {
+			const list = listeners.get(type) || [];
+			list.push(fn);
+			listeners.set(type, list);
+		},
+		fetch: (input: Request | string) => {
+			const url = typeof input === 'string' ? input : input.url;
+			fetchedUrls.push(url);
+			const resp = new Response('<html>redirected</html>', {
+				status: 200,
+				headers: { 'content-type': 'text/html' },
+			});
+			Object.defineProperty(resp, 'redirected', { value: true });
+			Object.defineProperty(resp, 'url', { value: 'https://notes.example.com/app.html' });
+			return Promise.resolve(resp);
+		},
+	};
+
+	const fn = new Function('self', 'caches', 'fetch', swSource);
+	fn(fakeSelf, fakeCaches, fakeSelf.fetch);
+	const fetchHandler = listeners.get('fetch')![0];
+
+	// 1. GET / at root scope returns synthetic 302 to /app.html preserving query string without hitting network
+	const rootCaptured: Array<Promise<Response>> = [];
+	fetchHandler({
+		request: new Request('https://notes.example.com/?safe=1', { method: 'GET' }),
+		respondWith: (p: Promise<Response>) => {
+			rootCaptured.push(p);
+		},
+	});
+	assertEquals(rootCaptured.length, 1);
+	const rootResp = await rootCaptured[0];
+	assertEquals(rootResp.status, 302);
+	assertEquals(rootResp.headers.get('location'), 'https://notes.example.com/app.html?safe=1');
+	assertEquals(fetchedUrls.length, 0);
+
+	// 2. /healthz, /admin/*, /api/admin/* bypass SW interception completely
+	for (
+		const bypassUrl of [
+			'https://notes.example.com/healthz',
+			'https://notes.example.com/admin/app.js',
+			'https://notes.example.com/api/admin/backup',
+		]
+	) {
+		let intercepted = false;
+		fetchHandler({
+			request: new Request(bypassUrl, { method: 'GET' }),
+			respondWith: () => {
+				intercepted = true;
+			},
+		});
+		assertEquals(intercepted, false, `Expected SW to bypass ${bypassUrl}`);
+	}
+
+	// 3. Redirected network responses must NOT be cached
+	const navCaptured: Array<Promise<Response>> = [];
+	const navReq = new Request('https://notes.example.com/other.html', { method: 'GET', cache: 'no-store' });
+	Object.defineProperty(navReq, 'mode', { value: 'navigate' });
+	fetchHandler({
+		request: navReq,
+		respondWith: (p: Promise<Response>) => {
+			navCaptured.push(p);
+		},
+	});
+	assertEquals(navCaptured.length, 1);
+	const navResp = await navCaptured[0];
+	assertEquals(navResp.status, 302);
+	assertEquals(navResp.headers.get('location'), 'https://notes.example.com/app.html');
+	assertEquals(cacheStore.size, 0);
+});

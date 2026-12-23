@@ -7,6 +7,12 @@ import {
 	resolveWebAuthnContext,
 } from '../admin_webauthn.ts';
 import type { WikiTemplateRow, WikiTemplateSummary } from '../data.d.ts';
+import {
+	hostMatchesConfigured,
+	normalizeCustomDomain,
+	resolveClientIpFromHeaders,
+	resolveRequestMeta,
+} from '../proxy.ts';
 import { runDailyTombstoneMaintenance } from '../scheduler.ts';
 import { SHARE_ID_RE } from '../share_routes.ts';
 import {
@@ -41,6 +47,7 @@ export const ADMIN_OPS = new Set([
 	'reauth',
 	'admin_pairing_ticket',
 	'admin_update_note',
+	'admin_update_domain',
 	'admin_wiki_detail',
 	'admin_device_revoke',
 	'admin_device_disconnect',
@@ -241,20 +248,14 @@ export class AdminAuthGuard {
 		}
 	}
 
-	getClientIp(req: Request, trustProxy: boolean, info?: Deno.ServeHandlerInfo): string {
-		if (trustProxy) {
-			const xff = req.headers.get('x-forwarded-for');
-			if (xff) {
-				const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
-				if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
-			}
-			const xRealIp = req.headers.get('x-real-ip')?.trim();
-			if (xRealIp) return xRealIp.slice(0, 64);
-			const cf = req.headers.get('cf-connecting-ip')?.trim();
-			if (cf) return cf.slice(0, 64);
-		}
+	getClientIp(req: Request, trustProxy: boolean, info?: Deno.ServeHandlerInfo, trustProxyHops = 1): string {
 		const remote = info?.remoteAddr as Deno.NetAddr | undefined;
-		return (remote?.hostname || 'local').slice(0, 64);
+		return resolveClientIpFromHeaders(
+			req.headers,
+			trustProxy,
+			remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
+			trustProxyHops,
+		).ip;
 	}
 
 	checkRateLimit(ctx: ServerContext, clientIp: string): Response | null {
@@ -340,6 +341,37 @@ export class AdminAuthGuard {
 	}
 }
 
+function validateWikiCustomDomainInput(
+	ctx: ServerContext,
+	rawDomain: unknown,
+): { ok: true; customDomain: string | null } | { ok: false; error: string; status: number } {
+	if (rawDomain === undefined || rawDomain === null) {
+		return { ok: true, customDomain: null };
+	}
+	if (typeof rawDomain !== 'string') {
+		return { ok: false, error: 'EINVALIDDOMAIN', status: 400 };
+	}
+	const trimmed = rawDomain.trim();
+	if (!trimmed) {
+		return { ok: true, customDomain: null };
+	}
+	const normalized = normalizeCustomDomain(trimmed);
+	if (!normalized) {
+		return { ok: false, error: 'EINVALIDDOMAIN', status: 400 };
+	}
+	if (ctx.adminHost) {
+		const normHost = normalized.split(':')[0];
+		const adminHostname = ctx.adminHost.split(':')[0];
+		if (normalized === ctx.adminHost || normHost === adminHostname) {
+			return { ok: false, error: 'EADMINHOSTCONFLICT', status: 409 };
+		}
+	}
+	if (ctx.requestMeta && hostMatchesConfigured(ctx.requestMeta, normalized)) {
+		return { ok: false, error: 'EADMINHOSTCONFLICT', status: 409 };
+	}
+	return { ok: true, customDomain: normalized };
+}
+
 export async function handleAdminRpc(
 	ctx: ServerContext,
 	guard: AdminAuthGuard,
@@ -349,7 +381,7 @@ export async function handleAdminRpc(
 	req: Request,
 	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 
@@ -365,7 +397,7 @@ export async function handleAdminRpc(
 	if (op === 'admin_passkey_auth_options') {
 		const optBlocked = guard.checkPasskeyOptionsRateLimit(ctx, clientIp);
 		if (optBlocked) return optBlocked;
-		const res = await webauthn.createAuthenticationOptions(ctx.db, req, ctx.trustProxy);
+		const res = await webauthn.createAuthenticationOptions(ctx.db, req, ctx.trustProxy, ctx.trustProxyHops);
 		if (!res.ok) {
 			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
 		}
@@ -424,7 +456,7 @@ export async function handleAdminRpc(
 		const revokedCount = webauthn.sessions.revokeAllSessions(keepCurrent ? bearerToken : null);
 		resp = Response.json({ ok: true, revokedCount }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'admin_passkey_register_options') {
-		const res = await webauthn.createRegistrationOptions(ctx.db, req, ctx.trustProxy);
+		const res = await webauthn.createRegistrationOptions(ctx.db, req, ctx.trustProxy, ctx.trustProxyHops);
 		if (!res.ok) {
 			resp = Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
 		} else {
@@ -451,7 +483,7 @@ export async function handleAdminRpc(
 			}
 		}
 	} else if (op === 'admin_passkey_list') {
-		const webauthnCtx = resolveWebAuthnContext(req, ctx.trustProxy);
+		const webauthnCtx = resolveWebAuthnContext(req, ctx.trustProxy, ctx.trustProxyHops);
 		const sessionExpiry = bearerToken ? webauthn.sessions.getSessionExpiry(bearerToken) : null;
 		const passkeys = ctx.db.listAdminPasskeys().map((p) => ({
 			credId: p.cred_id,
@@ -504,9 +536,12 @@ export async function handleAdminRpc(
 		}));
 		resp = Response.json({ wikis }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'create') {
-		const { note, templateId: rawTemplateId } = data;
+		const { note, templateId: rawTemplateId, customDomain: rawCustomDomain } = data;
+		const domainCheck = validateWikiCustomDomainInput(ctx, rawCustomDomain);
 		if (note !== undefined && (typeof note !== 'string' || note.length > 1024)) {
 			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else if (!domainCheck.ok) {
+			resp = Response.json({ error: domainCheck.error }, { headers: noStoreHeaders, status: domainCheck.status });
 		} else if (
 			rawTemplateId !== undefined &&
 			rawTemplateId !== null &&
@@ -550,31 +585,65 @@ export async function handleAdminRpc(
 			} else {
 				const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 				const now = Date.now();
-				ctx.db.transaction(() => {
-					ctx.db.createWiki(token, note);
-					if (selectedTemplate) {
-						ctx.db.setPendingWikiSeed({
+				try {
+					ctx.db.transaction(() => {
+						ctx.db.createWiki(token, note, domainCheck.customDomain);
+						if (selectedTemplate) {
+							ctx.db.setPendingWikiSeed({
+								token,
+								template_id: selectedTemplate.template_id,
+								template_name: selectedTemplate.name,
+								sha256: selectedTemplate.sha256,
+								seed_br: selectedTemplate.seed_br,
+								raw_size: selectedTemplate.raw_size,
+								tiddler_count: selectedTemplate.tiddler_count,
+								plugin_count: selectedTemplate.plugin_count,
+								theme_count: selectedTemplate.theme_count,
+								created_at: now,
+							});
+						}
+					});
+					resp = Response.json(
+						{
 							token,
-							template_id: selectedTemplate.template_id,
-							template_name: selectedTemplate.name,
-							sha256: selectedTemplate.sha256,
-							seed_br: selectedTemplate.seed_br,
-							raw_size: selectedTemplate.raw_size,
-							tiddler_count: selectedTemplate.tiddler_count,
-							plugin_count: selectedTemplate.plugin_count,
-							theme_count: selectedTemplate.theme_count,
-							created_at: now,
-						});
+							customDomain: domainCheck.customDomain,
+							templateId: effectiveTemplateId,
+							templateName: selectedTemplate ? selectedTemplate.name : 'Default Empty (TiddlyWiki 5)',
+						},
+						{ headers: noStoreHeaders, status: 201 },
+					);
+				} catch (err) {
+					const msg = String((err as Error)?.message || err);
+					if (/UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(msg)) {
+						resp = Response.json({ error: 'EDOMAINCONFLICT' }, { headers: noStoreHeaders, status: 409 });
+					} else {
+						throw err;
 					}
-				});
-				resp = Response.json(
-					{
-						token,
-						templateId: effectiveTemplateId,
-						templateName: selectedTemplate ? selectedTemplate.name : 'Default Empty (TiddlyWiki 5)',
-					},
-					{ headers: noStoreHeaders, status: 201 },
-				);
+				}
+			}
+		}
+	} else if (op === 'admin_update_domain') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const domainCheck = validateWikiCustomDomainInput(ctx, data.customDomain);
+			if (!domainCheck.ok) {
+				resp = Response.json({ error: domainCheck.error }, { headers: noStoreHeaders, status: domainCheck.status });
+			} else {
+				const updated = ctx.db.updateWikiDomain(found.token, domainCheck.customDomain);
+				if (!updated.ok) {
+					if (updated.reason === 'conflict') {
+						resp = Response.json({ error: 'EDOMAINCONFLICT' }, { headers: noStoreHeaders, status: 409 });
+					} else {
+						resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+					}
+				} else {
+					resp = Response.json(
+						{ ok: true, customDomain: domainCheck.customDomain },
+						{ headers: noStoreHeaders, status: 200 },
+					);
+				}
 			}
 		}
 	} else if (op === 'admin_template_list') {
@@ -793,6 +862,54 @@ export async function handleAdminRpc(
 			appFiles[name] = { rawBytes: file.rawsize, brotliBytes: file.body.byteLength };
 		}
 		const vapidPublicKey = ctx.db.getServerConfig('vapid_public_key') ?? null;
+		const remote = info?.remoteAddr as Deno.NetAddr | undefined;
+		const reqMeta = ctx.requestMeta ?? resolveRequestMeta(
+			req,
+			{ trustProxy: ctx.trustProxy, trustProxyHops: ctx.trustProxyHops },
+			remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
+		);
+		const customDomains = ctx.db.listCustomDomains();
+		const proxyWarnings: string[] = [];
+		const hasAnyProxyHeader = Boolean(
+			reqMeta.rawHeaders.xForwardedHost ||
+				reqMeta.rawHeaders.xForwardedProto ||
+				reqMeta.rawHeaders.xForwardedFor ||
+				reqMeta.rawHeaders.xForwardedPrefix ||
+				reqMeta.rawHeaders.xRealIp ||
+				reqMeta.rawHeaders.cfConnectingIp ||
+				reqMeta.rawHeaders.forwarded,
+		);
+		if (!ctx.trustProxy && hasAnyProxyHeader) {
+			proxyWarnings.push(
+				'Reverse proxy headers (X-Forwarded-* / Forwarded) were detected, but TRUST_PROXY is disabled. Set TRUST_PROXY=true if this server is only reachable through your reverse proxy.',
+			);
+		}
+		const isLocalhost = reqMeta.hostname === 'localhost' || reqMeta.hostname.endsWith('.localhost');
+		if (ctx.trustProxy && reqMeta.proto !== 'https' && !isLocalhost) {
+			proxyWarnings.push(
+				'Effective protocol is http:// behind TRUST_PROXY=true. Configure your reverse proxy to forward X-Forwarded-Proto: https (or Forwarded: proto=https) so WebAuthn passkeys and Secure Context APIs work.',
+			);
+		}
+		if (customDomains.length > 0 && !ctx.adminHost) {
+			proxyWarnings.push(
+				'One or more wikis use custom domains, but ADMIN_HOST is not set. Set ADMIN_HOST to your dedicated admin domain to prevent the Admin UI from responding on unmapped hostnames.',
+			);
+		}
+		if (ctx.adminHost) {
+			const adminHostname = ctx.adminHost.split(':')[0];
+			const colliding = customDomains.filter((d) => {
+				const dHost = d.split(':')[0];
+				return d === ctx.adminHost || dHost === adminHostname;
+			});
+			if (colliding.length > 0) {
+				proxyWarnings.push(
+					`ADMIN_HOST (${ctx.adminHost}) takes precedence over custom notebook domain(s): ${colliding.join(', ')}.`,
+				);
+			}
+		}
+		const effectivePrefixSource = ctx.trustProxy && reqMeta.prefix && ctx.effectiveBasepath === reqMeta.prefix
+			? 'x-forwarded-prefix'
+			: (ctx.effectiveBasepath && ctx.effectiveBasepath === ctx.basepath ? 'base-path' : 'none');
 		resp = Response.json(
 			{
 				nowMs,
@@ -803,7 +920,25 @@ export async function handleAdminRpc(
 				defaultTemplate: defaultTemplateStatusSummary(ctx),
 				basepath: ctx.basepath,
 				corsOrigin: ctx.corsOrigin,
+				corsMode: ctx.corsMode,
+				corsOrigins: [...ctx.corsAllowedOrigins],
 				trustProxy: ctx.trustProxy,
+				trustProxyHops: ctx.trustProxyHops,
+				adminHost: ctx.adminHost,
+				customDomainCount: customDomains.length,
+				proxyDiagnostics: {
+					effectiveHost: reqMeta.host,
+					effectiveProto: reqMeta.proto,
+					effectiveOrigin: reqMeta.origin,
+					effectiveBasepath: ctx.effectiveBasepath,
+					effectiveClientIp: reqMeta.clientIp,
+					sources: {
+						...reqMeta.sources,
+						prefix: effectivePrefixSource,
+					},
+					rawHeaders: reqMeta.rawHeaders,
+					warnings: proxyWarnings,
+				},
 				maxBodyBytes: ctx.maxBodyBytes,
 				vapidConfigured: Boolean(vapidPublicKey),
 				vapidSubject: ctx.vapidSubject,
@@ -921,7 +1056,7 @@ export async function handleAdminBackup(
 	if (req.method !== 'POST') {
 		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
 	}
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 
@@ -1018,7 +1153,7 @@ export async function handleAdminTemplateUpload(
 	if (req.method !== 'POST') {
 		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
 	}
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 

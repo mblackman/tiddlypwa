@@ -2,6 +2,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Wiki, WikiTemplateRow } from '../data.d.ts';
+import type { RequestProxyMeta } from '../proxy.ts';
+import { resolveClientIpFromHeaders } from '../proxy.ts';
 import {
 	computeBodySha256B64Url,
 	type DeviceProofClaims,
@@ -43,10 +45,18 @@ export interface ServerContext {
 	readonly adminpwsalt: Uint8Array;
 	readonly adminpwhash: Uint8Array;
 	readonly basepath: string;
+	readonly effectiveBasepath: string;
 	readonly vapidSubject: string;
 	readonly trustProxy: boolean;
+	readonly trustProxyHops: number;
+	readonly adminHost: string | null;
 	readonly maxBodyBytes: number;
 	readonly corsOrigin: string;
+	readonly corsUsesOrigin: boolean;
+	readonly corsMode: 'wildcard' | 'allowlist';
+	readonly corsAllowedOrigins: readonly string[];
+	readonly requestMeta?: RequestProxyMeta;
+	readonly domainWiki?: Wiki | null;
 	readonly sseBroker: SseBroker;
 	readonly jtiReplayCache: JtiReplayCache;
 	readonly defaultAppFiles: Map<string, DefaultAppFile>;
@@ -76,20 +86,15 @@ export function getClientIp(
 	headers: Headers | undefined,
 	trustProxy: boolean,
 	info?: Deno.ServeHandlerInfo,
+	trustProxyHops = 1,
 ): string {
-	if (trustProxy && headers) {
-		const xff = headers.get('x-forwarded-for');
-		if (xff) {
-			const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
-			if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
-		}
-		const xRealIp = headers.get('x-real-ip')?.trim();
-		if (xRealIp) return xRealIp.slice(0, 64);
-		const cf = headers.get('cf-connecting-ip')?.trim();
-		if (cf) return cf.slice(0, 64);
-	}
 	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
-	return (remote?.hostname || 'local').slice(0, 64);
+	return resolveClientIpFromHeaders(
+		headers,
+		trustProxy,
+		remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
+		trustProxyHops,
+	).ip;
 }
 
 export function normalizeBasepath(raw: string): string {

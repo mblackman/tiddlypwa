@@ -50,7 +50,8 @@ interface BadgePatch {
 	skipApply?: boolean;
 }
 
-const SCOPE_PATH = new URL('.', self.registration ? self.registration.scope : self.location.href).pathname;
+const SCOPE_HREF = new URL('.', self.registration ? self.registration.scope : self.location.href).href;
+const SCOPE_PATH = new URL(SCOPE_HREF).pathname;
 const CACHE = `tiddlypwa:v2:${SCOPE_PATH}`;
 const SW_META_KEY = 'swMeta';
 
@@ -445,6 +446,12 @@ async function fromNetCaching(
 		} else {
 			response = await fetch(keyReq, { cache: 'no-cache', credentials: 'same-origin' });
 		}
+		if (response.redirected) {
+			if (req.mode === 'navigate' && response.url) {
+				return Response.redirect(response.url, 302);
+			}
+			return response;
+		}
 		if (response.ok) {
 			const ctype = response.headers.get('content-type') || '';
 			if (
@@ -492,6 +499,12 @@ async function fromNetFirst(evt: FetchEvent): Promise<Response> {
 	const myGen = await bumpCacheWriteGen(keyReq.url);
 	try {
 		const response = await fetch(evt.request.url, { cache: 'no-store', credentials: 'same-origin' });
+		if (response.redirected) {
+			if (evt.request.mode === 'navigate' && response.url) {
+				return Response.redirect(response.url, 302);
+			}
+			return response;
+		}
 		if (response.ok) {
 			const ctype = response.headers.get('content-type') || '';
 			const isHtmlReq = evt.request.mode === 'navigate' ||
@@ -768,9 +781,22 @@ self.addEventListener('fetch', (evt) => {
 	if (
 		evt.request.method === 'GET' &&
 		url.origin === self.location.origin &&
+		url.pathname === SCOPE_PATH
+	) {
+		evt.respondWith(Promise.resolve(Response.redirect(new URL('app.html' + url.search, SCOPE_HREF).href, 302)));
+		return;
+	}
+	if (
+		evt.request.method === 'GET' &&
+		url.origin === self.location.origin &&
 		!url.pathname.endsWith('/tid.dly') &&
 		!url.pathname.endsWith('/bootstrap.json') &&
 		!url.pathname.endsWith('/api/events') &&
+		!url.pathname.endsWith('/healthz') &&
+		!url.pathname.startsWith('/admin/') &&
+		!url.pathname.includes('/admin/') &&
+		!url.pathname.startsWith('/api/admin/') &&
+		!url.pathname.includes('/api/admin/') &&
 		!url.pathname.startsWith('/s/') &&
 		!url.pathname.includes('/s/') &&
 		!url.pathname.startsWith('/api/shares/') &&
@@ -963,7 +989,7 @@ self.addEventListener('notificationclick', (evt) => {
 			}
 		}
 
-		let targetAppUrl = scopeHref;
+		let targetAppUrl = new URL('app.html', scopeHref).href;
 		try {
 			const cache = await caches.open(CACHE);
 			for (const req of await cache.keys()) {

@@ -12,11 +12,11 @@ function makeBytes(len: number, seed = 1): Uint8Array {
 	return out;
 }
 
-Deno.test('SQLite schema user_version is 14 (Sync v2, PoP devices, ECDH pairing, Admin Passkeys, reauth_required, wiki templates)', () => {
+Deno.test('SQLite schema user_version is 15 (Sync v2, PoP devices, ECDH pairing, Admin Passkeys, reauth_required, wiki templates, custom_domain)', () => {
 	const db = new SQLiteDatastore();
 	try {
 		const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(ver, 14);
+		assertEquals(ver, 15);
 	} finally {
 		db.close();
 	}

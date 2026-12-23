@@ -128,7 +128,7 @@ Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and 
 		const db = new SQLiteDatastore(dbPath);
 		try {
 			const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-			assertEquals(ver, 14);
+			assertEquals(ver, 15);
 
 			const wiki = db.getWiki('legacy-wiki-token-1234567890');
 			assertExists(wiki);

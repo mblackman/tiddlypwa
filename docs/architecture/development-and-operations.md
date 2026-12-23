@@ -191,23 +191,26 @@ The container entrypoint multiplexes commands:
 
 ### 4.1 Environment Configuration Reference (`server/run.ts`)
 
-| Environment Variable    | CLI Flag Equivalent   | Default Value                                | Description                                                                                      |
-| :---------------------- | :-------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------- |
-| `ADMIN_PASSWORD_HASH`   | `--adminpwhash`       | _(Required)_                                 | Base64URL Argon2 admin password hash (32 or 64 decoded bytes)                                    |
-| `ADMIN_PASSWORD_SALT`   | `--adminpwsalt`       | _(Required)_                                 | Base64URL Argon2 admin salt (>= 16 decoded bytes)                                                |
-| `DB_PATH`               | `--db`                | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Filesystem path to the `node:sqlite` WAL database                                                |
-| `HOST`                  | `--host`              | `0.0.0.0`                                    | Network interface to bind to                                                                     |
-| `PORT`                  | `--port`              | `8000`                                       | TCP port to listen on                                                                            |
-| `SOCKET`                | `--socket`            | _(None)_                                     | Filesystem path for Unix Domain Socket binding                                                   |
-| `BASE_PATH`             | `--basepath`          | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                          |
-| `VAPID_SUBJECT`         | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
-| `SCHEDULER_INTERVAL_MS` | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
-| `TRUST_PROXY`           | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
-| `MAX_BODY_BYTES`        | _(Env only)_          | `75497472` (72 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
-| `MAX_SSE_PER_WIKI`      | _(Env only)_          | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)      |
-| `MAX_SSE_TOTAL`         | _(Env only)_          | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)      |
-| `CORS_ORIGIN`           | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
-| _(CLI only)_            | `--dotenv`            | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                            |
+| Environment Variable    | CLI Flag Equivalent                | Default Value                                | Description                                                                                                  |
+| :---------------------- | :--------------------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| `ADMIN_PASSWORD_HASH`   | `--adminpwhash`                    | _(Required)_                                 | Base64URL Argon2 admin password hash (32 or 64 decoded bytes)                                                |
+| `ADMIN_PASSWORD_SALT`   | `--adminpwsalt`                    | _(Required)_                                 | Base64URL Argon2 admin salt (>= 16 decoded bytes)                                                            |
+| `DB_PATH`               | `--db`                             | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Filesystem path to the `node:sqlite` WAL database                                                            |
+| `HOST`                  | `--host`                           | `0.0.0.0`                                    | Network interface to bind to                                                                                 |
+| `PORT`                  | `--port`                           | `8000`                                       | TCP port to listen on                                                                                        |
+| `SOCKET`                | `--socket`                         | _(None)_                                     | Filesystem path for Unix Domain Socket binding                                                               |
+| `BASE_PATH`             | `--basepath`                       | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                                      |
+| `VAPID_SUBJECT`         | `--vapidsubject`                   | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                            |
+| `SCHEDULER_INTERVAL_MS` | `--schedulerinterval`              | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks                  |
+| `TRUST_PROXY`           | `--trustproxy` / `--no-trustproxy` | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so host/proto/IP/prefix headers are honored            |
+| `TRUST_PROXY_HOPS`      | `--trustproxyhops`                 | `1`                                          | Number of trusted reverse proxy hops from the right (`1` = rightmost; use `2` for CDN -> proxy)              |
+| `ADMIN_HOST`            | `--adminhost`                      | _(None)_                                     | Optional dedicated hostname for Admin UI & admin RPCs (returns `404` on other hosts)                         |
+| `MAX_BODY_BYTES`        | `--maxbodybytes`                   | `75497472` (72 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                                          |
+| `MAX_SSE_PER_WIKI`      | `--maxsseperwiki`                  | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)                  |
+| `MAX_SSE_TOTAL`         | `--maxssetotal`                    | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)                  |
+| `CORS_ORIGIN`           | `--corsorigin`                     | `*`                                          | Comma-separated `Access-Control-Allow-Origin` allowlist (or `*`); registered custom domains are auto-allowed |
+| `DEFAULT_APP_DIR`       | `--defaultappdir`                  | `server/default_app`                         | Directory containing pre-compressed Brotli default app assets                                                |
+| _(CLI only)_            | `--dotenv`                         | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                                        |
 
 ### 4.2 Graceful Shutdown & Maintenance
 
@@ -270,7 +273,9 @@ docker compose up -d
 > [!IMPORTANT]
 > TiddlyPWA **requires HTTPS** in production. Modern Web APIs including [WebCrypto](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API), [Service Workers](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API), [WebAuthn](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API), and the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) require a Secure Context (`https://` or loopback `localhost` / `127.0.0.1` / `[::1]`).
 >
-> Only set `TRUST_PROXY=true` when TiddlyPWA is unreachable directly from the internet and sits behind a reverse proxy that overwrites or appends the real client IP in `X-Forwarded-For` (TiddlyPWA reads the rightmost entry of `X-Forwarded-For`, then falls back to `X-Real-IP` and `CF-Connecting-IP`).
+> Only set `TRUST_PROXY=true` when TiddlyPWA is unreachable directly from the internet and sits behind a trusted reverse proxy. TiddlyPWA reads the Nth-from-right entry (`TRUST_PROXY_HOPS`, default `1`) of `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (falling back to RFC 7239 `Forwarded`, `X-Real-IP`, and `CF-Connecting-IP`). For chained proxies (for example Cloudflare or Tailscale Funnel in front of Nginx/Caddy), set `TRUST_PROXY_HOPS=2`.
+>
+> **Custom Notebook Domains & Admin Isolation**: Assign an optional `Custom Domain` (for example `notes.example.com`) to any wiki in the Admin UI (Create Wiki dialog or Wiki Inspector). TiddlyPWA routes requests for that hostname directly to root scope (`/`, `/app.html`, `/bootstrap.json`, `/sw.js`, `/tid.dly`, `/api/events`, `/s/:id`) without `/<halftoken>/` or global `BASE_PATH`, blocks all Admin UI / admin RPCs on notebook domains, and isolates sync/SSE/shares to that notebook. Set `ADMIN_HOST=admin.example.com` to restrict the Admin UI strictly to a single dedicated host (`/healthz` remains reachable on all hosts). You can verify live resolved headers under **Server & Maintenance -> Reverse Proxy Diagnostics** and copy ready-to-paste Caddy/Nginx/Traefik snippets directly from the Wiki Inspector.
 
 TiddlyPWA's real-time SSE endpoint (`GET /api/events`) emits `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and 25-second `: keepalive` heartbeats. Reverse proxies must avoid buffering or compressing SSE responses and must allow long-lived connections.
 
@@ -301,9 +306,12 @@ server {
         proxy_set_header Connection "";
 
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Prefix "";
+        proxy_set_header Forwarded "";
 
         # Disable buffering and gzip so SSE frames flush immediately
         proxy_buffering off;
@@ -318,9 +326,12 @@ server {
         proxy_http_version 1.1;
 
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Prefix "";
+        proxy_set_header Forwarded "";
 
         proxy_buffering off;
         proxy_cache off;
@@ -335,17 +346,19 @@ server {
 Caddy handles automatic HTTPS provisioning and flushes SSE chunks immediately when `flush_interval -1` is set (it also respects `Cache-Control: no-cache, no-transform`):
 
 ```caddy
-notes.example.com {
+admin.example.com, notes.example.com {
     reverse_proxy 127.0.0.1:8000 {
         # Flush SSE frames immediately without buffering
         flush_interval -1
+        header_up X-Forwarded-Host {host}
+        header_up -X-Forwarded-Prefix
     }
 }
 ```
 
 ### 5.3 Traefik Reverse Proxy
 
-In Traefik, configure `responseForwarding.flushInterval` to `-1` (immediate flush) on the TiddlyPWA service and avoid attaching a `compress` middleware to `/api/events` (TiddlyPWA sends `Cache-Control: no-cache, no-transform`, and `text/event-stream` should not be buffered by compression):
+In Traefik, configure `responseForwarding.flushInterval` to `-1` (immediate flush) on the TiddlyPWA service, keep `forwardedHeaders.insecure` disabled on public entryPoints (only trusting `forwardedHeaders.trustedIPs` when behind a CDN/outer proxy with matching `TRUST_PROXY_HOPS`), strip untrusted `X-Forwarded-Prefix` unless using a `StripPrefix` middleware, and avoid attaching a `compress` middleware to `/api/events` (TiddlyPWA sends `Cache-Control: no-cache, no-transform`, and `text/event-stream` should not be buffered by compression):
 
 ```yaml
 http:

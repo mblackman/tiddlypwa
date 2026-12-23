@@ -1,9 +1,11 @@
 import { brotliDecompress } from 'node:zlib';
 import { decodeBase64Url } from '@std/encoding/base64url';
+import type { Wiki } from '../data.d.ts';
 import { buildAdminPageCsp, renderHomePage } from '../pages.ts';
 import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
 
 const MAX_DECOMPRESS_BYTES = 50 * 1024 * 1024;
+export const ALLOWED_APP_FILES = new Set(['app.html', 'sw.js', 'bootstrap.json', 'manifest.webmanifest']);
 
 const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
 	encodeURIComponent(
@@ -101,6 +103,28 @@ export function decompressBrotliAsync(compressed: Uint8Array): Promise<Uint8Arra
 	});
 }
 
+export function handleAppScopeRedirectForWiki(
+	ctx: ServerContext,
+	req: Request,
+	_wiki: Wiki,
+	options?: { useEffectiveBasepath?: boolean },
+): Response {
+	if (req.method === 'OPTIONS') {
+		return ctx.preflightResp('GET, HEAD, OPTIONS');
+	}
+	const search = new URL(req.url).search;
+	const location = options?.useEffectiveBasepath ? `${ctx.effectiveBasepath}/app.html${search}` : `./app.html${search}`;
+	return new Response(null, {
+		status: 302,
+		headers: {
+			...ctx.corsHeaders(),
+			'location': location,
+			'cache-control': 'no-cache',
+			'referrer-policy': 'no-referrer',
+		},
+	});
+}
+
 export function handleAppScopeRedirect(
 	ctx: ServerContext,
 	req: Request,
@@ -113,32 +137,16 @@ export function handleAppScopeRedirect(
 	if (!wiki) {
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
-	if (req.method === 'OPTIONS') {
-		return ctx.preflightResp('GET, HEAD, OPTIONS');
-	}
-	const search = new URL(req.url).search;
-	return new Response(null, {
-		status: 302,
-		headers: {
-			...ctx.corsHeaders(),
-			'location': `./app.html${search}`,
-			'cache-control': 'no-cache',
-			'referrer-policy': 'no-referrer',
-		},
-	});
+	return handleAppScopeRedirectForWiki(ctx, req, wiki);
 }
 
-export async function handleAppFile(
+export async function handleAppFileForWiki(
 	ctx: ServerContext,
 	req: Request,
-	halftoken: string,
+	wiki: Wiki,
 	filename: string,
 ): Promise<Response> {
-	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
-		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
-	}
-	const wiki = ctx.db.getWikiByPrefix(halftoken);
-	if (!wiki) {
+	if (!ALLOWED_APP_FILES.has(filename)) {
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
 	if (req.method === 'OPTIONS') {
@@ -150,8 +158,10 @@ export async function handleAppFile(
 		const seedMeta = state === 'fresh' && wiki.reauth_required !== 1
 			? ctx.db.getPendingWikiSeedMeta(wiki.token)
 			: undefined;
+		const halftoken = wiki.token.slice(0, Math.floor(wiki.token.length / 2));
 		return Response.json({
-			endpoint: ctx.basepath + '/tid.dly',
+			endpoint: ctx.effectiveBasepath + '/tid.dly',
+			halftoken,
 			state,
 			salt: wiki.salt,
 			keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
@@ -196,7 +206,7 @@ export async function handleAppFile(
 	const headers = new Headers({
 		...ctx.corsHeaders(),
 		'content-type': file.ctype,
-		'vary': ctx.corsOrigin !== '*' ? 'Accept-Encoding, Origin' : 'Accept-Encoding',
+		'vary': ctx.corsUsesOrigin ? 'Accept-Encoding, Origin' : 'Accept-Encoding',
 		'cache-control': isSafeMode ? 'no-store' : 'no-cache',
 		'etag': etagstr,
 		'x-content-type-options': 'nosniff',
@@ -223,6 +233,22 @@ export async function handleAppFile(
 	return new Response(body as unknown as BodyInit, { headers });
 }
 
+export async function handleAppFile(
+	ctx: ServerContext,
+	req: Request,
+	halftoken: string,
+	filename: string,
+): Promise<Response> {
+	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	return await handleAppFileForWiki(ctx, req, wiki, filename);
+}
+
 export function handleHealthz(ctx: ServerContext, req: Request): Response {
 	const ok = ctx.db.healthCheck();
 	const status = ok ? 200 : 503;
@@ -237,7 +263,7 @@ export function handleHealthz(ctx: ServerContext, req: Request): Response {
 }
 
 export function handleHomePage(ctx: ServerContext, req: Request): Response {
-	const html = renderHomePage(ctx.defaultAppVersion, ctx.basepath);
+	const html = renderHomePage(ctx.defaultAppVersion, ctx.effectiveBasepath);
 	const headers = new Headers({
 		'content-type': 'text/html;charset=utf-8',
 		'content-length': utfenc.encode(html).length.toString(),

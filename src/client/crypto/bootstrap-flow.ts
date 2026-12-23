@@ -419,20 +419,24 @@ export async function runGetStatus(
 	};
 
 	if (pairSessionParam && !host.enckeys) {
-		const halftoken = extractHalftokenFromPathname(location.pathname);
-		if (halftoken) {
-			let pairServerUrl = new URL('/tid.dly', document.location.href).href;
-			try {
-				const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
-				if (bResp.ok) {
-					const bData = (await bResp.json()) as { endpoint?: string };
-					if (typeof bData.endpoint === 'string' && bData.endpoint) {
-						pairServerUrl = new URL(bData.endpoint, document.location.href).href;
-					}
+		let pairServerUrl = new URL('/tid.dly', document.location.href).href;
+		let bootstrapHalftokenForPair: string | null = null;
+		try {
+			const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
+			if (bResp.ok) {
+				const bData = (await bResp.json()) as { endpoint?: string; halftoken?: string };
+				if (typeof bData.endpoint === 'string' && bData.endpoint) {
+					pairServerUrl = new URL(bData.endpoint, document.location.href).href;
 				}
-			} catch (_e) {
-				// Fallback to /tid.dly
+				if (typeof bData.halftoken === 'string' && bData.halftoken) {
+					bootstrapHalftokenForPair = bData.halftoken;
+				}
 			}
+		} catch (_e) {
+			// Fallback to /tid.dly and pathname halftoken
+		}
+		const halftoken = bootstrapHalftokenForPair || extractHalftokenFromPathname(location.pathname);
+		if (halftoken) {
 			host.releaseBoot();
 			host.modal?.showModal();
 			const outcome = await runModalPairingFlow({
@@ -516,6 +520,7 @@ export async function runGetStatus(
 
 	if (!host.enckeys) {
 		let bootstrapEndpoint: { url?: string; token?: string } | undefined;
+		let bootstrapHalftoken: string | null = null;
 		let serverState: string | null = null;
 		let hasPendingSeed = false;
 		let envelopeUpdatedFromBootstrap = false;
@@ -546,6 +551,7 @@ export async function runGetStatus(
 				const {
 					state,
 					endpoint,
+					halftoken: rawBootstrapHalftoken,
 					salt,
 					keyEnvelope,
 					keyEnvelopeVersion,
@@ -555,6 +561,7 @@ export async function runGetStatus(
 				} = (await resp.json()) as {
 					state?: string;
 					endpoint?: string;
+					halftoken?: string;
 					salt?: string;
 					keyEnvelope?: KeyEnvelopeV2;
 					keyEnvelopeVersion?: number;
@@ -567,6 +574,9 @@ export async function runGetStatus(
 						themeCount?: number;
 					} | null;
 				};
+				if (typeof rawBootstrapHalftoken === 'string' && rawBootstrapHalftoken) {
+					bootstrapHalftoken = rawBootstrapHalftoken;
+				}
 				serverState = state || null;
 				hasPendingSeed = Boolean(serverHasPendingSeed);
 				if (
@@ -655,7 +665,7 @@ export async function runGetStatus(
 					if (host.keyEnvelope?.recoverySlot) {
 						host.modal?.enableRecoveryKeyOption();
 					}
-					const ht = extractHalftokenFromPathname(location.pathname);
+					const ht = bootstrapHalftoken || extractHalftokenFromPathname(location.pathname);
 					const flowBEndpoint = endpoint ? new URL(endpoint, document.location.href).href : null;
 					const startFlowBFromModal = async (): Promise<boolean> => {
 						if (!ht || !flowBEndpoint) return false;
@@ -947,11 +957,15 @@ export async function runGetStatus(
 					if (resp.ok) {
 						const bData = (await resp.json()) as {
 							endpoint?: string;
+							halftoken?: string;
 							keyEnvelope?: KeyEnvelopeV2;
 							keyEnvelopeVersion?: number;
 						};
 						if (typeof bData.endpoint === 'string' && bData.endpoint) {
 							returningEndpoint = bData.endpoint;
+						}
+						if (typeof bData.halftoken === 'string' && bData.halftoken) {
+							bootstrapHalftoken = bData.halftoken;
 						}
 						if (
 							bData.keyEnvelope &&
@@ -975,10 +989,11 @@ export async function runGetStatus(
 			const wasRevoked = isDeviceMarkedRevoked(host);
 			if (wasRevoked && !host._pendingPairingTicket && !deviceApprovedViaPairing && host.modal?.showPairingPanel) {
 				const primaryServer = await host.getPrimarySyncServer().catch(() => null);
-				const ht = extractHalftokenFromPathname(location.pathname) ||
+				const ht = bootstrapHalftoken ||
 					(primaryServer?.token && primaryServer.token.length >= 42
 						? primaryServer.token.slice(0, Math.floor(primaryServer.token.length / 2))
-						: null);
+						: null) ||
+					extractHalftokenFromPathname(location.pathname);
 				const repairEndpoint = returningEndpoint
 					? new URL(returningEndpoint, document.location.href).href
 					: (primaryServer?.url || new URL('/tid.dly', document.location.href).href);
@@ -1119,8 +1134,9 @@ export async function runGetStatus(
 			endpointToken: string,
 		): Promise<boolean> => {
 			if (host._pendingPairingTicket || deviceApprovedViaPairing) return true;
-			const ht = extractHalftokenFromPathname(location.pathname) ||
-				(endpointToken.length >= 42 ? endpointToken.slice(0, Math.floor(endpointToken.length / 2)) : null);
+			const ht = (endpointToken.length >= 42 ? endpointToken.slice(0, Math.floor(endpointToken.length / 2)) : null) ||
+				bootstrapHalftoken ||
+				extractHalftokenFromPathname(location.pathname);
 			const fullEndpointUrl = new URL(endpointUrl, document.location.href).href;
 			if (!ht || !host.modal?.showPairingPanel) return false;
 

@@ -33,7 +33,7 @@ function checkPairingIpRateLimit(
 	headers?: Headers,
 	info?: Deno.ServeHandlerInfo,
 ): boolean {
-	const rawIp = getClientIp(headers, ctx.trustProxy, info);
+	const rawIp = getClientIp(headers, ctx.trustProxy, info, ctx.trustProxyHops);
 	const now = Date.now();
 	const cutoff = now - PAIRING_IP_WINDOW_MS;
 	let list = ipRateBuckets.get(rawIp);

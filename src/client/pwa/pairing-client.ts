@@ -579,10 +579,10 @@ export async function startInWikiSelfPairing(host: PwaStorageHost): Promise<void
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: 'Connect a sync server first.' });
 		return;
 	}
-	const halftoken = extractHalftokenFromPathname(location.pathname) ||
+	const halftoken =
 		(typeof server.token === 'string' && server.token.length >= 42
 			? server.token.slice(0, Math.floor(server.token.length / 2))
-			: null);
+			: null) || extractHalftokenFromPathname(location.pathname);
 	if (!halftoken) {
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',

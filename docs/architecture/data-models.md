@@ -2,7 +2,7 @@
 
 TiddlyPWA relies on a dual-layer data architecture:
 
-1. **Server Storage**: Embedded `node:sqlite` (`DatabaseSync`) database operating in `STRICT` + WAL mode with multi-tenant isolation (`user_version = 6`).
+1. **Server Storage**: Embedded `node:sqlite` (`DatabaseSync`) database operating in `STRICT` + WAL mode with multi-tenant isolation (`user_version = 15`).
 2. **Client Storage**: Browser IndexedDB databases scoped uniquely to the instance URL path and Service Worker registration scope.
 
 ---
@@ -125,7 +125,7 @@ erDiagram
 - **Transactions**: Top-level `transaction()` calls execute `BEGIN IMMEDIATE` (acquiring the write lock upfront to avoid lock-upgrade deadlocks) and nested calls use `SAVEPOINT` / `RELEASE SAVEPOINT`.
 - **Checkpointing**: Daily maintenance runs `PRAGMA wal_checkpoint(PASSIVE);` and graceful server shutdown (`checkpointAndClose()`) runs `PRAGMA wal_checkpoint(TRUNCATE);` before closing the handle.
 
-### 2.2 Complete DDL Specification (`user_version = 6`)
+### 2.2 Complete DDL Specification (`user_version = 15` wikis & core tables)
 
 ```sql
 -- 1. Tenants / Wikis Table
@@ -134,15 +134,21 @@ CREATE TABLE wikis (
     authcode TEXT,
     salt TEXT,
     note TEXT,
+    custom_domain TEXT,
     watcher_pubkey TEXT,
     tombstone_horizon INTEGER NOT NULL DEFAULT 0,
     last_mtime INTEGER NOT NULL DEFAULT 0,
     key_envelope TEXT,
     key_envelope_version INTEGER NOT NULL DEFAULT 0,
     require_device_auth INTEGER NOT NULL DEFAULT 0,
+    vault_admin_key TEXT,
+    reauth_required INTEGER NOT NULL DEFAULT 0,
     next_seq INTEGER NOT NULL DEFAULT 0,
     min_retained_seq INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+-- Partial unique index for per-notebook custom domain host routing (v15)
+CREATE UNIQUE INDEX idx_wikis_custom_domain ON wikis (custom_domain) WHERE custom_domain IS NOT NULL;
 
 -- 2. Encrypted Tiddler Revisions Table
 CREATE TABLE tiddlers (

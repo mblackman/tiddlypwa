@@ -3,6 +3,7 @@ import { parseArgs } from '@std/cli/parse-args';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { clampProxyHops, normalizeAdminHost } from './proxy.ts';
 import { startSchedulerLoop } from './scheduler.ts';
 import { isOpsSubcommand, runCliOps } from './cli_ops.ts';
 
@@ -19,6 +20,126 @@ export interface ListenArgs {
 	port?: string | number;
 	host?: string;
 	basetemplate?: string;
+	trustproxy?: boolean | string;
+	'no-trustproxy'?: boolean;
+	trustproxyhops?: string | number;
+	adminhost?: string;
+	maxbodybytes?: string | number;
+	maxsseperwiki?: string | number;
+	maxssetotal?: string | number;
+	defaultappdir?: string;
+}
+
+export interface ResolvedListenConfig {
+	basepath: string;
+	vapidSubject: string;
+	dbPath: string;
+	trustProxy: boolean;
+	trustProxyHops: number;
+	adminHost: string | null;
+	maxBodyBytes: number | undefined;
+	maxSsePerWiki: number | undefined;
+	maxSseTotal: number | undefined;
+	corsOrigin: string | undefined;
+	defaultAppDir: string;
+	baseTemplatePath: string | undefined;
+	schedulerIntervalMs: number;
+	socketPath: string | undefined;
+	port: number;
+	hostname: string | undefined;
+}
+
+function parseBoolOption(
+	argVal: boolean | string | undefined,
+	negatedFlag: boolean | undefined,
+	envVal: string | undefined,
+): boolean {
+	if (negatedFlag === true) return false;
+	if (typeof argVal === 'boolean') return argVal;
+	if (typeof argVal === 'string') {
+		const v = argVal.trim().toLowerCase();
+		return v === 'true' || v === '1';
+	}
+	if (typeof envVal === 'string') {
+		const v = envVal.trim().toLowerCase();
+		return v === 'true' || v === '1';
+	}
+	return false;
+}
+
+function parsePositiveNumber(raw: string | number | undefined): number | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const s = typeof raw === 'string' ? raw.trim() : raw;
+	if (s === '') return undefined;
+	const n = Number(s);
+	return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function parsePositiveInt(raw: string | number | undefined): number | undefined {
+	const n = parsePositiveNumber(raw);
+	return n !== undefined ? Math.floor(n) : undefined;
+}
+
+function asTrimmedString(val: unknown): string {
+	if (val === undefined || val === null) return '';
+	return String(val).trim();
+}
+
+export function resolveListenConfig(
+	args: ListenArgs,
+	envvar: (name: string) => string | undefined,
+): ResolvedListenConfig {
+	const basepath = args.basepath !== undefined ? String(args.basepath) : (envvar('BASE_PATH') ?? '');
+	const vapidSubject = args.vapidsubject !== undefined
+		? String(args.vapidsubject)
+		: (envvar('VAPID_SUBJECT') ?? 'mailto:noreply@example.com');
+	const dbPath = args.db !== undefined ? String(args.db) : (envvar('DB_PATH') ?? '.data/tiddly.db');
+	const trustProxy = parseBoolOption(args.trustproxy, args['no-trustproxy'], envvar('TRUST_PROXY'));
+	const rawHops = args.trustproxyhops ?? envvar('TRUST_PROXY_HOPS');
+	const parsedHops = parsePositiveInt(rawHops);
+	const trustProxyHops = clampProxyHops(parsedHops ?? 1);
+
+	const rawAdminHost = asTrimmedString(args.adminhost ?? envvar('ADMIN_HOST'));
+	let adminHost: string | null = null;
+	if (rawAdminHost) {
+		const normalized = normalizeAdminHost(rawAdminHost);
+		if (!normalized) {
+			throw new Error(
+				`Invalid ADMIN_HOST (${rawAdminHost}). Must be a valid hostname (e.g. admin.example.com or localhost).`,
+			);
+		}
+		adminHost = normalized;
+	}
+
+	const maxBodyBytes = parsePositiveNumber(args.maxbodybytes ?? envvar('MAX_BODY_BYTES'));
+	const maxSsePerWiki = parsePositiveInt(args.maxsseperwiki ?? envvar('MAX_SSE_PER_WIKI'));
+	const maxSseTotal = parsePositiveInt(args.maxssetotal ?? envvar('MAX_SSE_TOTAL'));
+	const corsOrigin = args.corsorigin !== undefined ? String(args.corsorigin) : envvar('CORS_ORIGIN');
+	const defaultAppDir = asTrimmedString(args.defaultappdir ?? envvar('DEFAULT_APP_DIR')) || 'server/default_app';
+	const baseTemplatePath = asTrimmedString(args.basetemplate ?? envvar('BASE_TEMPLATE_PATH')) || undefined;
+	const schedulerIntervalMs = Number(args.schedulerinterval ?? envvar('SCHEDULER_INTERVAL_MS') ?? 30_000);
+	const socketPath = args.socket !== undefined ? String(args.socket) : envvar('SOCKET');
+	const port = Number(args.port ?? envvar('PORT') ?? 8000);
+	const hostname = args.host !== undefined ? String(args.host) : envvar('HOST');
+
+	return {
+		basepath,
+		vapidSubject,
+		dbPath,
+		trustProxy,
+		trustProxyHops,
+		adminHost,
+		maxBodyBytes,
+		maxSsePerWiki,
+		maxSseTotal,
+		corsOrigin,
+		defaultAppDir,
+		baseTemplatePath,
+		schedulerIntervalMs,
+		socketPath,
+		port,
+		hostname,
+	};
 }
 
 export async function listen(args: ListenArgs) {
@@ -46,9 +167,31 @@ export async function listen(args: ListenArgs) {
 		);
 		Deno.exit(1);
 	}
-	const basepath = args.basepath ?? envvar('BASE_PATH') ?? '';
-	const vapidSubject = args.vapidsubject ?? envvar('VAPID_SUBJECT') ?? 'mailto:noreply@example.com';
-	const dbPath = args.db ?? envvar('DB_PATH') ?? '.data/tiddly.db';
+	let config: ResolvedListenConfig;
+	try {
+		config = resolveListenConfig(args, envvar);
+	} catch (err) {
+		console.error(`Error: ${(err as Error).message}`);
+		Deno.exit(1);
+	}
+	const {
+		basepath,
+		vapidSubject,
+		dbPath,
+		trustProxy,
+		trustProxyHops,
+		adminHost,
+		maxBodyBytes,
+		maxSsePerWiki,
+		maxSseTotal,
+		corsOrigin,
+		defaultAppDir,
+		baseTemplatePath,
+		schedulerIntervalMs,
+		socketPath,
+		port,
+		hostname,
+	} = config;
 	const lastSlash = dbPath.lastIndexOf('/');
 	if (lastSlash > 0) {
 		try {
@@ -57,33 +200,18 @@ export async function listen(args: ListenArgs) {
 			// directory may already exist or cannot be created
 		}
 	}
-	const trustProxy = envvar('TRUST_PROXY') === 'true';
-	const maxBodyEnv = envvar('MAX_BODY_BYTES');
-	const maxBodyBytes = maxBodyEnv !== undefined && Number.isFinite(Number(maxBodyEnv)) && Number(maxBodyEnv) > 0
-		? Number(maxBodyEnv)
-		: undefined;
-	const maxSsePerWikiEnv = envvar('MAX_SSE_PER_WIKI');
-	const maxSsePerWiki =
-		maxSsePerWikiEnv !== undefined && Number.isFinite(Number(maxSsePerWikiEnv)) && Number(maxSsePerWikiEnv) > 0
-			? Math.floor(Number(maxSsePerWikiEnv))
-			: undefined;
-	const maxSseTotalEnv = envvar('MAX_SSE_TOTAL');
-	const maxSseTotal =
-		maxSseTotalEnv !== undefined && Number.isFinite(Number(maxSseTotalEnv)) && Number(maxSseTotalEnv) > 0
-			? Math.floor(Number(maxSseTotalEnv))
-			: undefined;
-	const corsOrigin = args.corsorigin ?? envvar('CORS_ORIGIN');
 	const db = new SQLiteDatastore(dbPath);
 	const app = new TiddlyPWASyncApp(db, adminpwsalt, adminpwhash, basepath, vapidSubject, {
 		trustProxy,
+		trustProxyHops,
+		adminHost,
 		maxBodyBytes,
 		corsOrigin,
 		maxSsePerWiki,
 		maxSseTotal,
 	});
 	await app.ensureVapidKeys();
-	await app.loadDefaultApp(envvar('DEFAULT_APP_DIR') || 'server/default_app');
-	const baseTemplatePath = (args.basetemplate ?? envvar('BASE_TEMPLATE_PATH'))?.trim();
+	await app.loadDefaultApp(defaultAppDir);
 	if (baseTemplatePath) {
 		try {
 			await app.loadEnvBaseTemplate(baseTemplatePath);
@@ -97,12 +225,7 @@ export async function listen(args: ListenArgs) {
 			Deno.exit(1);
 		}
 	}
-	const schedulerIntervalMs = Number(args.schedulerinterval ?? envvar('SCHEDULER_INTERVAL_MS') ?? 30_000);
 	const scheduler = startSchedulerLoop(app, schedulerIntervalMs);
-
-	const socketPath = args.socket ?? envvar('SOCKET');
-	const port = Number(args.port ?? envvar('PORT') ?? 8000);
-	const hostname = args.host ?? envvar('HOST');
 
 	if (socketPath) {
 		try {
@@ -169,5 +292,21 @@ if (import.meta.main) {
 	if (isOpsSubcommand(Deno.args[0])) {
 		Deno.exit(await runCliOps(Deno.args));
 	}
-	await listen(parseArgs(Deno.args));
+	await listen(
+		parseArgs(Deno.args, {
+			string: [
+				'adminpwhash',
+				'adminpwsalt',
+				'basepath',
+				'vapidsubject',
+				'db',
+				'corsorigin',
+				'socket',
+				'host',
+				'basetemplate',
+				'adminhost',
+				'defaultappdir',
+			],
+		}),
+	);
 }

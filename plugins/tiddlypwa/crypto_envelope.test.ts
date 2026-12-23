@@ -407,7 +407,7 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	db.createWiki(token, 'envelope-test');
 
 	// Verify user_version is 14 and initial bootstrap.json is fresh with null envelope
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 14);
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 15);
 	const freshBoot = await server.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
 	assertEquals(freshBoot.status, 200);
 	const freshBootJson = await freshBoot.json();
@@ -907,7 +907,7 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 	db.createWiki(token, 'prf-envelope-test');
 
 	// Verify SQLite schema version is 14
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 14);
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 15);
 
 	const dek = crypto.getRandomValues(new Uint8Array(32));
 	const passSalt = crypto.getRandomValues(new Uint8Array(32));

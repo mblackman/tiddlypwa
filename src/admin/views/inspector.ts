@@ -2,6 +2,7 @@ import type { AdminApiClient } from '../api.ts';
 import type { AdminWikiDetail } from '../types.ts';
 import { clearModalStatuses, confirmAction, setupTabs, showToast } from '../ui.ts';
 import {
+	buildProxySnippets,
 	copyText,
 	createTimeEl,
 	el,
@@ -112,6 +113,9 @@ export class WikiInspector {
 		const badgesEl = document.getElementById('inspector-badges');
 		if (badgesEl) {
 			badgesEl.replaceChildren();
+			if (summary.customDomain) {
+				badgesEl.append(el('span', { className: 'badge badge-info mono' }, [summary.customDomain]));
+			}
 			if (summary.sseConnectionCount > 0) {
 				badgesEl.append(
 					el('span', { className: 'badge badge-ok' }, [
@@ -138,8 +142,13 @@ export class WikiInspector {
 
 		const quickbar = document.getElementById('inspector-quickbar');
 		if (quickbar) {
-			const launchUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token);
-			const safeUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token, { safe: true });
+			const launchUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token, {
+				customDomain: summary.customDomain,
+			});
+			const safeUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token, {
+				safe: true,
+				customDomain: summary.customDomain,
+			});
 
 			const openBtn = el('a', {
 				href: launchUrl,
@@ -242,12 +251,123 @@ export class WikiInspector {
 			showToast(ok ? 'Wiki token copied.' : 'Copy failed.', ok ? 'ok' : 'error');
 		});
 
-		const launchUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token);
+		const launchUrl = wikiLaunchUrl(location.origin, this.#api.basePath, summary.token, {
+			customDomain: summary.customDomain,
+		});
 		const copyUrlBtn = el('button', { type: 'button', className: 'btn btn-secondary btn-sm' }, ['Copy URL']);
 		copyUrlBtn.addEventListener('click', async () => {
 			const ok = await copyText(launchUrl);
 			showToast(ok ? 'Launch URL copied.' : 'Copy failed.', ok ? 'ok' : 'error');
 		});
+
+		const fallbackLaunchUrl = summary.customDomain
+			? wikiLaunchUrl(location.origin, this.#api.basePath, summary.token)
+			: null;
+
+		// Custom domain editor + copyable reverse proxy snippets
+		const domainInput = el('input', {
+			type: 'text',
+			id: 'inspector-domain-input',
+			value: summary.customDomain ?? '',
+			maxlength: '255',
+			placeholder: 'e.g. notes.example.com',
+			className: 'mono',
+		});
+		const saveDomainBtn = el('button', { type: 'submit', className: 'btn btn-primary btn-sm' }, ['Save Domain']);
+		const clearDomainBtn = el('button', {
+			type: 'button',
+			className: 'btn btn-ghost btn-sm',
+			disabled: !summary.customDomain,
+		}, ['Clear']);
+		const domainForm = el('form', { className: 'inline-form' }, [
+			el('label', { for: 'inspector-domain-input', className: 'visually-hidden' }, ['Custom domain']),
+			domainInput,
+			saveDomainBtn,
+			clearDomainBtn,
+		]);
+		const submitDomain = async (nextDomain: string | null) => {
+			saveDomainBtn.disabled = true;
+			clearDomainBtn.disabled = true;
+			try {
+				const res = await this.#api.rpc<{ ok: boolean; customDomain: string | null }>('admin_update_domain', {
+					token: summary.token,
+					customDomain: nextDomain,
+				});
+				if (res) {
+					showToast(
+						res.customDomain ? `Custom domain set to ${res.customDomain}.` : 'Custom domain cleared.',
+						'ok',
+					);
+					await this.#callbacks.onWikiMutated();
+					await this.reload();
+				}
+			} finally {
+				saveDomainBtn.disabled = false;
+				clearDomainBtn.disabled = !summary.customDomain;
+			}
+		};
+		domainForm.addEventListener('submit', async (e) => {
+			e.preventDefault();
+			await submitDomain(domainInput.value.trim() || null);
+		});
+		clearDomainBtn.addEventListener('click', async () => {
+			await submitDomain(null);
+		});
+
+		const domainSectionChildren: Array<Node | string> = [
+			el('h2', {}, ['Custom Notebook Domain']),
+			el('p', { className: 'muted domain-help' }, [
+				'Serve this notebook at root scope (/) on its own reverse-proxied hostname. Admin UI and other wikis are automatically blocked on this domain. Note: changing origins requires pairing or unlocking once on the new domain.',
+			]),
+			domainForm,
+		];
+
+		if (summary.customDomain) {
+			const snippets = buildProxySnippets(summary.customDomain);
+			let activeProxy: 'caddy' | 'nginx' | 'traefik' = 'caddy';
+			const snippetPre = el('pre', { className: 'proxy-snippet-pre mono' }, [snippets.caddy]);
+			const tabButtons: Record<'caddy' | 'nginx' | 'traefik', HTMLButtonElement> = {
+				caddy: el('button', { type: 'button', className: 'btn btn-secondary btn-xs', 'aria-pressed': 'true' }, [
+					'Caddy',
+				]),
+				nginx: el('button', { type: 'button', className: 'btn btn-ghost btn-xs', 'aria-pressed': 'false' }, [
+					'Nginx',
+				]),
+				traefik: el('button', { type: 'button', className: 'btn btn-ghost btn-xs', 'aria-pressed': 'false' }, [
+					'Traefik',
+				]),
+			};
+			const selectProxy = (kind: 'caddy' | 'nginx' | 'traefik') => {
+				activeProxy = kind;
+				snippetPre.textContent = snippets[kind];
+				for (
+					const [k, btn] of Object.entries(tabButtons) as Array<['caddy' | 'nginx' | 'traefik', HTMLButtonElement]>
+				) {
+					const active = k === kind;
+					btn.className = active ? 'btn btn-secondary btn-xs' : 'btn btn-ghost btn-xs';
+					btn.setAttribute('aria-pressed', String(active));
+				}
+			};
+			tabButtons.caddy.addEventListener('click', () => selectProxy('caddy'));
+			tabButtons.nginx.addEventListener('click', () => selectProxy('nginx'));
+			tabButtons.traefik.addEventListener('click', () => selectProxy('traefik'));
+
+			const copySnippetBtn = el('button', { type: 'button', className: 'btn btn-primary btn-xs' }, ['Copy Config']);
+			copySnippetBtn.addEventListener('click', async () => {
+				const ok = await copyText(snippets[activeProxy]);
+				showToast(ok ? `${activeProxy.toUpperCase()} snippet copied.` : 'Copy failed.', ok ? 'ok' : 'error');
+			});
+
+			const snippetDetails = el('details', { className: 'proxy-snippets-details' }, [
+				el('summary', {}, ['Reverse Proxy Config Snippets (Caddy / Nginx / Traefik)']),
+				el('div', { className: 'proxy-tabs-row' }, [
+					el('div', { className: 'btn-row' }, [tabButtons.caddy, tabButtons.nginx, tabButtons.traefik]),
+					copySnippetBtn,
+				]),
+				snippetPre,
+			]);
+			domainSectionChildren.push(snippetDetails);
+		}
 
 		const encLabel = summary.encryptionVersion === 2
 			? `v2 DEK/KEK (envelope rev ${summary.keyEnvelopeVersion})`
@@ -255,31 +375,51 @@ export class WikiInspector {
 			? 'v1 Legacy Passphrase'
 			: 'Uninitialized (Fresh)';
 
+		const endpointRows: Array<[string, string | Node]> = [
+			['Wiki Token', el('div', { className: 'code-copy-row' }, [tokenCode, revealBtn, copyTokBtn])],
+			[
+				'Launch URL',
+				el('div', { className: 'code-copy-row' }, [
+					el('code', { className: 'mono truncate-code' }, [launchUrl]),
+					copyUrlBtn,
+				]),
+			],
+			[
+				'Sync Endpoint',
+				el('code', { className: 'mono' }, [endpointUrl(location.origin, this.#api.basePath, summary.customDomain)]),
+			],
+		];
+		if (fallbackLaunchUrl) {
+			const copyFallbackBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, ['Copy']);
+			copyFallbackBtn.addEventListener('click', async () => {
+				const ok = await copyText(fallbackLaunchUrl);
+				showToast(ok ? 'Fallback URL copied.' : 'Copy failed.', ok ? 'ok' : 'error');
+			});
+			endpointRows.push([
+				'Fallback Path URL',
+				el('div', { className: 'code-copy-row' }, [
+					el('code', { className: 'mono truncate-code' }, [fallbackLaunchUrl]),
+					copyFallbackBtn,
+				]),
+			]);
+		}
+		if (summary.pendingSeed) {
+			endpointRows.push([
+				'Pending Base Seed',
+				`${summary.pendingSeed.templateName} (${summary.pendingSeed.tiddlerCount} tiddlers, ${summary.pendingSeed.pluginCount} plugins)`,
+			]);
+		}
+
 		panel.replaceChildren(
 			el('div', { className: 'panel-inner' }, [
 				el('section', { className: 'subcard' }, [
 					el('h2', {}, ['Wiki Label']),
 					noteForm,
 				]),
+				el('section', { className: 'subcard' }, domainSectionChildren),
 				el('section', { className: 'subcard' }, [
 					el('h2', {}, ['Identifiers & Endpoints']),
-					kvList([
-						['Wiki Token', el('div', { className: 'code-copy-row' }, [tokenCode, revealBtn, copyTokBtn])],
-						[
-							'Launch URL',
-							el('div', { className: 'code-copy-row' }, [
-								el('code', { className: 'mono truncate-code' }, [launchUrl]),
-								copyUrlBtn,
-							]),
-						],
-						['Sync Endpoint', el('code', { className: 'mono' }, [endpointUrl(location.origin, this.#api.basePath)])],
-						...(summary.pendingSeed
-							? [[
-								'Pending Base Seed',
-								`${summary.pendingSeed.templateName} (${summary.pendingSeed.tiddlerCount} tiddlers, ${summary.pendingSeed.pluginCount} plugins)`,
-							] as [string, string]]
-							: []),
-					]),
+					kvList(endpointRows),
 				]),
 				el('section', { className: 'subcard' }, [
 					el('h2', {}, ['Encryption & Security Posture']),

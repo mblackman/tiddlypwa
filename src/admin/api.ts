@@ -17,6 +17,9 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	ETEMPLATEINVALID: 'Unrecognized or corrupt TiddlyWiki HTML/JSON file.',
 	ETEMPLATETOOLARGE: 'Template file exceeds the maximum allowed size (32 MiB upload / 25 MiB extracted).',
 	ETEMPLATEEMPTY: 'Uploaded template file is empty or contains no tiddlers.',
+	EINVALIDDOMAIN: 'Invalid custom domain. Enter a valid hostname (e.g. notes.example.com) without paths or wildcards.',
+	EDOMAINCONFLICT: 'That custom domain is already assigned to another wiki.',
+	EADMINHOSTCONFLICT: 'That hostname is used by the Admin UI and cannot be assigned to a notebook.',
 };
 
 export interface AdminAuthState {

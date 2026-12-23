@@ -91,20 +91,139 @@ export function normalizeBasePath(raw: string): string {
 	return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 }
 
+export function wikiOriginForCustomDomain(customDomain: string, adminOrigin: string): string {
+	const cleanDomain = customDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+	let adminUrl: URL | null = null;
+	try {
+		adminUrl = new URL(adminOrigin);
+	} catch (_e) {
+		adminUrl = null;
+	}
+	const colonIdx = cleanDomain.indexOf(':');
+	const hostname = colonIdx >= 0 ? cleanDomain.slice(0, colonIdx) : cleanDomain;
+	const hasPort = colonIdx >= 0;
+	const isLocalhost = hostname === 'localhost' || hostname.endsWith('.localhost');
+	if (isLocalhost) {
+		const proto = adminUrl?.protocol === 'http:' ? 'http:' : 'https:';
+		const host = !hasPort && adminUrl?.port ? `${cleanDomain}:${adminUrl.port}` : cleanDomain;
+		return `${proto}//${host}`;
+	}
+	return `https://${cleanDomain}`;
+}
+
 export function wikiLaunchUrl(
 	origin: string,
 	basePath: string,
 	token: string,
-	opts?: { ticket?: string; safe?: boolean },
+	opts?: { ticket?: string; safe?: boolean; customDomain?: string | null },
 ): string {
-	const bp = normalizeBasePath(basePath);
-	const halftoken = token.slice(0, Math.floor(token.length / 2));
 	const query = opts?.safe ? '?safe=1' : '';
 	const ticketPart = opts?.ticket ? `&ticket=${encodeURIComponent(opts.ticket)}` : '';
+	if (opts?.customDomain) {
+		const targetOrigin = wikiOriginForCustomDomain(opts.customDomain, origin);
+		return `${targetOrigin}/app.html${query}#token=${token}${ticketPart}`;
+	}
+	const bp = normalizeBasePath(basePath);
+	const halftoken = token.slice(0, Math.floor(token.length / 2));
 	return `${origin.replace(/\/+$/, '')}${bp}/${halftoken}/app.html${query}#token=${token}${ticketPart}`;
 }
 
-export function endpointUrl(origin: string, basePath: string): string {
+export function endpointUrl(origin: string, basePath: string, customDomain?: string | null): string {
+	if (customDomain) {
+		return `${wikiOriginForCustomDomain(customDomain, origin)}/tid.dly`;
+	}
 	const bp = normalizeBasePath(basePath);
 	return `${origin.replace(/\/+$/, '')}${bp}/tid.dly`;
+}
+
+export interface ProxySnippets {
+	caddy: string;
+	nginx: string;
+	traefik: string;
+}
+
+export function buildProxySnippets(customDomain: string, upstream = '127.0.0.1:8000'): ProxySnippets {
+	const domain = customDomain.trim().toLowerCase();
+	const colonIdx = domain.indexOf(':');
+	const hostname = colonIdx >= 0 ? domain.slice(0, colonIdx) : domain;
+	const customPort = colonIdx >= 0 ? domain.slice(colonIdx + 1) : '';
+	const listenPort = customPort && /^\d{1,5}$/.test(customPort) ? customPort : '443';
+	const routerSlug = hostname.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'wiki';
+
+	const caddy = [
+		`${domain} {`,
+		`\treverse_proxy ${upstream} {`,
+		'\t\t# Flush SSE frames immediately without buffering',
+		'\t\tflush_interval -1',
+		'\t\theader_up X-Forwarded-Host {host}',
+		'\t\theader_up -X-Forwarded-Prefix',
+		'\t}',
+		'}',
+	].join('\n');
+
+	const nginx = [
+		'server {',
+		`    listen ${listenPort} ssl http2;`,
+		`    server_name ${hostname};`,
+		'',
+		'    # ssl_certificate /etc/letsencrypt/live/' + hostname + '/fullchain.pem;',
+		'    # ssl_certificate_key /etc/letsencrypt/live/' + hostname + '/privkey.pem;',
+		'',
+		'    client_max_body_size 72m;',
+		'',
+		'    location = /api/events {',
+		`        proxy_pass http://${upstream};`,
+		'        proxy_http_version 1.1;',
+		'        proxy_set_header Connection "";',
+		'        proxy_set_header Host $host;',
+		'        proxy_set_header X-Forwarded-Host $host;',
+		'        proxy_set_header X-Real-IP $remote_addr;',
+		'        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+		'        proxy_set_header X-Forwarded-Proto $scheme;',
+		'        proxy_set_header X-Forwarded-Prefix "";',
+		'        proxy_set_header Forwarded "";',
+		'        proxy_buffering off;',
+		'        proxy_cache off;',
+		'        gzip off;',
+		'        proxy_read_timeout 86400s;',
+		'        proxy_send_timeout 86400s;',
+		'    }',
+		'',
+		'    location / {',
+		`        proxy_pass http://${upstream};`,
+		'        proxy_http_version 1.1;',
+		'        proxy_set_header Host $host;',
+		'        proxy_set_header X-Forwarded-Host $host;',
+		'        proxy_set_header X-Real-IP $remote_addr;',
+		'        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+		'        proxy_set_header X-Forwarded-Proto $scheme;',
+		'        proxy_set_header X-Forwarded-Prefix "";',
+		'        proxy_set_header Forwarded "";',
+		'        proxy_buffering off;',
+		'        proxy_cache off;',
+		'        proxy_read_timeout 86400s;',
+		'        proxy_send_timeout 86400s;',
+		'    }',
+		'}',
+	].join('\n');
+
+	const traefik = [
+		'http:',
+		'  routers:',
+		`    tiddlypwa-${routerSlug}:`,
+		`      rule: "Host(\`${hostname}\`)"`,
+		'      entryPoints:',
+		'        - websecure',
+		'      tls: {}',
+		'      service: tiddlypwa',
+		'  services:',
+		'    tiddlypwa:',
+		'      loadBalancer:',
+		'        responseForwarding:',
+		'          flushInterval: "-1"',
+		'        servers:',
+		`          - url: "http://${upstream}"`,
+	].join('\n');
+
+	return { caddy, nginx, traefik };
 }

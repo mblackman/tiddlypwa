@@ -93,6 +93,7 @@ export class WikisView {
 		const createDialog = document.getElementById('create-dialog') as HTMLDialogElement | null;
 		const createForm = document.getElementById('createform') as HTMLFormElement | null;
 		const newNoteInput = document.getElementById('newnote') as HTMLInputElement | null;
+		const newDomainInput = document.getElementById('newdomain') as HTMLInputElement | null;
 		const templateSelect = document.getElementById('create-template') as HTMLSelectElement | null;
 		const templateHint = document.getElementById('create-template-hint');
 		const openTabCheck = document.getElementById('create-open-tab') as HTMLInputElement | null;
@@ -108,6 +109,7 @@ export class WikisView {
 			if (!createDialog) return;
 			clearModalStatuses();
 			if (newNoteInput) newNoteInput.value = '';
+			if (newDomainInput) newDomainInput.value = '';
 			this.#populateCreateTemplateSelect();
 			if (templateSelect) {
 				templateSelect.value = this.#templateOptions.defaultId;
@@ -121,13 +123,15 @@ export class WikisView {
 		createForm?.addEventListener('submit', async (e) => {
 			e.preventDefault();
 			const note = newNoteInput?.value ?? '';
+			const customDomain = newDomainInput?.value.trim() || '';
 			const templateId = templateSelect?.value || undefined;
 			const shouldOpen = openTabCheck ? openTabCheck.checked : true;
 			const submitBtn = createForm.querySelector<HTMLButtonElement>('button[type="submit"]');
 			if (submitBtn) submitBtn.disabled = true;
 			try {
-				const res = await this.#api.rpc<{ token?: string }>('create', {
+				const res = await this.#api.rpc<{ token?: string; customDomain?: string | null }>('create', {
 					note,
+					...(customDomain ? { customDomain } : {}),
 					...(templateId ? { templateId } : {}),
 				});
 				if (res?.token) {
@@ -136,7 +140,9 @@ export class WikisView {
 					await this.refresh();
 					if (shouldOpen) {
 						globalThis.open(
-							wikiLaunchUrl(location.origin, this.#api.basePath, res.token),
+							wikiLaunchUrl(location.origin, this.#api.basePath, res.token, {
+								customDomain: res.customDomain,
+							}),
 							'_blank',
 							'noopener,noreferrer',
 						);
@@ -166,11 +172,23 @@ export class WikisView {
 		if (qrWrap) qrWrap.replaceChildren();
 	}
 
-	showTicketModal(token: string, ticket: string, expiresAt: number, heading: string): void {
+	showTicketModal(
+		token: string,
+		ticket: string,
+		expiresAt: number,
+		heading: string,
+		customDomain?: string | null,
+	): void {
 		const dlg = document.getElementById('ticketbox') as HTMLDialogElement | null;
 		if (!dlg) return;
 
-		const url = wikiLaunchUrl(location.origin, this.#api.basePath, token, { ticket });
+		const resolvedDomain = customDomain !== undefined
+			? customDomain
+			: (this.#wikis.find((w) => w.token === token)?.customDomain ?? null);
+		const url = wikiLaunchUrl(location.origin, this.#api.basePath, token, {
+			ticket,
+			customDomain: resolvedDomain,
+		});
 		const titleEl = document.getElementById('ticketboxtitle');
 		const metaEl = document.getElementById('ticketboxmeta');
 		const codeEl = document.getElementById('ticketboxcode');
@@ -270,7 +288,7 @@ export class WikisView {
 		if (this.#filterMode === 'fresh' && w.encryptionVersion !== 0) return false;
 		if (this.#filterMode === 'errors' && w.watcherErrorCount <= 0) return false;
 		if (this.#searchQuery) {
-			const hay = `${w.note || ''} ${w.token}`.toLowerCase();
+			const hay = `${w.note || ''} ${w.customDomain || ''} ${w.token}`.toLowerCase();
 			if (!hay.includes(this.#searchQuery)) return false;
 		}
 		return true;
@@ -298,6 +316,11 @@ export class WikisView {
 
 		// Column 1: Wiki Note (row header) + Status badges + inline edit trigger
 		const badges = el('div', { className: 'badge-row' });
+		if (w.customDomain) {
+			badges.append(el('span', { className: 'badge badge-info mono', title: `Custom domain: ${w.customDomain}` }, [
+				w.customDomain,
+			]));
+		}
 		if (w.sseConnectionCount > 0) {
 			badges.append(el('span', { className: 'badge badge-ok' }, [`Online (${w.sseConnectionCount})`]));
 		}
@@ -452,7 +475,11 @@ export class WikisView {
 			className: 'btn btn-secondary btn-xs',
 		}, ['Open App']);
 		openBtn.addEventListener('click', () => {
-			globalThis.open(wikiLaunchUrl(location.origin, this.#api.basePath, w.token), '_blank', 'noopener,noreferrer');
+			globalThis.open(
+				wikiLaunchUrl(location.origin, this.#api.basePath, w.token, { customDomain: w.customDomain }),
+				'_blank',
+				'noopener,noreferrer',
+			);
 		});
 
 		const pairBtn = el('button', {
@@ -524,12 +551,17 @@ export class WikisView {
 			void this.#inspector.open(w.token);
 		});
 		addPopBtn('Copy Launch URL', async () => {
-			const ok = await copyText(wikiLaunchUrl(location.origin, this.#api.basePath, w.token));
+			const ok = await copyText(
+				wikiLaunchUrl(location.origin, this.#api.basePath, w.token, { customDomain: w.customDomain }),
+			);
 			showToast(ok ? 'Launch URL copied.' : 'Copy failed.', ok ? 'ok' : 'error');
 		});
 		addPopBtn('Open Safe Mode', () => {
 			globalThis.open(
-				wikiLaunchUrl(location.origin, this.#api.basePath, w.token, { safe: true }),
+				wikiLaunchUrl(location.origin, this.#api.basePath, w.token, {
+					safe: true,
+					customDomain: w.customDomain,
+				}),
 				'_blank',
 				'noopener,noreferrer',
 			);

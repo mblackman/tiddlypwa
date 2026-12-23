@@ -9,6 +9,7 @@ import {
 } from '@simplewebauthn/server';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore } from './data.d.ts';
+import { isIpHostname as isIpHostnameProxy, resolveRequestMeta } from './proxy.ts';
 
 export const ADMIN_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 export const ADMIN_SESSION_MAX_LIFETIME_MS = 8 * 60 * 60 * 1000;
@@ -32,78 +33,40 @@ type SessionEntry = {
 	absoluteExpiresAt: number;
 };
 
-const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
-const UNSAFE_HOST_CHARS_RE = /[\s@/?#\\]/;
-
 export function isIpHostname(hostname: string): boolean {
-	const h = hostname.trim();
-	if (!h) return true;
-	if (h.startsWith('[') || h.includes(':')) return true;
-	if (IPV4_RE.test(h)) return true;
-	return false;
+	return isIpHostnameProxy(hostname);
 }
 
 export type WebAuthnContextError = 'EWEBAUTHNIP' | 'EWEBAUTHNINSECURE' | 'EPROTO';
 
-function rightmostHeaderToken(raw: string | null): string | null {
-	if (!raw) return null;
-	const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
-	return parts.length > 0 ? parts[parts.length - 1] : null;
-}
-
 export function resolveWebAuthnContext(
 	req: Request,
 	trustProxy: boolean,
+	trustProxyHops = 1,
 ): { ok: true; rpID: string; expectedOrigin: string } | { ok: false; error: WebAuthnContextError } {
-	let url: URL;
 	try {
-		url = new URL(req.url);
+		new URL(req.url);
 	} catch (_e) {
 		return { ok: false, error: 'EPROTO' };
 	}
 
-	let hostHeader = req.headers.get('host')?.trim() || url.host;
-	let proto = url.protocol.replace(/:$/, '').toLowerCase();
-	if (trustProxy) {
-		const xfHost = rightmostHeaderToken(req.headers.get('x-forwarded-host'));
-		if (xfHost) hostHeader = xfHost;
-		const xfProto = rightmostHeaderToken(req.headers.get('x-forwarded-proto'))?.toLowerCase();
-		if (xfProto === 'https' || xfProto === 'http') proto = xfProto;
-	}
-
-	if (!hostHeader || UNSAFE_HOST_CHARS_RE.test(hostHeader) || (proto !== 'https' && proto !== 'http')) {
+	const meta = resolveRequestMeta(req, { trustProxy, trustProxyHops });
+	if (meta.hostInvalid || meta.protoInvalid || !meta.hostname || !meta.origin) {
 		return { ok: false, error: 'EPROTO' };
 	}
 
-	let effectiveUrl: URL;
-	try {
-		effectiveUrl = new URL(`${proto}://${hostHeader}`);
-	} catch (_e) {
-		return { ok: false, error: 'EPROTO' };
-	}
-
-	if (
-		effectiveUrl.username !== '' ||
-		effectiveUrl.password !== '' ||
-		effectiveUrl.pathname !== '/' ||
-		effectiveUrl.search !== '' ||
-		effectiveUrl.hash !== ''
-	) {
-		return { ok: false, error: 'EPROTO' };
-	}
-
-	const hostname = effectiveUrl.hostname.toLowerCase();
+	const hostname = meta.hostname;
 	if (isIpHostname(hostname)) {
 		return { ok: false, error: 'EWEBAUTHNIP' };
 	}
-	if (proto !== 'https' && hostname !== 'localhost' && !hostname.endsWith('.localhost')) {
+	if (meta.proto !== 'https' && hostname !== 'localhost' && !hostname.endsWith('.localhost')) {
 		return { ok: false, error: 'EWEBAUTHNINSECURE' };
 	}
 
 	return {
 		ok: true,
 		rpID: hostname,
-		expectedOrigin: effectiveUrl.origin,
+		expectedOrigin: meta.origin,
 	};
 }
 
@@ -288,11 +251,12 @@ export class AdminWebAuthnManager {
 		db: Datastore,
 		req: Request,
 		trustProxy: boolean,
+		trustProxyHops = 1,
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateRegistrationOptions>> }
 		| { ok: false; error: WebAuthnContextError; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxy);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxy, trustProxyHops);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
 		}
@@ -380,11 +344,12 @@ export class AdminWebAuthnManager {
 		db: Datastore,
 		req: Request,
 		trustProxy: boolean,
+		trustProxyHops = 1,
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateAuthenticationOptions>> }
 		| { ok: false; error: WebAuthnContextError | 'ENOPASSKEYS'; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxy);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxy, trustProxyHops);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
 		}

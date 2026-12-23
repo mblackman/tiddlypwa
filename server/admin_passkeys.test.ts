@@ -209,7 +209,7 @@ async function postAdmin(
 Deno.test('Admin Passkey: registration, authentication, 30m bearer session, zero cookies, logout, and atoken fallback', async () => {
 	const { db, app, adminToken } = createAdminApp();
 	try {
-		assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 14);
+		assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 15);
 
 		// 1. Initially 0 passkeys
 		const status0 = await postAdmin(app, { op: 'admin_passkey_status' });
@@ -776,7 +776,7 @@ Deno.test('SQLite migration: upgrades v11 database cleanly to v13 with admin_pas
 		// Reopen -> migrates v11 -> v13
 		const db2 = new SQLiteDatastore(dbPath);
 		try {
-			assertEquals(db2.query<[number]>('PRAGMA user_version')[0][0], 14);
+			assertEquals(db2.query<[number]>('PRAGMA user_version')[0][0], 15);
 			assertEquals(db2.countAdminPasskeys(), 0);
 			const added = db2.addAdminPasskey({
 				cred_id: 'migrated-cred',

@@ -194,8 +194,20 @@ export class ServerView {
 						: 'Default Empty (TiddlyWiki 5)',
 				],
 				['Base Path', status.basepath || '/'],
-				['CORS Origin', status.corsOrigin],
-				['Trust Proxy', status.trustProxy ? 'Enabled' : 'Disabled'],
+				['Admin Host', status.adminHost || 'Any non-notebook host'],
+				[
+					'CORS Policy',
+					status.corsMode === 'allowlist'
+						? `Allowlist (${status.corsOrigins?.length ?? 0} + custom domains)`
+						: status.corsOrigin,
+				],
+				[
+					'Trust Proxy',
+					status.trustProxy
+						? `Enabled (${status.trustProxyHops ?? 1} hop${(status.trustProxyHops ?? 1) === 1 ? '' : 's'})`
+						: 'Disabled',
+				],
+				['Custom Notebook Domains', String(status.customDomainCount ?? 0)],
 				['Max Body Size', formatBytes(status.maxBodyBytes)],
 				['Web Push (VAPID)', status.vapidConfigured ? `Configured (${status.vapidSubject})` : 'Not initialized'],
 			]),
@@ -244,5 +256,82 @@ export class ServerView {
 		]);
 
 		grid.replaceChildren(runtimeCard, sseCard, dbCard);
+		this.#renderProxyDiagnostics(status);
+	}
+
+	#renderProxyDiagnostics(status: AdminServerStatus): void {
+		const card = document.getElementById('server-proxy-card');
+		if (!card) return;
+		const diag = status.proxyDiagnostics;
+		if (!diag) {
+			card.hidden = true;
+			card.replaceChildren();
+			return;
+		}
+		card.hidden = false;
+
+		const withSource = (val: string, source: string) =>
+			el('span', { className: 'proxy-val-row' }, [
+				el('code', { className: 'mono' }, [val || '-']),
+				el('span', { className: 'badge badge-neutral' }, [source]),
+			]);
+
+		const resolvedList = kvList([
+			['Effective Origin', el('code', { className: 'mono' }, [diag.effectiveOrigin || '-'])],
+			['Effective Host', withSource(diag.effectiveHost, diag.sources.host)],
+			['Effective Protocol', withSource(diag.effectiveProto, diag.sources.proto)],
+			['Effective Client IP', withSource(diag.effectiveClientIp, diag.sources.clientIp)],
+			['Effective Base Path', withSource(diag.effectiveBasepath || '/', diag.sources.prefix)],
+		]);
+
+		const observedHeaderRows: Array<[string, string | Node]> = [
+			['Host', el('code', { className: 'mono break-all' }, [diag.rawHeaders.host ?? '(not sent)'])],
+			[
+				'X-Forwarded-Host',
+				el('code', { className: 'mono break-all' }, [diag.rawHeaders.xForwardedHost ?? '(not sent)']),
+			],
+			[
+				'X-Forwarded-Proto',
+				el('code', { className: 'mono break-all' }, [diag.rawHeaders.xForwardedProto ?? '(not sent)']),
+			],
+			[
+				'X-Forwarded-For',
+				el('code', { className: 'mono break-all' }, [diag.rawHeaders.xForwardedFor ?? '(not sent)']),
+			],
+			[
+				'X-Forwarded-Prefix',
+				el('code', { className: 'mono break-all' }, [diag.rawHeaders.xForwardedPrefix ?? '(not sent)']),
+			],
+			[
+				'Forwarded (RFC 7239)',
+				el('code', { className: 'mono break-all' }, [diag.rawHeaders.forwarded ?? '(not sent)']),
+			],
+			[
+				'X-Real-IP / CF-Connecting-IP',
+				el('code', { className: 'mono break-all' }, [
+					[diag.rawHeaders.xRealIp, diag.rawHeaders.cfConnectingIp].filter(Boolean).join(' / ') || '(not sent)',
+				]),
+			],
+		];
+
+		const children: Array<Node | string> = [
+			el('h2', { id: 'proxy-diag-heading' }, ['Reverse Proxy Diagnostics']),
+			el('p', { className: 'muted' }, [
+				'Live headers and effective origin/IP detected by the server for this admin request.',
+			]),
+		];
+
+		for (const warn of diag.warnings) {
+			children.push(el('div', { className: 'callout callout-warn' }, [warn]));
+		}
+
+		children.push(
+			el('div', { className: 'proxy-diag-grid' }, [
+				el('div', {}, [el('h3', {}, ['Resolved Request Context']), resolvedList]),
+				el('div', {}, [el('h3', {}, ['Observed Proxy Headers']), kvList(observedHeaderRows)]),
+			]),
+		);
+
+		card.replaceChildren(...children);
 	}
 }

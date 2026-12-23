@@ -13,6 +13,7 @@ export type Wiki = {
 	require_device_auth?: number;
 	vault_admin_key?: string | null;
 	reauth_required?: number;
+	custom_domain?: string | null;
 };
 
 export type UpdateKeyEnvelopeResult =
@@ -25,6 +26,7 @@ export type WikiSummary = {
 	reauthRequired: boolean;
 	salt?: string;
 	note?: string;
+	customDomain?: string | null;
 	watcher_pubkey?: string;
 	tidsize: number;
 };
@@ -331,11 +333,17 @@ export interface Datastore {
 	deleteServerConfig(key: string): boolean;
 	getWiki(token: string): Wiki | undefined;
 	getWikiByPrefix(halftoken: string): Wiki | undefined;
+	getWikiByDomain(domain: string): Wiki | undefined;
 	listWikis(): Array<WikiSummary>;
 	listWikisRich(nowMs?: number): Array<WikiAdminSummary>;
 	getWikiAdminDetail(token: string, nowMs?: number): WikiAdminDetail | undefined;
-	createWiki(token: string, note?: string): void;
+	createWiki(token: string, note?: string, customDomain?: string | null): void;
 	updateWikiNote(token: string, note: string | null): boolean;
+	updateWikiDomain(
+		token: string,
+		customDomain: string | null,
+	): { ok: true } | { ok: false; reason: 'not_found' | 'conflict' };
+	listCustomDomains(): string[];
 	updateWikiAuthcode(token: string, authcode?: string | null): void;
 	updateWikiSalt(token: string, salt: string): void;
 	updateWikiWatcherPubKey(token: string, pubkey?: string | null): void;

@@ -158,7 +158,7 @@ for (const spec of FIXTURES) {
 		const ds = new SQLiteDatastore(dbPath);
 		const app = new TiddlyPWASyncApp(ds, ADMIN_SALT, ADMIN_HASH);
 		try {
-			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 14);
+			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 15);
 
 			// Integrity & FK checks must be completely clean
 			assertEquals(ds.query<[string]>('PRAGMA integrity_check'), [['ok']]);
@@ -392,7 +392,7 @@ for (const spec of FIXTURES) {
 		// 4. Re-open upgraded DB to verify migration idempotency
 		const reopened = new SQLiteDatastore(dbPath);
 		try {
-			assertEquals(reopened.query<[number]>('PRAGMA user_version')[0][0], 14);
+			assertEquals(reopened.query<[number]>('PRAGMA user_version')[0][0], 15);
 			assertEquals(reopened.query<[string]>('PRAGMA integrity_check'), [['ok']]);
 			assertEquals(reopened.query('PRAGMA foreign_key_check'), []);
 			assertExists(reopened.getTiddler(TOKEN_A, makeBytes(0x99, 32)));

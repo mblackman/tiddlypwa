@@ -310,6 +310,8 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 
 							<div id="server-telemetry-grid" class="card-grid-3"></div>
 
+							<section id="server-proxy-card" class="card" aria-labelledby="proxy-diag-heading" hidden></section>
+
 							<section class="card" aria-labelledby="ops-heading">
 								<h2 id="ops-heading">Online SQLite Operations</h2>
 								<p
@@ -364,6 +366,14 @@ export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string 
 							<input id="newnote" name="note" type="text" autocomplete="off" maxlength="1024"
 								aria-describedby="newnote-hint"
 								placeholder="e.g. Personal Notes" autofocus>
+						</div>
+						<div class="field">
+							<label for="newdomain">Custom domain (optional)</label>
+							<span id="newdomain-hint"
+								class="field-hint">Serve this notebook at root scope on its own reverse-proxied hostname (e.g. notes.example.com).</span>
+							<input id="newdomain" name="customDomain" type="text" autocomplete="off" maxlength="255"
+								aria-describedby="newdomain-hint"
+								placeholder="e.g. notes.example.com">
 						</div>
 						<div class="field">
 							<label for="create-template">Base template</label>

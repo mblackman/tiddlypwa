@@ -1,5 +1,6 @@
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { buildShareViewerCsp, renderShareViewerPage } from './pages.ts';
+import { resolveClientIpFromHeaders } from './proxy.ts';
 
 export const SHARE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 export const SHARE_IV_BYTES = 12;
@@ -89,6 +90,19 @@ export type ShareRouteContext = {
 	maxActiveSharesPerWiki?: number;
 	rateLimiter?: ShareRateLimiter;
 	trustProxyHeaders?: boolean;
+	trustProxyHops?: number;
+	expectedWikiToken?: string;
+	clientIp?: string;
+};
+
+export type ShareRpcOverrides = {
+	corsHeaders?: (extra?: Record<string, string>) => Record<string, string>;
+};
+
+export type ShareHttpOverrides = {
+	basePath?: string;
+	expectedWikiToken?: string;
+	clientIp?: string;
 };
 
 type RateBucket = {
@@ -197,19 +211,13 @@ export function extractClientIp(
 	req: Request,
 	info?: { remoteAddr?: { hostname?: string } },
 	trustProxyHeaders = false,
+	trustProxyHops = 1,
 ): string {
-	if (trustProxyHeaders) {
-		const forwarded = req.headers.get('x-forwarded-for');
-		if (forwarded) {
-			const first = forwarded.split(',')[0]?.trim();
-			if (first) return first;
-		}
-		const realIp = req.headers.get('x-real-ip')?.trim();
-		if (realIp) return realIp;
+	const resolved = resolveClientIpFromHeaders(req.headers, trustProxyHeaders, info, trustProxyHops);
+	if (resolved.source === 'local' && !info?.remoteAddr?.hostname) {
+		return 'unknown';
 	}
-	const remoteHost = info?.remoteAddr?.hostname;
-	if (remoteHost) return remoteHost;
-	return 'unknown';
+	return resolved.ip;
 }
 
 export function getShareViewerHeaders(): Record<string, string> {
@@ -432,6 +440,9 @@ export function handleShareViewerRequest(
 	if (!isShareActive(meta, nowMs)) {
 		return new Response('Not Found', { status: 404, headers: getShareApiHeaders() });
 	}
+	if (ctx.expectedWikiToken && (meta.token ?? meta.wiki_id) !== ctx.expectedWikiToken) {
+		return new Response('Not Found', { status: 404, headers: getShareApiHeaders() });
+	}
 
 	const html = renderShareViewerPage({
 		shareId: meta.share_id,
@@ -463,7 +474,8 @@ export function handleShareApiRequest(
 
 	const nowMs = getNow(ctx);
 	if (ctx.rateLimiter) {
-		const clientIp = extractClientIp(req, info, Boolean(ctx.trustProxyHeaders));
+		const clientIp = ctx.clientIp ??
+			extractClientIp(req, info, Boolean(ctx.trustProxyHeaders), ctx.trustProxyHops ?? 1);
 		const check = ctx.rateLimiter.check(clientIp, nowMs);
 		if (!check.allowed) {
 			return Response.json(
@@ -478,6 +490,14 @@ export function handleShareApiRequest(
 
 	if (!SHARE_ID_RE.test(shareId)) {
 		return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
+	}
+
+	// Enforce tenant isolation on custom notebook domains BEFORE consuming a view!
+	if (ctx.expectedWikiToken) {
+		const meta = ctx.db.getShareMeta(shareId, nowMs);
+		if (!isShareActive(meta, nowMs) || (meta.token ?? meta.wiki_id) !== ctx.expectedWikiToken) {
+			return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
+		}
 	}
 
 	const consumeFn = ctx.db.fetchAndConsumeShare ?? ctx.db.consumeShareView;
@@ -536,20 +556,31 @@ export function createShareRouteHandlers(ctx: ShareRouteContext) {
 
 	return {
 		rateLimiter: resolvedCtx.rateLimiter!,
-		handleRpc(op: string, token: string, data: Record<string, unknown>): Response | null {
-			if (op === 'share_create') return handleShareCreate(resolvedCtx, token, data);
-			if (op === 'share_list') return handleShareList(resolvedCtx, token);
-			if (op === 'share_revoke') return handleShareRevoke(resolvedCtx, token, data);
+		handleRpc(
+			op: string,
+			token: string,
+			data: Record<string, unknown>,
+			overrides?: ShareRpcOverrides,
+		): Response | null {
+			const callCtx = overrides?.corsHeaders ? { ...resolvedCtx, corsHeaders: overrides.corsHeaders } : resolvedCtx;
+			if (op === 'share_create') return handleShareCreate(callCtx, token, data);
+			if (op === 'share_list') return handleShareList(callCtx, token);
+			if (op === 'share_revoke') return handleShareRevoke(callCtx, token, data);
 			return null;
 		},
-		handleHttp(req: Request, info?: { remoteAddr?: { hostname?: string } }): Response | null {
+		handleHttp(
+			req: Request,
+			info?: { remoteAddr?: { hostname?: string } },
+			overrides?: ShareHttpOverrides,
+		): Response | null {
+			const callCtx = overrides ? { ...resolvedCtx, ...overrides } : resolvedCtx;
 			const viewerMatch = viewerPat.exec(req.url);
 			if (viewerMatch?.pathname.groups.shareId) {
-				return handleShareViewerRequest(resolvedCtx, req, viewerMatch.pathname.groups.shareId);
+				return handleShareViewerRequest(callCtx, req, viewerMatch.pathname.groups.shareId);
 			}
 			const apiMatch = apiPat.exec(req.url);
 			if (apiMatch?.pathname.groups.shareId) {
-				return handleShareApiRequest(resolvedCtx, req, apiMatch.pathname.groups.shareId, info);
+				return handleShareApiRequest(callCtx, req, apiMatch.pathname.groups.shareId, info);
 			}
 			return null;
 		},

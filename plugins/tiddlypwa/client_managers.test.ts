@@ -1065,3 +1065,46 @@ Deno.test('push-watcher-client.ts (QA-13): event: connected triggers catch-up pu
 		(globalThis as any).clearTimeout = origClearTimeout;
 	}
 });
+
+Deno.test('Root-scope & long-prefix pairing: startInWikiSelfPairing prefers server.token halftoken over pathname segments', async () => {
+	const wikiToken = 'real_halftoken_prefix_1234567890_second_half_xyz';
+	const expectedHalftoken = wikiToken.slice(0, Math.floor(wikiToken.length / 2));
+	const capturedBodies: Array<Record<string, unknown>> = [];
+
+	const { wiki } = createSimpleTw();
+	const host: any = {
+		wiki,
+		db: {},
+		getPrimarySyncServer: () =>
+			Promise.resolve({
+				url: 'https://notes.example.com/tid.dly',
+				token: wikiToken,
+				lastSync: new Date(0),
+			}),
+		getScopePath: () => '/',
+	};
+
+	const origLocation = (globalThis as any).location;
+	const origFetch = globalThis.fetch;
+	(globalThis as any).location = {
+		origin: 'https://notes.example.com',
+		// Contains a >=21-char prefix segment that must NOT override the authoritative token halftoken
+		pathname: '/very_long_reverse_proxy_subpath_prefix/app.html',
+		href: 'https://notes.example.com/very_long_reverse_proxy_subpath_prefix/app.html',
+	};
+	globalThis.fetch = ((_url: any, init?: RequestInit) => {
+		const body = JSON.parse(String(init?.body || '{}'));
+		capturedBodies.push(body);
+		return Promise.resolve(new Response(JSON.stringify({ error: 'EABORTTEST' }), { status: 400 }));
+	}) as typeof fetch;
+
+	try {
+		await startInWikiSelfPairing(host);
+		assertEquals(capturedBodies.length, 1);
+		assertEquals(capturedBodies[0].op, 'pairing_request_create');
+		assertEquals(capturedBodies[0].halftoken, expectedHalftoken);
+	} finally {
+		(globalThis as any).location = origLocation;
+		globalThis.fetch = origFetch;
+	}
+});

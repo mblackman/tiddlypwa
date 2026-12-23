@@ -136,6 +136,7 @@ export class SQLiteDatastore implements Datastore {
 	#getConfigStmt: StatementSync;
 	#wikiStmt: StatementSync;
 	#wikiPrefixStmt: StatementSync;
+	#wikiDomainStmt: StatementSync;
 	#wikiSeqStmt: StatementSync;
 	#changedSinceSeqStmt: StatementSync;
 	#liveThashesStmt: StatementSync;
@@ -161,13 +162,19 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required, custom_domain FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required, custom_domain
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
+			LIMIT 1
+		`);
+		this.#wikiDomainStmt = this.#prep(sql`
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required, custom_domain
+			FROM wikis
+			WHERE custom_domain = :domain
 			LIMIT 1
 		`);
 		this.#wikiSeqStmt = this.#prep(sql`
@@ -836,6 +843,24 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		const verAfterV14 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV14 < 15) {
+			const wikiCols = this.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
+			const addCustomDomainSql = wikiCols.includes('custom_domain')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN custom_domain TEXT;';
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				${addCustomDomainSql}
+				CREATE UNIQUE INDEX IF NOT EXISTS idx_wikis_custom_domain
+					ON wikis (custom_domain) WHERE custom_domain IS NOT NULL;
+				PRAGMA user_version = 15;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -867,6 +892,13 @@ export class SQLiteDatastore implements Datastore {
 		return row ? { ...row } : undefined;
 	}
 
+	getWikiByDomain(domain: string): Wiki | undefined {
+		const normalized = domain.trim().toLowerCase();
+		if (!normalized) return undefined;
+		const row = this.#wikiDomainStmt.get({ domain: normalized }) as Wiki | undefined;
+		return row ? { ...row } : undefined;
+	}
+
 	listWikis(): Array<WikiSummary> {
 		return this.queryEntries<
 			{
@@ -875,19 +907,25 @@ export class SQLiteDatastore implements Datastore {
 				reauthRequired: number;
 				salt?: string;
 				note?: string;
+				custom_domain?: string | null;
 				watcher_pubkey?: string;
 				tidsize: number;
 			}
 		>(sql`
-			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, (reauth_required != 0) AS reauthRequired, salt, note, watcher_pubkey, (
+			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, (reauth_required != 0) AS reauthRequired, salt, note, custom_domain, watcher_pubkey, (
 				SELECT sum(length(thash) + COALESCE(length(iv), 0) + COALESCE(length(ct), 0) + COALESCE(length(sbiv), 0) + COALESCE(length(sbct), 0))
 				FROM tiddlers
 				WHERE tiddlers.token = wikis.token
 			) AS tidsize FROM wikis
 		`).map((r) => ({
-			...r,
+			token: r.token,
 			hasAuthcode: Boolean(r.hasAuthcode),
 			reauthRequired: Boolean(r.reauthRequired),
+			salt: r.salt,
+			note: r.note,
+			customDomain: r.custom_domain ?? null,
+			watcher_pubkey: r.watcher_pubkey,
+			tidsize: r.tidsize,
 		}));
 	}
 
@@ -903,6 +941,7 @@ export class SQLiteDatastore implements Datastore {
 			reauthRequired: number;
 			salt?: string | null;
 			note?: string | null;
+			custom_domain?: string | null;
 			watcher_pubkey?: string | null;
 			key_envelope?: string | null;
 			key_envelope_version: number;
@@ -937,6 +976,7 @@ export class SQLiteDatastore implements Datastore {
 					(w.reauth_required != 0) AS reauthRequired,
 					w.salt,
 					w.note,
+					w.custom_domain,
 					w.watcher_pubkey,
 					w.key_envelope,
 					COALESCE(w.key_envelope_version, 0) AS key_envelope_version,
@@ -994,6 +1034,7 @@ export class SQLiteDatastore implements Datastore {
 				reauthRequired: Boolean(r.reauthRequired),
 				salt: r.salt ?? undefined,
 				note: r.note ?? undefined,
+				customDomain: r.custom_domain ?? null,
 				watcher_pubkey: r.watcher_pubkey ?? undefined,
 				tidsize: Number(r.tidsize ?? 0),
 				encryptionVersion: envMeta.encryptionVersion,
@@ -1091,13 +1132,47 @@ export class SQLiteDatastore implements Datastore {
 		};
 	}
 
-	createWiki(token: string, note?: string) {
+	createWiki(token: string, note?: string, customDomain?: string | null) {
+		const normalizedDomain = customDomain?.trim().toLowerCase() || null;
+		if (normalizedDomain !== null) {
+			this.query(
+				sql`INSERT INTO wikis (token, note, custom_domain) VALUES (:token, :note, :customDomain)`,
+				{ token, note, customDomain: normalizedDomain },
+			);
+			return;
+		}
 		this.query(sql`INSERT INTO wikis (token, note) VALUES (:token, :note)`, { token, note });
 	}
 
 	updateWikiNote(token: string, note: string | null): boolean {
 		this.query(sql`UPDATE wikis SET note = :note WHERE token = :token`, { token, note });
 		return this.#changes > 0;
+	}
+
+	updateWikiDomain(
+		token: string,
+		customDomain: string | null,
+	): { ok: true } | { ok: false; reason: 'not_found' | 'conflict' } {
+		const normalizedDomain = customDomain?.trim().toLowerCase() || null;
+		try {
+			this.query(sql`UPDATE wikis SET custom_domain = :customDomain WHERE token = :token`, {
+				token,
+				customDomain: normalizedDomain,
+			});
+			return this.#changes > 0 ? { ok: true } : { ok: false, reason: 'not_found' };
+		} catch (e) {
+			const msg = String((e as Error)?.message || e);
+			if (/UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(msg)) {
+				return { ok: false, reason: 'conflict' };
+			}
+			throw e;
+		}
+	}
+
+	listCustomDomains(): string[] {
+		return this.query<[string]>(
+			sql`SELECT custom_domain FROM wikis WHERE custom_domain IS NOT NULL ORDER BY custom_domain ASC`,
+		).map((r) => r[0]);
 	}
 
 	updateWikiAuthcode(token: string, authcode?: string | null) {
