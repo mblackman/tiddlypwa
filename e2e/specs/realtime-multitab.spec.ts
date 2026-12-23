@@ -295,11 +295,20 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 			expect(okResponse?.headers['cache-control']).toContain('no-cache');
 			expect(okResponse?.headers['x-accel-buffering']).toBe('no');
 
-			// 4. Open a direct audit stream with the same header-only credentials to inspect raw SSE frames
+			// 4. Open a direct audit stream with fresh header-only PoP credentials to inspect raw SSE frames
 			const latestReq = sseRequests[sseRequests.length - 1];
+			const signedDeviceHeaders = await pageA.evaluate(async () => {
+				return await window.$tw.syncadaptor.buildSignedDeviceHeaders({
+					method: 'GET',
+					url: '/api/events',
+					op: 'sse',
+					bodyStr: '',
+				});
+			});
 			const auditHeaders: Record<string, string> = {
 				accept: 'text/event-stream',
 				'x-client-id': 'e2e-zk-audit-observer',
+				...signedDeviceHeaders,
 			};
 			if (latestReq.headers['x-tiddlypwa-token']) {
 				auditHeaders['x-tiddlypwa-token'] = latestReq.headers['x-tiddlypwa-token'];
@@ -309,12 +318,6 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 			}
 			if (latestReq.headers['x-tiddlypwa-authcode']) {
 				auditHeaders['x-tiddlypwa-authcode'] = latestReq.headers['x-tiddlypwa-authcode'];
-			}
-			if (latestReq.headers['x-tiddlypwa-device-id']) {
-				auditHeaders['x-tiddlypwa-device-id'] = latestReq.headers['x-tiddlypwa-device-id'];
-			}
-			if (latestReq.headers['x-tiddlypwa-device-secret']) {
-				auditHeaders['x-tiddlypwa-device-secret'] = latestReq.headers['x-tiddlypwa-device-secret'];
 			}
 
 			const directResp = await fetch(`${server.baseUrl}/api/events`, {

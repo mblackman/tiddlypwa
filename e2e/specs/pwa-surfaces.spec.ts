@@ -55,7 +55,8 @@ test.describe('PWA surfaces & auth flows', () => {
 		await submitBtn.click();
 		await expect(page.locator('.tiddlypwa-form-error')).toContainText('Passwords do not match');
 
-		// Matching passphrase unlocks fresh wiki with real Argon2id + AES-GCM + IndexedDB
+		// Matching passphrase unlocks fresh wiki (explicitly untrusted to test reload prompt below)
+		await page.locator('#tiddlypwa-remember').uncheck();
 		await confirmInput.fill(passphrase);
 		await submitBtn.click();
 		await waitForWikiReady(page);
@@ -106,17 +107,17 @@ test.describe('PWA surfaces & auth flows', () => {
 		});
 		await waitForSyncIdle(page);
 
-		// Enable "Remember it" via ControlPanel -> Storage and Sync -> Security & Lock
+		// Enable "Trust this device" via ControlPanel -> Storage and Sync -> Security & Lock
 		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
 		const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
 		await cpFrame.getByTestId('security-advanced-details').locator('> summary').click();
-		const rememberBtn = cpFrame.getByRole('button', { name: 'Remember it', exact: true });
+		const rememberBtn = cpFrame.getByRole('button', { name: 'Trust this device', exact: true });
 		await expect(rememberBtn).toBeVisible();
 
 		page.once('dialog', (dialog) => dialog.accept());
 		await rememberBtn.click();
 
-		const forgetBtn = cpFrame.getByRole('button', { name: 'Forget it', exact: true });
+		const forgetBtn = cpFrame.getByRole('button', { name: 'Forget this device', exact: true });
 		await expect(forgetBtn).toBeVisible();
 		const idbRemembered = await getIndexedDbStats(page);
 		expect(idbRemembered.hasSession).toBe(true);
@@ -129,15 +130,15 @@ test.describe('PWA surfaces & auth flows', () => {
 			'Available immediately on remembered reload.',
 		);
 
-		// Forget password -> clears session store so next reload prompts again
+		// Forget device -> clears session store so next reload prompts again
 		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
-		await expect(cpFrame.getByRole('button', { name: 'Forget it', exact: true })).toBeVisible();
-		await cpFrame.getByRole('button', { name: 'Forget it', exact: true }).click();
+		await expect(cpFrame.getByRole('button', { name: 'Forget this device', exact: true })).toBeVisible();
+		await cpFrame.getByRole('button', { name: 'Forget this device', exact: true }).click();
 		const advDetailsAfterForget = cpFrame.getByTestId('security-advanced-details');
 		if (!(await advDetailsAfterForget.evaluate((el) => (el as HTMLDetailsElement).open))) {
 			await advDetailsAfterForget.locator('> summary').click();
 		}
-		await expect(cpFrame.getByRole('button', { name: 'Remember it', exact: true })).toBeVisible();
+		await expect(cpFrame.getByRole('button', { name: 'Trust this device', exact: true })).toBeVisible();
 
 		await expect.poll(async () => (await getIndexedDbStats(page)).hasSession).toBe(false);
 
@@ -172,13 +173,12 @@ test.describe('PWA surfaces & auth flows', () => {
 		}
 	});
 
-	test('QR pairing flow pairs Device B with passphrase and Device C with instant-unlock key', async ({ browser, server }) => {
+	test('E2EE ECDH QR pairing flow pairs and unlocks Device B without exposing raw keys in URL', async ({ browser, server }) => {
 		const wiki = await server.createWiki('qr-pairing');
 		const passphrase = 'qr-pairing-master-passphrase-2026!';
 
 		const ctxA = await browser.newContext();
 		const ctxB = await browser.newContext();
-		const ctxC = await browser.newContext();
 		try {
 			const pageA = await ctxA.newPage();
 			await unlockFreshWiki(pageA, wiki, passphrase);
@@ -187,68 +187,41 @@ test.describe('PWA surfaces & auth flows', () => {
 
 			await putTiddler(pageA, {
 				title: 'PairedFromDeviceA',
-				text: 'Synced via QR pairing flow.',
+				text: 'Synced via E2EE ECDH QR pairing flow.',
 			});
 			await waitForSyncIdle(pageA);
 
-			// Open Devices tab on Device A (contains Pair a New Device)
+			// Open Devices tab on Device A and start an E2EE ECDH pairing session
 			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
 			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
+			await cpA.getByTestId('pair-start-btn').click();
 
-			// Verify QR SVG is rendered inside .tiddlypwa-qr-mat
+			// Verify QR SVG is rendered inside .tiddlypwa-qr-mat and URL uses #pair= (no raw token/key)
 			const qrSvg = cpA.locator('.tiddlypwa-qr-mat svg');
-			await expect(qrSvg).toBeVisible();
+			await expect(qrSvg).toBeVisible({ timeout: 15_000 });
+			const pairUrl = String((await getTiddler(pageA, '$:/temp/TiddlyPWAPairUrl'))?.text ?? '').trim();
+			expect(pairUrl).toContain('#pair=');
+			expect(pairUrl).not.toContain('key=');
+			expect(pairUrl).not.toContain(wiki.token);
 
-			// Expand pairing link disclosure and extract URL
-			const pairDetails = cpA.locator('details', { hasText: 'View or Copy Pairing Link' });
-			await pairDetails.locator('summary').click();
-			const pairUrlEl = pairDetails.locator('.tiddlypwa-code-block');
-			await expect(pairUrlEl).toContainText('#token=');
-
-			const standardPairUrl = (await pairUrlEl.textContent())?.trim() ?? '';
-			const parsedStandard = new URL(standardPairUrl);
-			const standardParams = new URLSearchParams(parsedStandard.hash.slice(1));
-			expect(standardParams.get('token')).toBe(wiki.token);
-			expect(standardParams.get('salt')).toBeTruthy();
-			expect(standardParams.get('key')).toBeNull();
-
-			// Open standard pairing URL on Device B -> paired notice, readonly token prefilled
+			// Open E2EE pairing URL on Device B -> Device B claims session and Device A shows approval + 6-digit SAS
 			const pageB = await ctxB.newPage();
-			await pageB.goto(standardPairUrl, { waitUntil: 'domcontentloaded' });
+			await pageB.goto(pairUrl, { waitUntil: 'domcontentloaded' });
 
-			await expect(pageB.locator('.tiddlypwa-paired-notice')).toContainText('Device Paired');
-			const tokenInputB = pageB.locator('#tiddlypwa-sync-token');
-			await expect(tokenInputB).toHaveValue(wiki.token);
-			expect(await tokenInputB.evaluate((el) => (el as HTMLInputElement).readOnly)).toBe(true);
+			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 20_000 });
+			const sasCode = ((await cpA.getByTestId('pair-sas-code').textContent()) ?? '').trim();
+			expect(sasCode).toMatch(/^\d{3}-\d{3}$/);
 
-			// Unlock Device B with Device A's passphrase and verify synced content arrives
-			await unlockPrompt(pageB, passphrase);
+			// Approve & Unlock on Device A -> Device B unwraps DEK without typing passphrase and syncs content
+			await cpA.getByTestId('pair-approve-unlock-btn').click();
+			await waitForWikiReady(pageB, { timeout: 30_000 });
+			await expect(pageB.locator('#tiddlypwa-password')).toHaveCount(0);
 			await waitForSyncIdle(pageB);
 			await expect
-				.poll(async () => (await getTiddler(pageB, 'PairedFromDeviceA'))?.text)
-				.toBe('Synced via QR pairing flow.');
-
-			// Now enable Instant-Unlock Key on Device A and pair Device C without typing passphrase
-			const includeKeyCheckbox = cpA.locator('label', {
-				hasText: 'Include Instant-Unlock Key in QR Code',
-			}).locator('input[type="checkbox"]');
-			await includeKeyCheckbox.check();
-			await expect(pairUrlEl).toContainText('key=');
-
-			const instantPairUrl = (await pairUrlEl.textContent())?.trim() ?? '';
-			const instantParams = new URLSearchParams(new URL(instantPairUrl).hash.slice(1));
-			expect(instantParams.get('key')).toBeTruthy();
-
-			const pageC = await ctxC.newPage();
-			await pageC.goto(instantPairUrl, { waitUntil: 'domcontentloaded' });
-			await waitForWikiReady(pageC);
-			await expect(pageC.locator('#tiddlypwa-password')).toHaveCount(0);
-			await waitForSyncIdle(pageC);
-			await expect
-				.poll(async () => (await getTiddler(pageC, 'PairedFromDeviceA'))?.text)
-				.toBe('Synced via QR pairing flow.');
+				.poll(async () => (await getTiddler(pageB, 'PairedFromDeviceA'))?.text, { timeout: 20_000 })
+				.toBe('Synced via E2EE ECDH QR pairing flow.');
 		} finally {
-			await Promise.all([ctxA.close(), ctxB.close(), ctxC.close()]);
+			await Promise.all([ctxA.close(), ctxB.close()]);
 		}
 	});
 
@@ -256,18 +229,9 @@ test.describe('PWA surfaces & auth flows', () => {
 		const wiki = await server.createWiki('share-target');
 		const passphrase = 'share-target-passphrase-123!';
 
-		await unlockFreshWiki(page, wiki, passphrase);
+		await unlockFreshWiki(page, wiki, passphrase, { remember: true });
 		await waitForServiceWorkerControlled(page);
 		await waitForSyncIdle(page);
-
-		// Remember session so subsequent share-target navigations auto-unlock before share-target startup
-		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
-		const cpShare = page.locator('[data-tiddler-title="$:/ControlPanel"]');
-		await cpShare.getByTestId('security-advanced-details').locator('> summary').click();
-		page.once('dialog', (dialog) => dialog.accept());
-		await cpShare
-			.getByRole('button', { name: 'Remember it', exact: true })
-			.click();
 		await expect.poll(async () => (await getIndexedDbStats(page)).hasSession).toBe(true);
 
 		const shareQuery =
@@ -492,7 +456,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		await expect(page.locator('.tc-modal-wrapper .tc-modal')).toBeVisible({ timeout: 3_000 });
 	});
 
-	test('pairing URL hash secrets (token/salt/key) stay scrubbed after boot-gate releases story', async ({ browser, server }) => {
+	test('pairing URL hash secrets (#pair=) stay scrubbed after boot-gate starts pairing', async ({ browser, server }) => {
 		const wiki = await server.createWiki('pairing-hash-scrub-bug');
 		const passphrase = 'pairing-hash-scrub-passphrase-11!';
 
@@ -505,15 +469,14 @@ test.describe('PWA surfaces & auth flows', () => {
 
 			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
 			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
-			const pairDetails = cpA.locator('details', { hasText: 'View or Copy Pairing Link' });
-			await pairDetails.locator('summary').click();
-			const pairUrlEl = pairDetails.locator('.tiddlypwa-code-block');
-			await expect(pairUrlEl).toContainText('#token=');
-			const pairUrl = (await pairUrlEl.textContent())?.trim() ?? '';
+			await cpA.getByTestId('pair-start-btn').click();
+			await expect(cpA.locator('.tiddlypwa-qr-mat svg')).toBeVisible({ timeout: 15_000 });
+			const pairUrl = String((await getTiddler(pageA, '$:/temp/TiddlyPWAPairUrl'))?.text ?? '').trim();
+			expect(pairUrl).toContain('#pair=');
 
 			const pageB = await ctxB.newPage();
 			await pageB.goto(pairUrl, { waitUntil: 'domcontentloaded' });
-			await expect(pageB.locator('.tiddlypwa-paired-notice')).toContainText('Device Paired');
+			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 20_000 });
 
 			// Pairing secrets remain scrubbed from window.location.hash
 			expect(await pageB.evaluate(() => window.location.hash)).toBe('');

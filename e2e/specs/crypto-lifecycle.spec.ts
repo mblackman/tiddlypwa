@@ -101,10 +101,10 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		await openControlPanelSecurityTab(page);
 		const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
 
-		// Verify Advanced section keeps "Remember it" available while hiding v1-only salt/format fields
+		// Verify Advanced section keeps "Trust this device" available while hiding v1-only salt/format fields
 		const advancedDetails = cpFrame.getByTestId('security-advanced-details');
 		await advancedDetails.locator('> summary').click();
-		await expect(cpFrame.getByRole('button', { name: 'Remember it' })).toBeVisible();
+		await expect(cpFrame.getByRole('button', { name: 'Trust this device' })).toBeVisible();
 		await expect(cpFrame.getByTestId('crypto-v1-details')).toHaveCount(0);
 		await expect(cpFrame.getByTestId('crypto-encryption-version')).toHaveCount(0);
 

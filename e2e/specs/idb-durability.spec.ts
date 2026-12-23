@@ -9,6 +9,7 @@ import {
 	startTestServer,
 	test,
 	unlockFreshWiki,
+	unlockPrompt,
 	verifyTiddlerCommittedInIdb,
 	waitForAppCached,
 	waitForLocalWriteCommitted,
@@ -81,6 +82,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			expect(idb.exists).toBe(true);
 			expect(idb.stores.map((s) => s.name).sort()).toEqual([
 				'blobs',
+				'device',
 				'metadata',
 				'session',
 				'syncserver',
@@ -166,6 +168,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			expect(idbAfter.hasSession).toBe(true);
 			expect(idbAfter.stores.map((s) => s.name).sort()).toEqual([
 				'blobs',
+				'device',
 				'metadata',
 				'session',
 				'syncserver',
@@ -215,24 +218,30 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			});
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
-			// Sub-case B: Open sibling Tab B on the same wiki, then trigger dropDb() from Tab A
+			// Sub-case B: Open sibling Tab B on the same wiki, then trigger dropDb() from Tab A.
+			// dropDb() deletes the full IndexedDB (including the ECDSA P-256 device identity), so
+			// verify reload completes without blocking on Tab B, then re-enroll via pairing ticket.
 			const tabB = await session.context.newPage();
 			diagnostics.attachPage(tabB);
 			await unlockFreshWiki(tabB, wiki, PASSPHRASE);
 			await waitForWikiReady(tabB);
 
 			session.page.once('dialog', (dialog) => dialog.accept());
-			await reloadAndWait(
-				session.page,
-				() =>
-					session.page.evaluate(() => {
-						window.$tw.syncadaptor.dropDb();
-					}),
-				{
-					passphrase: PASSPHRASE,
-					unlockOptions: { token: wiki.token },
-				},
+			await Promise.all([
+				session.page.waitForEvent('load', { timeout: 20_000 }),
+				session.page.evaluate(() => {
+					window.$tw.syncadaptor.dropDb();
+				}),
+			]);
+			await expect(session.page.locator('#tiddlypwa-password')).toBeVisible({ timeout: 20_000 });
+
+			const rejoinTicket = await wiki.mintPairingTicket();
+			await session.page.goto('about:blank');
+			await session.page.goto(
+				`${wiki.url}#token=${encodeURIComponent(wiki.token)}&ticket=${encodeURIComponent(rejoinTicket)}`,
+				{ waitUntil: 'domcontentloaded' },
 			);
+			await unlockPrompt(session.page, PASSPHRASE, { token: wiki.token });
 
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 			expect((await getTiddler(session.page, 'DropDbSurvivor'))?.text).toBe(
@@ -243,6 +252,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			expect(idbAfterReset.exists).toBe(true);
 			expect(idbAfterReset.stores.map((s) => s.name).sort()).toEqual([
 				'blobs',
+				'device',
 				'metadata',
 				'session',
 				'syncserver',

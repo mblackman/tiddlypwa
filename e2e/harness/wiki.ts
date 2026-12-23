@@ -118,14 +118,13 @@ export async function unlockPrompt(
 		await saltInput.fill(options.salt);
 	}
 
-	if (options.remember !== undefined) {
-		const rememberBox = page.locator('#tiddlypwa-remember');
-		if (await rememberBox.isVisible()) {
-			if (options.remember) {
-				await rememberBox.check();
-			} else {
-				await rememberBox.uncheck();
-			}
+	const shouldRemember = options.remember ?? false;
+	const rememberBox = page.locator('#tiddlypwa-remember');
+	if (await rememberBox.isVisible()) {
+		if (shouldRemember) {
+			await rememberBox.check();
+		} else {
+			await rememberBox.uncheck();
 		}
 	}
 

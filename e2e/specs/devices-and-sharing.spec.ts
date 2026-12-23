@@ -54,8 +54,8 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			expect(await waitForSyncIdle(pageB)).toBe('synced');
 
 			// Both devices auto-registered during initial sync/SSE without manual enrollment calls
-			const deviceIdA = await pageA.evaluate(() => window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId);
-			const deviceIdB = await pageB.evaluate(() => window.$tw.syncadaptor.ensureLocalDeviceIdentity().deviceId);
+			const deviceIdA = await pageA.evaluate(async () => (await window.$tw.syncadaptor.ensureLocalDeviceIdentity()).deviceId);
+			const deviceIdB = await pageB.evaluate(async () => (await window.$tw.syncadaptor.ensureLocalDeviceIdentity()).deviceId);
 			expect(deviceIdA).toBeTruthy();
 			expect(deviceIdB).toBeTruthy();
 			expect(deviceIdA).not.toBe(deviceIdB);
