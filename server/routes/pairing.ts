@@ -7,6 +7,7 @@ import {
 } from '../device_proof.ts';
 import {
 	DEVICE_ID_RE,
+	getClientIp,
 	parseDeviceEncryptedMeta,
 	requireVaultAdminStepUp,
 	requireWikiAndDeviceAuth,
@@ -25,10 +26,12 @@ const PAIRING_IP_WINDOW_MS = 60_000;
 const PAIRING_IP_MAX_REQS = 25;
 const ipRateBuckets = new Map<string, number[]>();
 
-function checkPairingIpRateLimit(headers?: Headers): boolean {
-	const rawIp = headers?.get('x-forwarded-for')?.split(',').pop()?.trim() ||
-		headers?.get('x-real-ip')?.trim() ||
-		'local';
+function checkPairingIpRateLimit(
+	ctx: ServerContext,
+	headers?: Headers,
+	info?: Deno.ServeHandlerInfo,
+): boolean {
+	const rawIp = getClientIp(headers, ctx.trustProxy, info);
 	const now = Date.now();
 	const cutoff = now - PAIRING_IP_WINDOW_MS;
 	let list = ipRateBuckets.get(rawIp);
@@ -131,8 +134,9 @@ export async function handlePairingRequestCreate(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
+	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	if (!checkPairingIpRateLimit(headers)) {
+	if (!checkPairingIpRateLimit(ctx, headers, info)) {
 		return Response.json(
 			{ error: 'ERATELIMIT' },
 			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
@@ -197,8 +201,9 @@ export async function handlePairingClaim(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
+	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	if (!checkPairingIpRateLimit(headers)) {
+	if (!checkPairingIpRateLimit(ctx, headers, info)) {
 		return Response.json(
 			{ error: 'ERATELIMIT' },
 			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
@@ -389,8 +394,9 @@ export async function handlePairingComplete(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
+	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	if (!checkPairingIpRateLimit(headers)) {
+	if (!checkPairingIpRateLimit(ctx, headers, info)) {
 		return Response.json(
 			{ error: 'ERATELIMIT' },
 			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },

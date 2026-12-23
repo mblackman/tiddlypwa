@@ -69,6 +69,26 @@ export interface ServerContext {
 	adminPasswordCorrect(atoken: string): Promise<boolean>;
 }
 
+export function getClientIp(
+	headers: Headers | undefined,
+	trustProxy: boolean,
+	info?: Deno.ServeHandlerInfo,
+): string {
+	if (trustProxy && headers) {
+		const xff = headers.get('x-forwarded-for');
+		if (xff) {
+			const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+			if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
+		}
+		const xRealIp = headers.get('x-real-ip')?.trim();
+		if (xRealIp) return xRealIp.slice(0, 64);
+		const cf = headers.get('cf-connecting-ip')?.trim();
+		if (cf) return cf.slice(0, 64);
+	}
+	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
+	return (remote?.hostname || 'local').slice(0, 64);
+}
+
 export function normalizeBasepath(raw: string): string {
 	let bp = raw.trim();
 	while (bp.endsWith('/')) bp = bp.slice(0, -1);
@@ -445,7 +465,7 @@ export function requireVaultAdminStepUp(
 			};
 		}
 		ctx.db.bindWikiVaultAdminKeyIfUnset(wiki.token, data.vaultAdminKey);
-		adminKey = ctx.db.getWiki(wiki.token)?.vault_admin_key || data.vaultAdminKey;
+		adminKey = ctx.db.getWiki(wiki.token)?.vault_admin_key || null;
 	}
 	if (!adminKey || !verifyVaultAdminProof(stepUpHeader, adminKey, proofClaims)) {
 		return {

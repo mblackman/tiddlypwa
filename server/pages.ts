@@ -1056,6 +1056,7 @@ export function renderShareViewerPage(options: ShareViewerPageOptions): string {
 				<meta name="color-scheme" content="light dark">
 				<meta name="referrer" content="no-referrer">
 				<meta name="robots" content="noindex, nofollow">
+				<link rel="icon" href="data:,">
 				<title>Shared Encrypted Note - TiddlyPWA</title>
 				<style>
 					* { box-sizing: border-box; }

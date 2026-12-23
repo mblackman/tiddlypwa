@@ -152,6 +152,13 @@ export type AdminPasskeyRow = {
 	last_used_at: number;
 };
 
+export type LegacyWikiPluginsRow = {
+	plugins_br: Uint8Array;
+	count: number;
+	rawsize: number;
+	updated_at: number;
+};
+
 export interface Datastore {
 	transaction(f: () => void): void;
 	getServerConfig(key: string): string | undefined;
@@ -276,4 +283,6 @@ export interface Datastore {
 	updateAdminPasskeyUsage(credId: string, signCount: number, lastUsedAt: number): boolean;
 	deleteAdminPasskey(credId: string): boolean;
 	countAdminPasskeys(): number;
+	getLegacyWikiPlugins(token: string): LegacyWikiPluginsRow | undefined;
+	deleteLegacyWikiPlugins(token: string): boolean;
 }

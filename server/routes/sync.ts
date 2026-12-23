@@ -1,3 +1,4 @@
+import { brotliDecompressSync } from 'node:zlib';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Tiddler } from '../data.d.ts';
@@ -11,6 +12,7 @@ import {
 	requireVaultAdminStepUp,
 	requireWikiAndDeviceAuth,
 	type ServerContext,
+	utfdec,
 	validateKeyEnvelopeV2,
 } from './context.ts';
 
@@ -238,7 +240,7 @@ export async function handleSyncPush(
 	return Response.json(
 		{ committed, conflicts, headSeq },
 		{
-			headers: ctx.corsHeaders({ 'x-server-time': new Date().toISOString() }),
+			headers: ctx.corsHeaders({ 'x-server-time': String(Date.now()) }),
 			status: 200,
 		},
 	);
@@ -407,7 +409,7 @@ export async function handleSyncPull(
 	}
 
 	return Response.json(payload, {
-		headers: ctx.corsHeaders({ 'x-server-time': new Date().toISOString() }),
+		headers: ctx.corsHeaders({ 'x-server-time': String(Date.now()) }),
 		status: 200,
 	});
 }
@@ -533,4 +535,41 @@ export async function handleUpdateKeyEnvelope(
 		{ ok: true, keyEnvelopeVersion: res.version },
 		{ headers: ctx.corsHeaders(), status: 200 },
 	);
+}
+
+export async function handleGetLegacyPlugins(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	const row = ctx.db.getLegacyWikiPlugins(auth.token);
+	if (!row) {
+		return Response.json({ plugins: [], count: 0 }, { headers: ctx.corsHeaders(), status: 200 });
+	}
+	try {
+		const rawJson = utfdec.decode(brotliDecompressSync(row.plugins_br));
+		const parsed = JSON.parse(rawJson);
+		if (!Array.isArray(parsed)) {
+			return Response.json({ error: 'EINTERNAL' }, { headers: ctx.corsHeaders(), status: 500 });
+		}
+		const plugins = parsed.filter(
+			(item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item),
+		);
+		return Response.json({ plugins, count: plugins.length }, { headers: ctx.corsHeaders(), status: 200 });
+	} catch (_e) {
+		return Response.json({ error: 'EINTERNAL' }, { headers: ctx.corsHeaders(), status: 500 });
+	}
+}
+
+export async function handleClearLegacyPlugins(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	const cleared = ctx.db.deleteLegacyWikiPlugins(auth.token);
+	return Response.json({ ok: true, cleared }, { headers: ctx.corsHeaders(), status: 200 });
 }

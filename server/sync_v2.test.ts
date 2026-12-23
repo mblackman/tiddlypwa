@@ -76,9 +76,11 @@ Deno.test('SQLite v9 -> v10 migration drops retired tables and backfills monoton
 		try {
 			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 12);
 			const remainingLegacy = ds.query<[string]>(
-				`SELECT name FROM sqlite_master WHERE name IN ('files', 'wikifiles', 'wiki_plugins', 'files_cleanup')`,
+				`SELECT name FROM sqlite_master WHERE name IN ('files', 'wikifiles', 'files_cleanup')`,
 			);
 			assertEquals(remainingLegacy.length, 0);
+			const preservedPlugins = ds.getLegacyWikiPlugins('w1');
+			assertEquals(preservedPlugins?.count, 1);
 			assertEquals(ds.getWikiSeqState('w1'), { nextSeq: 3, minRetainedSeq: 0 });
 			assertEquals(ds.getTiddler('w1', new Uint8Array([1]))?.serverSeq, 1);
 			assertEquals(ds.getTiddler('w1', new Uint8Array([2]))?.serverSeq, 2);

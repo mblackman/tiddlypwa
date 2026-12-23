@@ -3,6 +3,7 @@ import {
 	AdminPasskeyRow,
 	ConsumeShareResult,
 	Datastore,
+	LegacyWikiPluginsRow,
 	PairingSessionRow,
 	PendingWatcherPatchRow,
 	PushSubscriptionRow,
@@ -92,10 +93,10 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
@@ -611,7 +612,6 @@ export class SQLiteDatastore implements Datastore {
 			this.execute(sql`
 				BEGIN IMMEDIATE;
 				DROP TRIGGER IF EXISTS files_cleanup;
-				DROP TABLE IF EXISTS wiki_plugins;
 				DROP TABLE IF EXISTS wikifiles;
 				DROP TABLE IF EXISTS files;
 				${addNextSeqSql}
@@ -2007,5 +2007,34 @@ export class SQLiteDatastore implements Datastore {
 
 	countAdminPasskeys(): number {
 		return this.query<[number]>(sql`SELECT COUNT(*) FROM admin_passkeys`)[0]?.[0] ?? 0;
+	}
+
+	#hasWikiPluginsTable(): boolean {
+		const rows = this.query<[string]>(
+			sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wiki_plugins'`,
+		);
+		return rows.length > 0;
+	}
+
+	getLegacyWikiPlugins(token: string): LegacyWikiPluginsRow | undefined {
+		if (!this.#hasWikiPluginsTable()) return undefined;
+		const rows = this.queryEntries<LegacyWikiPluginsRow>(
+			sql`SELECT plugins_br, count, rawsize, updated_at FROM wiki_plugins WHERE token = :token`,
+			{ token },
+		);
+		if (rows.length === 0) return undefined;
+		const row = rows[0];
+		return {
+			plugins_br: row.plugins_br instanceof Uint8Array ? row.plugins_br : new Uint8Array(row.plugins_br),
+			count: row.count,
+			rawsize: row.rawsize,
+			updated_at: row.updated_at,
+		};
+	}
+
+	deleteLegacyWikiPlugins(token: string): boolean {
+		if (!this.#hasWikiPluginsTable()) return false;
+		this.query(sql`DELETE FROM wiki_plugins WHERE token = :token`, { token });
+		return this.#changes > 0;
 	}
 }

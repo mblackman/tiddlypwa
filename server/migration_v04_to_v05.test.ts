@@ -490,11 +490,15 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		]);
 		assertEquals(migratedDb.maxMtime(fx.tokenA), fx.tiddlerTombstone.mtimeMs);
 
-		// Retired files/wikifiles/wiki_plugins tables dropped during v10 migration.
+		// Retired files/wikifiles tables dropped during v10 migration; wiki_plugins preserved for one-time migration.
 		const droppedTables = migratedDb.query<[string]>(
-			`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'wikifiles', 'wiki_plugins')`,
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'wikifiles')`,
 		);
 		assertEquals(droppedTables.length, 0);
+		const preservedPluginsTable = migratedDb.query<[string]>(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wiki_plugins'`,
+		);
+		assertEquals(preservedPluginsTable.length, 1);
 		// Monotonic server_seq backfilled in (mtime, thash) order.
 		assertEquals(migratedDb.getWikiSeqState(fx.tokenA).nextSeq, 3);
 		assertEquals(normal?.serverSeq, 1);

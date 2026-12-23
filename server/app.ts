@@ -27,7 +27,9 @@ import {
 import { getGenericFallbackManifest, handleAppFile, handleHealthz, handleHomePage } from './routes/app_files.ts';
 import { ADMIN_OPS, AdminAuthGuard, handleAdminRpc } from './routes/admin.ts';
 import {
+	handleClearLegacyPlugins,
 	handleGetKeyEnvelope,
+	handleGetLegacyPlugins,
 	handleGetTiddlers,
 	handleSyncPull,
 	handleSyncPush,
@@ -74,12 +76,15 @@ type RpcHandler = (
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers: Headers,
+	info?: Deno.ServeHandlerInfo,
 ) => Response | Promise<Response>;
 
 const RPC_HANDLERS: Record<string, RpcHandler> = {
 	sync_push: (ctx, data, headers) => handleSyncPush(ctx, data, headers),
 	sync_pull: (ctx, data, headers) => handleSyncPull(ctx, data, headers),
 	get_tiddlers: (ctx, data, headers) => handleGetTiddlers(ctx, data, headers),
+	get_legacy_plugins: (ctx, data, headers) => handleGetLegacyPlugins(ctx, data, headers),
+	clear_legacy_plugins: (ctx, data, headers) => handleClearLegacyPlugins(ctx, data, headers),
 	verify_auth: (ctx, data, headers) => handleVerifyAuth(ctx, data, headers),
 	get_key_envelope: (ctx, data, headers) => handleGetKeyEnvelope(ctx, data, headers),
 	update_key_envelope: (ctx, data, headers) => handleUpdateKeyEnvelope(ctx, data, headers),
@@ -97,11 +102,11 @@ const RPC_HANDLERS: Record<string, RpcHandler> = {
 	device_rename: (ctx, data, headers) => handleDeviceRename(ctx, data, headers),
 	device_revoke: (ctx, data, headers) => handleDeviceRevoke(ctx, data, headers),
 	pairing_init: (ctx, data, headers) => handlePairingInit(ctx, data, headers),
-	pairing_request_create: (ctx, data, headers) => handlePairingRequestCreate(ctx, data, headers),
-	pairing_claim: (ctx, data, headers) => handlePairingClaim(ctx, data, headers),
+	pairing_request_create: (ctx, data, headers, info) => handlePairingRequestCreate(ctx, data, headers, info),
+	pairing_claim: (ctx, data, headers, info) => handlePairingClaim(ctx, data, headers, info),
 	pairing_status: (ctx, data, headers) => handlePairingStatus(ctx, data, headers),
 	pairing_approve: (ctx, data, headers) => handlePairingApprove(ctx, data, headers),
-	pairing_complete: (ctx, data, headers) => handlePairingComplete(ctx, data, headers),
+	pairing_complete: (ctx, data, headers, info) => handlePairingComplete(ctx, data, headers, info),
 };
 
 export class TiddlyPWASyncApp implements ServerContext {
@@ -451,7 +456,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		}
 		const handler = RPC_HANDLERS[data.op];
 		if (handler) {
-			return await handler(this, data, req.headers);
+			return await handler(this, data, req.headers, info);
 		}
 		return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 	}
