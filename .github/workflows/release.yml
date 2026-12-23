@@ -21,14 +21,30 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install E2E dependencies
+        run: npm --prefix e2e ci
+
       - name: Check formatting
-        run: deno fmt --check --ignore='**/*.css' plugins server scripts tiddlers
+        run: deno fmt --check --ignore='**/*.css' plugins server scripts src tiddlers
 
       - name: Lint code
         run: deno task lint
 
       - name: Type check
         run: deno task check
+
+      - name: Type check client TypeScript
+        run: deno task check:client
+
+      - name: Type check E2E harness and specs
+        run: deno task check:e2e
 
       - name: Build default app
         run: deno task build:all
@@ -38,6 +54,10 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,31 +77,31 @@ jobs:
       - name: Install E2E dependencies
         run: npm --prefix e2e ci
 
-      - name: Cache Playwright Chromium
+      - name: Cache Playwright ${{ matrix.browser }}
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ hashFiles('e2e/package-lock.json') }}
 
-      - name: Install Playwright Chromium OS dependencies
-        run: npm --prefix e2e exec -- playwright install-deps chromium
+      - name: Install Playwright ${{ matrix.browser }} OS dependencies
+        run: npm --prefix e2e exec -- playwright install-deps ${{ matrix.browser }}
 
-      - name: Install Playwright Chromium browser
+      - name: Install Playwright ${{ matrix.browser }} browser
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npm --prefix e2e exec -- playwright install chromium
+        run: npm --prefix e2e exec -- playwright install ${{ matrix.browser }}
 
       - name: Build default app
         run: deno task build:all
 
-      - name: Run E2E tests
-        run: deno task test:e2e
+      - name: Run E2E tests (${{ matrix.browser }})
+        run: npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=${{ matrix.browser }}
 
-      - name: Upload Playwright failure artifacts
+      - name: Upload Playwright failure artifacts (${{ matrix.browser }})
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-e2e-artifacts
+          name: playwright-e2e-${{ matrix.browser }}
           path: |
             e2e/test-results/
             e2e/playwright-report/

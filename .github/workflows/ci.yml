@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [ trunk ]
+  push:
+    branches: [ trunk ]
+  schedule:
+    # Nightly full 3-browser E2E matrix at 07:00 UTC
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install E2E dependencies
+        run: npm --prefix e2e ci
+
+      - name: Check formatting
+        run: deno fmt --check --ignore='**/*.css' plugins server scripts src tiddlers
+
+      - name: Lint code
+        run: deno task lint
+
+      - name: Type check Deno code
+        run: deno task check
+
+      - name: Type check client TypeScript
+        run: deno task check:client
+
+      - name: Type check E2E harness and specs
+        run: deno task check:e2e
+
+      - name: Build default app
+        run: deno task build:all
+
+      - name: Run unit tests
+        run: deno task test
+
+  e2e-smoke:
+    needs: [unit-and-checks]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install E2E dependencies
+        run: npm --prefix e2e ci
+
+      - name: Cache Playwright ${{ matrix.browser }}
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ hashFiles('e2e/package-lock.json') }}
+
+      - name: Install Playwright ${{ matrix.browser }} OS dependencies
+        run: npm --prefix e2e exec -- playwright install-deps ${{ matrix.browser }}
+
+      - name: Install Playwright ${{ matrix.browser }} browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm --prefix e2e exec -- playwright install ${{ matrix.browser }}
+
+      - name: Build default app
+        run: deno task build:all
+
+      - name: Run @smoke E2E suite (${{ matrix.browser }})
+        run: npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=${{ matrix.browser }} --grep @smoke
+
+      - name: Upload Playwright failure artifacts (${{ matrix.browser }})
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-smoke-${{ matrix.browser }}
+          path: |
+            e2e/test-results/
+            e2e/playwright-report/
+          retention-days: 7
+          if-no-files-found: warn
+
+  e2e-full:
+    needs: [unit-and-checks]
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'full-e2e')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install E2E dependencies
+        run: npm --prefix e2e ci
+
+      - name: Cache Playwright ${{ matrix.browser }}
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ hashFiles('e2e/package-lock.json') }}
+
+      - name: Install Playwright ${{ matrix.browser }} OS dependencies
+        run: npm --prefix e2e exec -- playwright install-deps ${{ matrix.browser }}
+
+      - name: Install Playwright ${{ matrix.browser }} browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm --prefix e2e exec -- playwright install ${{ matrix.browser }}
+
+      - name: Build default app
+        run: deno task build:all
+
+      - name: Run full E2E suite (${{ matrix.browser }})
+        run: npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=${{ matrix.browser }}
+
+      - name: Upload Playwright failure artifacts (${{ matrix.browser }})
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-full-${{ matrix.browser }}
+          path: |
+            e2e/test-results/
+            e2e/playwright-report/
+          retention-days: 7
+          if-no-files-found: warn
