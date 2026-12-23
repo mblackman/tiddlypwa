@@ -7,11 +7,15 @@ import {
 	getTiddler,
 	type ProvisionedWiki,
 	putTiddler,
+	reloadAndWait,
+	startTestServer,
 	test,
 	triggerSync,
 	unlockExistingWiki,
 	unlockFreshWiki,
 	unlockPrompt,
+	waitForAppCached,
+	waitForLocalWriteCommitted,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
 } from '../harness/index.ts';
@@ -82,11 +86,21 @@ async function inspectIndexedDbRecords(page: Page): Promise<{
 	hasPlaintextLeak: boolean;
 }> {
 	return await page.evaluate(async () => {
-		const dbName = `tiddlypwa:${location.pathname}`;
+		const scopePath = new URL('.', location.href).pathname;
+		const dbName = `tiddlypwa:${scopePath}`;
 		const db = await new Promise<IDBDatabase>((resolve, reject) => {
-			const req = indexedDB.open(dbName, 1);
+			let aborted = false;
+			const req = indexedDB.open(dbName);
+			req.onupgradeneeded = () => {
+				aborted = true;
+				try {
+					req.transaction?.abort();
+				} catch {
+					// ignore
+				}
+			};
 			req.onsuccess = () => resolve(req.result);
-			req.onerror = () => reject(req.error);
+			req.onerror = () => reject(aborted ? new Error(`IndexedDB ${dbName} does not exist`) : req.error);
 		});
 		try {
 			const records = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
@@ -358,37 +372,18 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 		}
 	});
 
-	test('handles Service Worker update and reload mid-session without losing unsynced local edits', async ({ browser, server }) => {
+	test('handles Service Worker update and reload mid-session without losing unsynced local edits', async ({ browser }) => {
+		const server = await startTestServer();
 		const wiki = await server.createWiki('sw-update-mid-session');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
 		try {
 			// Verify SW has cached app.html in Cache Storage before triggering an update
-			await deviceB.page.waitForFunction(async () => {
-				const scopePath = new URL('.', location.href).pathname;
-				const cache = await caches.open(`tiddlypwa:v2:${scopePath}`);
-				const keys = await cache.keys();
-				return keys.some((req) => req.url.endsWith('/app.html'));
-			});
+			await waitForAppCached(deviceB.page, wiki.url);
 
-			// Simulate a newly deployed app.html ETag from the server on the SW's background revalidation fetch
-			let revalidationHits = 0;
-			await deviceB.context.route(wiki.url, async (route) => {
-				const reqHeaders = { ...route.request().headers() };
-				delete reqHeaders['if-none-match'];
-				const resp = await route.fetch({ headers: reqHeaders });
-				const headers = { ...resp.headers() };
-				delete headers['content-encoding'];
-				delete headers['content-length'];
-				const origEtag = headers['etag'] || '"initial-etag"';
-				const stripped = origEtag.replace(/^W\//, '').replace(/^"|"$/g, '');
-				headers['etag'] = `"${stripped}-updated-v2"`;
-				revalidationHits++;
-				await route.fulfill({
-					status: 200,
-					headers,
-					body: await resp.body(),
-				});
+			// Deploy a real updated app.html via server default_app restart (works across Chromium, Firefox, and WebKit)
+			await server.deployCustomAppUpdate(deviceB.page, wiki, {
+				appHtmlTransform: (html) => html.replace('</body>', '<!-- e2e-sync-chaos-v2 --></body>'),
 			});
 
 			// Ask the active Service Worker to revalidate the cached app.html via its real message protocol
@@ -402,7 +397,6 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 				hasText: 'has been updated, please',
 			});
 			await expect(refreshBanner).toBeVisible({ timeout: 15_000 });
-			expect(revalidationHits).toBeGreaterThanOrEqual(1);
 
 			const updateAvailable = await deviceB.page.evaluate(() =>
 				window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable')
@@ -417,19 +411,18 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 				title: 'UnsyncedBeforeSwReload',
 				text: 'Authored offline right before clicking the SW update reload button.',
 			});
+			await waitForLocalWriteCommitted(deviceB.page, { flush: true });
 			expect(await waitForSyncIdle(deviceB.page, { allowOffline: true })).toBe('offline');
 			expect((await getSyncStatus(deviceB.page)).unsyncedCount).toBeGreaterThanOrEqual(1);
 
-			await deviceB.context.unroute(wiki.url);
-
 			// Click the real update banner reload button (dispatches tiddlypwa-browser-refresh -> location.reload())
-			await Promise.all([
-				deviceB.page.waitForNavigation({ waitUntil: 'domcontentloaded' }),
-				refreshBanner.getByRole('button', { name: 'reload the page' }).click(),
-			]);
+			await reloadAndWait(
+				deviceB.page,
+				() => refreshBanner.getByRole('button', { name: 'reload the page' }).click(),
+				{ passphrase: PASSPHRASE },
+			);
 
 			// Unlock after SW-served offline reload and verify the unsynced edit survived intact
-			await unlockPrompt(deviceB.page, PASSPHRASE);
 			expect(await waitForServiceWorkerControlled(deviceB.page)).toBe(`${wiki.scopeUrl}sw.js`);
 			expect(await waitForSyncIdle(deviceB.page, { allowOffline: true })).toBe('offline');
 
@@ -451,6 +444,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			);
 		} finally {
 			await closeAll();
+			await server.stop();
 		}
 	});
 });

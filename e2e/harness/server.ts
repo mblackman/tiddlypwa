@@ -1,8 +1,11 @@
 import { ChildProcess, spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { brotliCompressSync } from 'node:zlib';
+import type { Page } from '@playwright/test';
 import { DEFAULT_REPO_ROOT, ensureDefaultAppBuilt } from './build.ts';
 
 // Deterministic Argon2id credentials generated with server/hash-admin-password.ts (argon2ian)
@@ -13,14 +16,20 @@ export const TEST_ADMIN_HASH = '3Baw0uplpPBQDIFmBYTVbsuVYuboLKVUlnf0wP-63PQ';
 export interface ProvisionedWiki {
 	token: string;
 	halftoken: string;
-	/** Base wiki URL without query token, e.g. http://127.0.0.1:<port>/<halftoken>/app.html */
+	/** Base wiki URL without query token, e.g. http://localhost:<port>/<halftoken>/app.html */
 	url: string;
 	/** Wiki URL with ?token=<token> pre-filled for initial unlock */
 	urlWithToken: string;
-	/** Service Worker scope URL, e.g. http://127.0.0.1:<port>/<halftoken>/ */
+	/** Service Worker scope URL, e.g. http://localhost:<port>/<halftoken>/ */
 	scopeUrl: string;
-	/** Sync API endpoint URL, e.g. http://127.0.0.1:<port>/tid.dly */
+	/** Sync API endpoint URL, e.g. http://localhost:<port>/tid.dly */
 	syncEndpointUrl: string;
+	/** Explicit 127.0.0.1 URL for loopback IP regression tests */
+	loopbackIpUrl: string;
+	/** Explicit 127.0.0.1 URL with ?token=<token> */
+	loopbackIpUrlWithToken: string;
+	/** Mints a single-use pairing ticket for enrolling an additional device on this wiki. */
+	mintPairingTicket(): Promise<string>;
 }
 
 export interface TestServerOptions {
@@ -28,15 +37,33 @@ export interface TestServerOptions {
 	adminPassword?: string;
 	adminPasswordSalt?: string;
 	adminPasswordHash?: string;
-	allowCustomAppUpload?: boolean;
+	/**
+	 * When true, interposes a lightweight Node TCP proxy in front of the Deno server
+	 * supporting `setNetworkCut(true/false)` (which breaks even WebKit SW fetches & SSE)
+	 * and HTTP request counting.
+	 */
+	enableFaultProxy?: boolean;
 	schedulerIntervalMs?: number;
 	startupTimeoutMs?: number;
 	ensureBuild?: boolean;
 	env?: Record<string, string>;
 }
 
+export interface WikiListEntry {
+	token: string;
+	note?: string;
+	salt?: string;
+	hasAuthcode?: number;
+}
+
+export interface DeployCustomAppOptions {
+	appHtmlTransform?: (html: string) => string;
+	swJsTransform?: (swJs: string) => string;
+}
+
 export interface TestServer {
 	readonly baseUrl: string;
+	readonly loopbackIpUrl: string;
 	readonly port: number;
 	readonly dbPath: string;
 	readonly tempDir: string;
@@ -46,9 +73,26 @@ export interface TestServer {
 		payload?: Record<string, unknown>,
 	): Promise<{ status: number; body: T }>;
 	createWiki(note?: string): Promise<ProvisionedWiki>;
+	createPairingTicket(token: string): Promise<string>;
 	reauthWiki(token: string): Promise<void>;
 	deleteWiki(token: string): Promise<void>;
-	listWikis(): Promise<Array<{ token: string; note?: string; salt?: string; authcode?: string }>>;
+	listWikis(): Promise<WikiListEntry[]>;
+	/** Cuts or restores all TCP traffic through the fault proxy (requires `enableFaultProxy: true`). */
+	setNetworkCut(cut: boolean): void;
+	/** Total HTTP request lines observed by the fault proxy. */
+	getRequestCount(): number;
+	/** HTTP GET requests for `app.html` observed by the fault proxy. */
+	getAppHtmlRequestCount(): number;
+	resetRequestCounters(): void;
+	/**
+	 * Restarts the test server with a modified `default_app` bundle (`app.html` and/or `sw.js`)
+	 * to simulate a server shell or Service Worker update.
+	 */
+	deployCustomAppUpdate(
+		page: Page,
+		wiki: ProvisionedWiki,
+		options: DeployCustomAppOptions,
+	): Promise<void>;
 	stop(): Promise<void>;
 	getLogs(): string;
 }
@@ -122,6 +166,101 @@ async function waitForHealthz(
 	);
 }
 
+interface TcpFaultProxy {
+	port: number;
+	setNetworkCut(cut: boolean): void;
+	getRequestCount(): number;
+	getAppHtmlRequestCount(): number;
+	resetCounters(): void;
+	close(): Promise<void>;
+}
+
+async function startTcpFaultProxy(backendPort: number): Promise<TcpFaultProxy> {
+	let networkCut = false;
+	let requestCount = 0;
+	let appHtmlRequestCount = 0;
+	const sockets = new Set<net.Socket>();
+
+	const server = net.createServer((clientSock) => {
+		if (networkCut) {
+			clientSock.destroy();
+			return;
+		}
+		sockets.add(clientSock);
+		const upstreamSock = net.connect(backendPort, '127.0.0.1');
+		sockets.add(upstreamSock);
+
+		const cleanup = () => {
+			sockets.delete(clientSock);
+			sockets.delete(upstreamSock);
+			clientSock.destroy();
+			upstreamSock.destroy();
+		};
+
+		clientSock.on('data', (chunk: Buffer) => {
+			const text = chunk.toString('latin1');
+			const matches = text.match(/(?:^|\r\n)(?:GET|POST|PUT|DELETE|HEAD|OPTIONS) ([^\s]+) HTTP\/1\.[01]/g);
+			if (matches) {
+				requestCount += matches.length;
+				for (const m of matches) {
+					if (/GET [^\s]*app\.html(?:\?[^\s]*)? HTTP\/1\.[01]/.test(m)) {
+						appHtmlRequestCount += 1;
+					}
+				}
+			}
+		});
+
+		clientSock.on('error', cleanup);
+		upstreamSock.on('error', cleanup);
+		clientSock.on('close', cleanup);
+		upstreamSock.on('close', cleanup);
+
+		clientSock.pipe(upstreamSock);
+		upstreamSock.pipe(clientSock);
+	});
+
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', () => {
+			server.off('error', reject);
+			resolve();
+		});
+	});
+
+	const addr = server.address();
+	if (!addr || typeof addr === 'string') {
+		server.close();
+		throw new Error('Failed to bind TCP fault proxy');
+	}
+
+	return {
+		port: addr.port,
+		setNetworkCut(cut: boolean) {
+			networkCut = cut;
+			if (cut) {
+				for (const sock of Array.from(sockets)) {
+					sock.destroy();
+				}
+				sockets.clear();
+			}
+		},
+		getRequestCount: () => requestCount,
+		getAppHtmlRequestCount: () => appHtmlRequestCount,
+		resetCounters() {
+			requestCount = 0;
+			appHtmlRequestCount = 0;
+		},
+		async close() {
+			networkCut = true;
+			for (const sock of Array.from(sockets)) {
+				sock.destroy();
+			}
+			sockets.clear();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		},
+	};
+}
+
 /**
  * Spawns a live TiddlyPWA Deno server on an ephemeral 127.0.0.1 port with an isolated
  * temp SQLite DB and deterministic admin credentials. Always call `server.stop()` on teardown.
@@ -139,8 +278,8 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 
 	const tempDir = await mkdtemp(path.join(os.tmpdir(), 'tiddlypwa-e2e-'));
 	const dbPath = path.join(tempDir, 'tiddly.db');
-	const port = await findFreePort('127.0.0.1');
-	const baseUrl = `http://127.0.0.1:${port}`;
+	const backendPort = await findFreePort('127.0.0.1');
+	const backendBaseUrl = `http://127.0.0.1:${backendPort}`;
 
 	const logLines: string[] = [];
 	const pushLog = (prefix: string, chunk: Buffer) => {
@@ -153,25 +292,30 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 	};
 	const getLogs = () => logLines.join('\n');
 
-	const child = spawn('deno', ['run', '-A', 'server/run.ts'], {
-		cwd: repoRoot,
-		stdio: ['ignore', 'pipe', 'pipe'],
-		env: {
-			...process.env,
-			HOST: '127.0.0.1',
-			PORT: String(port),
-			DB_PATH: dbPath,
-			ADMIN_PASSWORD_SALT: adminPasswordSalt,
-			ADMIN_PASSWORD_HASH: adminPasswordHash,
-			SCHEDULER_INTERVAL_MS: String(options.schedulerIntervalMs ?? 60_000),
-			ALLOW_CUSTOM_APP_UPLOAD: options.allowCustomAppUpload ? 'true' : 'false',
-			...options.env,
-		},
-	});
+	const spawnBackend = (defaultAppDir?: string): ChildProcess => {
+		const proc = spawn('deno', ['run', '-A', 'server/run.ts'], {
+			cwd: repoRoot,
+			stdio: ['ignore', 'pipe', 'pipe'],
+			env: {
+				...process.env,
+				HOST: '127.0.0.1',
+				PORT: String(backendPort),
+				DB_PATH: dbPath,
+				ADMIN_PASSWORD_SALT: adminPasswordSalt,
+				ADMIN_PASSWORD_HASH: adminPasswordHash,
+				SCHEDULER_INTERVAL_MS: String(options.schedulerIntervalMs ?? 60_000),
+				...(defaultAppDir ? { DEFAULT_APP_DIR: defaultAppDir } : {}),
+				...options.env,
+			},
+		});
+		proc.stdout?.on('data', (chunk: Buffer) => pushLog('[stdout] ', chunk));
+		proc.stderr?.on('data', (chunk: Buffer) => pushLog('[stderr] ', chunk));
+		return proc;
+	};
 
-	child.stdout?.on('data', (chunk: Buffer) => pushLog('[stdout] ', chunk));
-	child.stderr?.on('data', (chunk: Buffer) => pushLog('[stderr] ', chunk));
+	let child = spawnBackend();
 
+	let proxy: TcpFaultProxy | null = null;
 	let stopped = false;
 	const onProcessExit = () => {
 		if (!stopped && child.exitCode === null && child.signalCode === null) {
@@ -189,6 +333,10 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		stopped = true;
 		process.off('exit', onProcessExit);
 		try {
+			if (proxy) {
+				await proxy.close();
+				proxy = null;
+			}
 			if (child.exitCode === null && child.signalCode === null) {
 				child.kill('SIGTERM');
 				const exitedGracefully = await waitForExit(child, 5000);
@@ -202,18 +350,28 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		}
 	};
 
+	let publicPort = backendPort;
 	try {
-		await waitForHealthz(baseUrl, child, startupTimeoutMs, getLogs);
+		await waitForHealthz(backendBaseUrl, child, startupTimeoutMs, getLogs);
+		if (options.enableFaultProxy) {
+			proxy = await startTcpFaultProxy(backendPort);
+			publicPort = proxy.port;
+		}
+		// Verify `http://localhost:${publicPort}` resolves cleanly (fail fast on loopback quirks)
+		await waitForHealthz(`http://localhost:${publicPort}`, child, 5_000, getLogs);
 	} catch (err) {
 		await stop();
 		throw err;
 	}
 
+	const baseUrl = `http://localhost:${publicPort}`;
+	const loopbackIpUrl = `http://127.0.0.1:${publicPort}`;
+
 	const adminApi = async <T = Record<string, unknown>>(
 		op: string,
 		payload: Record<string, unknown> = {},
 	): Promise<{ status: number; body: T }> => {
-		const resp = await fetch(`${baseUrl}/tid.dly`, {
+		const resp = await fetch(`${backendBaseUrl}/tid.dly`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({
@@ -239,6 +397,7 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		const scopeUrl = `${baseUrl}/${halftoken}/`;
 		const url = `${scopeUrl}app.html`;
 		const urlWithToken = `${url}?token=${encodeURIComponent(token)}`;
+		const ipUrl = `${loopbackIpUrl}/${halftoken}/app.html`;
 		return {
 			token,
 			halftoken,
@@ -246,7 +405,18 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 			urlWithToken,
 			scopeUrl,
 			syncEndpointUrl: `${baseUrl}/tid.dly`,
+			loopbackIpUrl: ipUrl,
+			loopbackIpUrlWithToken: `${ipUrl}?token=${encodeURIComponent(token)}`,
+			mintPairingTicket: () => createPairingTicket(token),
 		};
+	};
+
+	const createPairingTicket = async (token: string): Promise<string> => {
+		const { status, body } = await adminApi<{ ticket?: string; error?: string }>('admin_pairing_ticket', { token });
+		if (status !== 200 || !body.ticket) {
+			throw new Error(`Failed to mint pairing ticket: status=${status}, body=${JSON.stringify(body)}`);
+		}
+		return body.ticket;
 	};
 
 	const reauthWiki = async (token: string): Promise<void> => {
@@ -263,11 +433,9 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		}
 	};
 
-	const listWikis = async (): Promise<
-		Array<{ token: string; note?: string; salt?: string; authcode?: string }>
-	> => {
+	const listWikis = async (): Promise<WikiListEntry[]> => {
 		const { status, body } = await adminApi<{
-			wikis?: Array<{ token: string; note?: string; salt?: string; authcode?: string }>;
+			wikis?: WikiListEntry[];
 			error?: string;
 		}>('list');
 		if (status !== 200 || !Array.isArray(body.wikis)) {
@@ -276,17 +444,84 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		return body.wikis;
 	};
 
+	let customAppUpdateCounter = 0;
+	const deployCustomAppUpdate = async (
+		_page: Page,
+		wiki: ProvisionedWiki,
+		deployOptions: DeployCustomAppOptions,
+	): Promise<void> => {
+		if (!deployOptions.appHtmlTransform && !deployOptions.swJsTransform) {
+			throw new Error('deployCustomAppUpdate requires at least appHtmlTransform or swJsTransform');
+		}
+		const srcDir = path.join(repoRoot, 'server', 'default_app');
+		const nextDir = path.join(tempDir, `default_app_${++customAppUpdateCounter}`);
+		await mkdir(nextDir, { recursive: true });
+		for (const name of ['app.html', 'sw.js']) {
+			await copyFile(path.join(srcDir, `${name}.br`), path.join(nextDir, `${name}.br`));
+			await copyFile(path.join(srcDir, `${name}.meta.json`), path.join(nextDir, `${name}.meta.json`));
+		}
+		const rewriteAsset = async (name: 'app.html' | 'sw.js', transform: (s: string) => string) => {
+			const resp = await fetch(`${backendBaseUrl}/${wiki.halftoken}/${name}`);
+			if (!resp.ok) throw new Error(`Failed to fetch current ${name}: HTTP ${resp.status}`);
+			const curText = await resp.text();
+			const nextText = transform(curText);
+			const nextBytes = Buffer.from(nextText, 'utf-8');
+			const compressed = brotliCompressSync(nextBytes);
+			const etag = createHash('sha1').update(nextBytes).digest('base64url');
+			const metaPath = path.join(nextDir, `${name}.meta.json`);
+			const meta = JSON.parse(await readFile(metaPath, 'utf-8')) as Record<string, unknown>;
+			meta.etag = etag;
+			meta.rawsize = nextBytes.byteLength;
+			await writeFile(path.join(nextDir, `${name}.br`), compressed);
+			await writeFile(metaPath, JSON.stringify(meta, null, 2));
+		};
+		if (deployOptions.appHtmlTransform) {
+			await rewriteAsset('app.html', deployOptions.appHtmlTransform);
+		}
+		if (deployOptions.swJsTransform) {
+			await rewriteAsset('sw.js', deployOptions.swJsTransform);
+		}
+		if (child.exitCode === null && child.signalCode === null) {
+			child.kill('SIGTERM');
+			const exited = await waitForExit(child, 5000);
+			if (!exited && child.exitCode === null && child.signalCode === null) {
+				child.kill('SIGKILL');
+				await waitForExit(child, 2000);
+			}
+		}
+		child = spawnBackend(nextDir);
+		await waitForHealthz(backendBaseUrl, child, startupTimeoutMs, getLogs);
+	};
+
 	return {
 		baseUrl,
-		port,
+		loopbackIpUrl,
+		port: publicPort,
 		dbPath,
 		tempDir,
 		adminPassword,
 		adminApi,
 		createWiki,
+		createPairingTicket,
 		reauthWiki,
 		deleteWiki,
 		listWikis,
+		setNetworkCut(cut: boolean) {
+			if (!proxy) {
+				throw new Error('setNetworkCut requires startTestServer({ enableFaultProxy: true })');
+			}
+			proxy.setNetworkCut(cut);
+		},
+		getRequestCount() {
+			return proxy ? proxy.getRequestCount() : 0;
+		},
+		getAppHtmlRequestCount() {
+			return proxy ? proxy.getAppHtmlRequestCount() : 0;
+		},
+		resetRequestCounters() {
+			proxy?.resetCounters();
+		},
+		deployCustomAppUpdate,
 		stop,
 		getLogs,
 	};

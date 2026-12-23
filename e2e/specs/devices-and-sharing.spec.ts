@@ -4,6 +4,7 @@ import {
 	getTiddler,
 	putTiddler,
 	test,
+	unlockExistingWiki,
 	unlockFreshWiki,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
@@ -47,8 +48,8 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			await waitForServiceWorkerControlled(pageA);
 			expect(await waitForSyncIdle(pageA)).toBe('synced');
 
-			// Unlock and sync Device B in a separate browser context (distinct deviceId/deviceSecret)
-			await unlockFreshWiki(pageB, wiki, passphrase);
+			// Unlock and sync Device B in a separate browser context (distinct deviceId/deviceSecret via pairing ticket)
+			await unlockExistingWiki(pageB, wiki, passphrase);
 			await waitForServiceWorkerControlled(pageB);
 			expect(await waitForSyncIdle(pageB)).toBe('synced');
 

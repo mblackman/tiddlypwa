@@ -94,42 +94,40 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 
 		// Submit a real multipart/form-data POST form to ./share-target while locked so SW intercepts,
 		// stages the image + metadata into IDB, and returns 303 See Other to app.html?share-target=2&captureId=...
-		await Promise.all([
-			page.waitForNavigation({ waitUntil: 'domcontentloaded' }),
-			page.evaluate((pngBase64) => {
-				const bin = atob(pngBase64);
-				const bytes = new Uint8Array(bin.length);
-				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-				const file = new File([bytes], 'shared-photo.png', { type: 'image/png' });
-				const dt = new DataTransfer();
-				dt.items.add(file);
+		await page.evaluate((pngBase64) => {
+			const bin = atob(pngBase64);
+			const bytes = new Uint8Array(bin.length);
+			for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+			const file = new File([bytes], 'shared-photo.png', { type: 'image/png' });
+			const dt = new DataTransfer();
+			dt.items.add(file);
 
-				const form = document.createElement('form');
-				form.method = 'POST';
-				form.action = './share-target';
-				form.enctype = 'multipart/form-data';
+			const form = document.createElement('form');
+			form.method = 'POST';
+			form.action = './share-target';
+			form.enctype = 'multipart/form-data';
 
-				const addField = (name: string, value: string) => {
-					const input = document.createElement('input');
-					input.type = 'hidden';
-					input.name = name;
-					input.value = value;
-					form.appendChild(input);
-				};
-				addField('title', 'Shared Photo Note');
-				addField('text', 'Captured from OS share sheet while locked.');
-				addField('url', 'https://example.org/shared-photo');
+			const addField = (name: string, value: string) => {
+				const input = document.createElement('input');
+				input.type = 'hidden';
+				input.name = name;
+				input.value = value;
+				form.appendChild(input);
+			};
+			addField('title', 'Shared Photo Note');
+			addField('text', 'Captured from OS share sheet while locked.');
+			addField('url', 'https://example.org/shared-photo');
 
-				const fileInput = document.createElement('input');
-				fileInput.type = 'file';
-				fileInput.name = 'media';
-				fileInput.files = dt.files;
-				form.appendChild(fileInput);
+			const fileInput = document.createElement('input');
+			fileInput.type = 'file';
+			fileInput.name = 'media';
+			fileInput.files = dt.files;
+			form.appendChild(fileInput);
 
-				document.body.appendChild(form);
-				form.submit();
-			}, SAMPLE_PNG_BASE64),
-		]);
+			document.body.appendChild(form);
+			form.submit();
+		}, SAMPLE_PNG_BASE64);
+		await page.waitForURL(/share-target=2/, { timeout: 20_000 });
 
 		// Page reloaded into locked state after 303 redirect; unlock now
 		await unlockPrompt(page, passphrase);

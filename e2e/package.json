@@ -4,6 +4,7 @@
 	"type": "module",
 	"devDependencies": {
 		"@playwright/test": "^1.52.0",
-		"@types/node": "^22.0.0"
+		"@types/node": "^22.0.0",
+		"typescript": "^7.1.2"
 	}
 }

@@ -15,6 +15,7 @@ const REQUIRED_ARTIFACTS = [
 
 const SOURCE_PATHS = [
 	'plugins',
+	'themes',
 	'tiddlywiki.info',
 	'scripts/build_default_app.ts',
 ];

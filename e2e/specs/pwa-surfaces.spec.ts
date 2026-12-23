@@ -8,6 +8,7 @@ import {
 	putTiddler,
 	test,
 	triggerSync,
+	unlockExistingWiki,
 	unlockFreshWiki,
 	unlockPrompt,
 	waitForServiceWorkerControlled,
@@ -161,7 +162,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		const freshCtx = await browser.newContext();
 		try {
 			const freshPage = await freshCtx.newPage();
-			await unlockFreshWiki(freshPage, wiki, passphrase);
+			await unlockExistingWiki(freshPage, wiki, passphrase);
 			await waitForSyncIdle(freshPage);
 			await expect
 				.poll(async () => (await getTiddler(freshPage, 'RememberedTiddler'))?.text)
@@ -478,7 +479,9 @@ test.describe('PWA surfaces & auth flows', () => {
 
 	test('PWASaver save-dialog works on loopback 127.0.0.1 secure context', async ({ page, server }) => {
 		const wiki = await server.createWiki('saver-loopback-bug');
-		await unlockFreshWiki(page, wiki, 'saver-loopback-passphrase-11!');
+		await unlockFreshWiki(page, wiki.loopbackIpUrlWithToken, 'saver-loopback-passphrase-11!', {
+			token: wiki.token,
+		});
 		await waitForSyncIdle(page);
 
 		expect(await page.evaluate(() => window.isSecureContext)).toBe(true);

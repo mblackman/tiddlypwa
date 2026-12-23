@@ -2,10 +2,13 @@ import { defineConfig, devices } from '@playwright/test';
 
 const isCI = Boolean(process.env.CI);
 
+const CORE_CROSS_BROWSER_SPECS =
+	/(harness-smoke|idb-durability|sw-offline-lifecycle|plugin-lifecycle|multitab-coordination|sync-chaos|conflict-merge|scale-and-blobs)\.spec\.ts/;
+
 export default defineConfig({
 	testDir: './specs',
 	globalSetup: './harness/global-setup.ts',
-	timeout: 60_000,
+	timeout: isCI ? 90_000 : 60_000,
 	expect: {
 		timeout: 15_000,
 	},
@@ -34,6 +37,16 @@ export default defineConfig({
 		{
 			name: 'chromium',
 			use: { ...devices['Desktop Chrome'] },
+		},
+		{
+			name: 'firefox',
+			testMatch: CORE_CROSS_BROWSER_SPECS,
+			use: { ...devices['Desktop Firefox'] },
+		},
+		{
+			name: 'webkit',
+			testMatch: CORE_CROSS_BROWSER_SPECS,
+			use: { ...devices['Desktop Safari'] },
 		},
 	],
 });

@@ -132,7 +132,11 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		const rotatedCtx = await browser.newContext();
 		try {
 			const rotatedPage = await rotatedCtx.newPage();
-			await rotatedPage.goto(wiki.urlWithToken, { waitUntil: 'domcontentloaded' });
+			const rotatedTicket = await wiki.mintPairingTicket();
+			await rotatedPage.goto(
+				`${wiki.url}#token=${encodeURIComponent(wiki.token)}&ticket=${encodeURIComponent(rotatedTicket)}`,
+				{ waitUntil: 'domcontentloaded' },
+			);
 
 			const passInput = rotatedPage.locator('#tiddlypwa-password');
 			const submitBtn = rotatedPage.locator('.tiddlypwa-form button[type="submit"]');
@@ -186,7 +190,11 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 		const recoveryCtx = await browser.newContext();
 		try {
 			const recoveryPage = await recoveryCtx.newPage();
-			await recoveryPage.goto(wiki.urlWithToken, { waitUntil: 'domcontentloaded' });
+			const recoveryTicket = await wiki.mintPairingTicket();
+			await recoveryPage.goto(
+				`${wiki.url}#token=${encodeURIComponent(wiki.token)}&ticket=${encodeURIComponent(recoveryTicket)}`,
+				{ waitUntil: 'domcontentloaded' },
+			);
 
 			const toggleBtn = recoveryPage.getByTestId('unlock-use-recovery-key-toggle');
 			await expect(toggleBtn).toBeVisible();

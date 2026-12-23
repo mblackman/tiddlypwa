@@ -1,0 +1,379 @@
+import type { Page } from '@playwright/test';
+import {
+	TEST_CRASH_JS_PLUGIN,
+	TEST_JS_PLUGIN_V1,
+	TEST_JS_PLUGIN_V2,
+	TEST_LIB_JS,
+	TEST_UI_PLUGIN,
+} from '../fixtures/plugins.ts';
+import {
+	clickPluginReloadBannerAndWait,
+	deleteTiddler,
+	expect,
+	importTiddlersViaUi,
+	openWikiSession,
+	reloadAndWait,
+	startTestServer,
+	test,
+	unlockFreshWiki,
+	unlockPrompt,
+	verifyTiddlerCommittedInIdb,
+	waitForAppCached,
+	waitForLocalWriteCommitted,
+	waitForServiceWorkerControlled,
+	waitForSyncIdle,
+	waitForWikiReady,
+} from '../harness/index.ts';
+
+const PASSPHRASE = 'plugin-lifecycle-e2e-passphrase-123!';
+
+async function openPluginsControlPanelTab(page: Page): Promise<void> {
+	await page.evaluate(() => {
+		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		story.navigateTiddler('$:/ControlPanel');
+	});
+	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
+	await expect(cpFrame).toBeVisible({ timeout: 15_000 });
+	const storageSyncTab = cpFrame.getByRole('tab', { name: 'Storage and Sync', exact: true });
+	const pluginsSubTab = cpFrame.locator(
+		'[role="tab"][data-tab-title="$:/plugins/mblackman/tiddlypwa/config-plugins"]',
+	);
+	await expect(async () => {
+		await storageSyncTab.click();
+		await expect(pluginsSubTab).toBeVisible({ timeout: 2_000 });
+	}).toPass({ timeout: 15_000 });
+	await expect(async () => {
+		await pluginsSubTab.click();
+		await expect(pluginsSubTab).toHaveAttribute('aria-selected', 'true', { timeout: 2_000 });
+	}).toPass({ timeout: 15_000 });
+}
+
+test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)', () => {
+	test('Stage B real-UI import: Tier 1 live hot-apply + Tier 2 single-cycle reload online and offline @smoke', async ({
+		browser,
+		diagnostics,
+	}) => {
+		const server = await startTestServer({ enableFaultProxy: true });
+		const session = await openWikiSession(browser, { diagnostics });
+		try {
+			const wiki = await server.createWiki('plugin-stageb-ui');
+			await unlockFreshWiki(session.page, wiki, PASSPHRASE);
+			expect(await waitForServiceWorkerControlled(session.page)).toBe(`${wiki.scopeUrl}sw.js`);
+			await waitForAppCached(session.page, wiki.url);
+			expect(await waitForSyncIdle(session.page)).toBe('synced');
+
+			// 1. Import Tier 1 non-JS UI plugin via real file-import UI -> hot-applies LIVE with zero reload
+			await importTiddlersViaUi(session.page, [TEST_UI_PLUGIN], 'ui-probe.json');
+			await waitForLocalWriteCommitted(session.page, { flush: true });
+
+			await expect(session.page.locator('[data-testid="e2e-ui-probe"]')).toBeVisible({
+				timeout: 15_000,
+			});
+			const reloadAfterTier1 = await session.page.evaluate(() =>
+				window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '')
+			);
+			expect(reloadAfterTier1).not.toBe('yes');
+
+			// 2. Import Tier 2 JS plugin + library:yes via real file-import UI
+			await importTiddlersViaUi(session.page, [TEST_JS_PLUGIN_V1, TEST_LIB_JS], 'js-probe-v1.json');
+			await waitForLocalWriteCommitted(session.page, { flush: true });
+
+			// Verify encrypted persistence in BOTH tiddlypwa: and tiddlypwa-plugins: (boot_records)
+			const jsCommit = await verifyTiddlerCommittedInIdb(session.page, '$:/plugins/e2e/js-probe', {
+				checkBootRecords: true,
+			});
+			expect(jsCommit.exists).toBe(true);
+			expect(jsCommit.inBootRecords).toBe(true);
+			expect(jsCommit.hasCiphertext).toBe(true);
+			expect(jsCommit.hasPlaintextText).toBe(false);
+
+			// Click real reload warning banner ONCE -> verify active on the VERY FIRST reload
+			await clickPluginReloadBannerAndWait(session.page, PASSPHRASE);
+
+			const afterFirstReload = await session.page.evaluate(() => ({
+				probe: (window as any).__e2eJsProbe,
+				libLoaded: (window as any).__e2eLibLoaded,
+				macroOut: window.$tw.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>'),
+				pluginInfo: Boolean(window.$tw.wiki.getPluginInfo('$:/plugins/e2e/js-probe')),
+				reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+			}));
+			expect(afterFirstReload.probe).toEqual({ version: '1.0.0', bootCount: 1 });
+			expect(afterFirstReload.libLoaded).toBe(true);
+			expect(afterFirstReload.macroOut).toBe('js-probe-v1.0.0');
+			expect(afterFirstReload.pluginInfo).toBe(true);
+			expect(afterFirstReload.reloadRequired).not.toBe('yes');
+			await expect(session.page.locator('[data-testid="e2e-ui-probe"]')).toBeVisible();
+
+			// Confirm server remained 100% zero-knowledge (user plugin is absent from server app.html)
+			const appResp = await fetch(wiki.url);
+			expect(appResp.ok).toBe(true);
+			const appHtml = await appResp.text();
+			expect(appHtml).not.toContain('$:/plugins/e2e/js-probe');
+			expect(appHtml).not.toContain('__e2eJsProbe');
+
+			// 3. Verify manual browser reload while completely OFFLINE preserves both plugins
+			await session.context.setOffline(true);
+			server.setNetworkCut(true);
+			await reloadAndWait(
+				session.page,
+				() => session.page.reload({ waitUntil: 'domcontentloaded' }),
+				{ passphrase: PASSPHRASE },
+			);
+			const afterOfflineReload = await session.page.evaluate(() => ({
+				probe: (window as any).__e2eJsProbe,
+				libLoaded: (window as any).__e2eLibLoaded,
+			}));
+			expect(afterOfflineReload.probe).toEqual({ version: '1.0.0', bootCount: 1 });
+			expect(afterOfflineReload.libLoaded).toBe(true);
+			await expect(session.page.locator('[data-testid="e2e-ui-probe"]')).toBeVisible();
+		} finally {
+			await session.close();
+			await server.stop();
+		}
+	});
+
+	test('Stage B locked-vault single-prompt pre-boot unlock activates Tier 2 plugins without second prompt', async ({
+		page,
+		server,
+	}) => {
+		const wiki = await server.createWiki('plugin-locked-preboot');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V1, TEST_LIB_JS], 'locked-preboot.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		// Trigger reload: vault is NOT remembered, so preboot.js must display .tiddlypwa-preboot-unlock
+		await page.evaluate(() => {
+			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		});
+
+		const prebootModal = page.locator('.tiddlypwa-preboot-unlock');
+		await expect(prebootModal).toBeVisible({ timeout: 25_000 });
+
+		// Entering passphrase ONCE in pre-boot modal must unlock and boot TW5 directly with plugins active
+		await unlockPrompt(page, PASSPHRASE);
+
+		const state = await page.evaluate(() => ({
+			probe: (window as any).__e2eJsProbe,
+			libLoaded: (window as any).__e2eLibLoaded,
+			modalCount: document.querySelectorAll('.tiddlypwa-modal-wrapper').length,
+		}));
+		expect(state.probe).toEqual({ version: '1.0.0', bootCount: 1 });
+		expect(state.libLoaded).toBe(true);
+		expect(state.modalCount).toBe(0);
+	});
+
+	test('Stage B update, same-version re-import, config-plugins disable/re-enable, delete, and bundled restore', async ({
+		page,
+		server,
+	}) => {
+		const wiki = await server.createWiki('plugin-stageb-crud');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		// 1. Install v1.0.0 + UI plugin -> single reload
+		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V1, TEST_UI_PLUGIN], 'install-v1.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.0.0');
+
+		// 2. Update to v1.1.0 via UI -> single reload
+		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V2], 'update-v2.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.1.0');
+		expect(
+			await page.evaluate(() =>
+				window.$tw.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>')
+			),
+		).toBe('js-probe-v1.1.0');
+
+		// 3. Re-import same version (v1.1.0) -> upgrader patch must allow it (checkbox checked)
+		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V2], 'reimport-v2.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		// 4. Disable via Control Panel -> Storage and Sync -> Plugins -> single reload
+		await openPluginsControlPanelTab(page);
+		const jsRow = page.locator('[data-tiddler-title="$:/ControlPanel"] tr', {
+			hasText: '$:/plugins/e2e/js-probe',
+		});
+		await expect(jsRow).toBeVisible({ timeout: 10_000 });
+		await jsRow.getByRole('button', { name: 'Disable', exact: true }).click();
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+
+		const afterDisable = await page.evaluate(() => ({
+			probe: (window as any).__e2eJsProbe,
+			hasTiddler: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/js-probe')),
+			disabledFlag: window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/js-probe', ''),
+		}));
+		expect(afterDisable.probe).toBeUndefined();
+		expect(afterDisable.hasTiddler).toBe(true);
+		expect(afterDisable.disabledFlag).toBe('yes');
+
+		// 5. Re-enable via Control Panel -> Plugins -> single reload
+		await openPluginsControlPanelTab(page);
+		const jsRowDisabled = page.locator('[data-tiddler-title="$:/ControlPanel"] tr', {
+			hasText: '$:/plugins/e2e/js-probe',
+		});
+		await jsRowDisabled.getByRole('button', { name: 'Enable', exact: true }).click();
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
+		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.1.0');
+
+		// 6. Delete user plugins and bundled theme snowwhite -> single reload
+		await deleteTiddler(page, '$:/plugins/e2e/js-probe');
+		await deleteTiddler(page, '$:/plugins/e2e/ui-probe');
+		await deleteTiddler(page, '$:/themes/tiddlywiki/snowwhite');
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await reloadAndWait(
+			page,
+			() =>
+				page.evaluate(() => {
+					window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+				}),
+			{ passphrase: PASSPHRASE },
+		);
+
+		const afterDelete = await page.evaluate(() => ({
+			probe: (window as any).__e2eJsProbe,
+			hasJs: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/js-probe')),
+			hasUi: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/ui-probe')),
+			hasSnowwhite: Boolean(window.$tw.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite')),
+		}));
+		expect(afterDelete.probe).toBeUndefined();
+		expect(afterDelete.hasJs).toBe(false);
+		expect(afterDelete.hasUi).toBe(false);
+		expect(afterDelete.hasSnowwhite).toBe(false);
+
+		// 7. Restore bundled theme snowwhite via Control Panel -> Plugins -> Restore Default
+		expect(await waitForSyncIdle(page)).toBe('synced');
+		await openPluginsControlPanelTab(page);
+		const restoreBtn = page
+			.locator('[data-tiddler-title="$:/ControlPanel"]')
+			.getByRole('button', { name: 'Restore Default', exact: true })
+			.first();
+		await expect(restoreBtn).toBeVisible({ timeout: 10_000 });
+		await restoreBtn.click();
+		await expect
+			.poll(
+				async () =>
+					await page.evaluate(() =>
+						window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWARemovedBundledPlugins', '')
+					),
+				{ timeout: 10_000 },
+			)
+			.toBe('');
+		await waitForLocalWriteCommitted(page, { flush: true });
+		await reloadAndWait(
+			page,
+			() =>
+				page.evaluate(() => {
+					window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+				}),
+			{ passphrase: PASSPHRASE },
+		);
+
+		expect(
+			await page.evaluate(() => Boolean(window.$tw.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite'))),
+		).toBe(true);
+	});
+
+	test('Stage B crash-recovery watchdog catches throwing boot plugin and ?safe=1 skips user plugins', async ({
+		page,
+		server,
+		diagnostics,
+	}) => {
+		diagnostics.allowPageError(/E2E_SIMULATED_BOOT_CRASH/);
+		const wiki = await server.createWiki('plugin-crash-watchdog');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		// Enable remember so pre-boot immediately attempts to boot the crashing plugin on reload
+		page.once('dialog', (d) => d.accept());
+		await page.evaluate(() => {
+			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
+		});
+		await expect
+			.poll(
+				async () =>
+					await page.evaluate(() => window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWARemembered', '')),
+				{ timeout: 10_000 },
+			)
+			.toBe('yes');
+
+		// Install intentionally throwing Tier 2 startup plugin and reload
+		await importTiddlersViaUi(page, [TEST_CRASH_JS_PLUGIN], 'crash-probe.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		// First reload hits the startup crash (recorded in localStorage bootState with crashCount >= 2 / lastError)
+		await page.evaluate(() => {
+			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		});
+		await page.waitForFunction(
+			() => {
+				try {
+					const scopePath = new URL('.', location.href).pathname;
+					const raw = localStorage.getItem(`tiddlypwa:bootState:${scopePath}`);
+					if (!raw) return false;
+					const parsed = JSON.parse(raw);
+					return parsed.status === 'booting' && Boolean(parsed.lastError);
+				} catch {
+					return false;
+				}
+			},
+			undefined,
+			{ timeout: 20_000 },
+		);
+
+		// Second reload triggers the Crash-Recovery Overlay
+		await page.reload({ waitUntil: 'domcontentloaded' });
+		const recoveryOverlay = page.locator('.tiddlypwa-preboot-recovery[role="alertdialog"]');
+		await expect(recoveryOverlay).toBeVisible({ timeout: 20_000 });
+		await expect(recoveryOverlay.locator('[data-recovery-action="rollback"]')).toBeVisible();
+		await expect(recoveryOverlay.locator('[data-recovery-action="safe"]')).toBeVisible();
+
+		const disableRecentBtn = recoveryOverlay.locator('[data-recovery-action="disable-recent"]');
+		await expect(disableRecentBtn).toBeVisible();
+		await disableRecentBtn.click();
+
+		// Wiki must recover cleanly and persist the Disabled flag across a subsequent reload
+		await waitForWikiReady(page);
+		await waitForLocalWriteCommitted(page, { flush: true });
+		expect(
+			await page.evaluate(() =>
+				window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
+			),
+		).toBe('yes');
+
+		// Reload again to prove applyPendingPrebootRecovery persisted the Disabled flag to IDB
+		await reloadAndWait(page, () => page.reload({ waitUntil: 'domcontentloaded' }), { passphrase: PASSPHRASE });
+		expect(
+			await page.evaluate(() =>
+				window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
+			),
+		).toBe('yes');
+
+		// Verify ?safe=1 skips user plugins/libraries while keeping TiddlyPWA working
+		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V1, TEST_LIB_JS], 'safe-mode-check.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		await page.goto(`${wiki.scopeUrl}app.html?safe=1`, { waitUntil: 'domcontentloaded' });
+		await waitForWikiReady(page);
+
+		const inSafeMode = await page.evaluate(() => ({
+			probe: (window as any).__e2eJsProbe,
+			libLoaded: (window as any).__e2eLibLoaded,
+			safeStatus: window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWASafeMode', ''),
+			hasTiddlyPwa: Boolean(window.$tw.wiki.getTiddler('$:/plugins/mblackman/tiddlypwa')),
+		}));
+		expect(inSafeMode.probe).toBeUndefined();
+		expect(inSafeMode.libLoaded).toBeUndefined();
+		expect(inSafeMode.safeStatus).toBe('yes');
+		expect(inSafeMode.hasTiddlyPwa).toBe(true);
+	});
+});

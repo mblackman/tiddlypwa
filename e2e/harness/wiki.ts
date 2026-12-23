@@ -1,5 +1,7 @@
-import { expect, Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
+import { inspectIndexedDb } from './idb.ts';
 import type { ProvisionedWiki } from './server.ts';
+import { waitForServiceWorkerControlled } from './sw.ts';
 
 declare global {
 	interface Window {
@@ -16,6 +18,10 @@ export interface UnlockOptions extends WaitOptions {
 	token?: string;
 	/** Optional salt to enter into the salt disclosure input when joining a pre-existing wiki. */
 	salt?: string;
+	/** Explicitly check or uncheck `#tiddlypwa-remember` when visible in the unlock modal. */
+	remember?: boolean;
+	/** Optional single-use pairing ticket for enrolling an additional device on a wiki with active devices. */
+	pairingTicket?: string;
 }
 
 export interface SyncIdleOptions extends WaitOptions {
@@ -37,6 +43,7 @@ export interface SyncStatusSnapshot {
 	lastError: string;
 	online: boolean;
 	realtime: string;
+	realtimeState: string;
 }
 
 export interface IndexedDbStats {
@@ -47,26 +54,13 @@ export interface IndexedDbStats {
 	hasSalt: boolean;
 }
 
-/**
- * Waits until the page is actively controlled by its real Service Worker.
- * Returns the active Service Worker script URL.
- */
-export async function waitForServiceWorkerControlled(
-	page: Page,
-	options: WaitOptions = {},
-): Promise<string> {
-	const timeout = options.timeout ?? 20_000;
-	const handle = await page.waitForFunction(
-		() => {
-			if (!('serviceWorker' in navigator)) return '';
-			const ctrl = navigator.serviceWorker.controller;
-			return ctrl && ctrl.state === 'activated' ? ctrl.scriptURL : '';
-		},
-		undefined,
-		{ timeout },
-	);
-	return String(await handle.jsonValue());
+export interface ReloadAndWaitOptions extends WaitOptions {
+	/** If provided, unlocks the prompt if the reloaded page asks for a passphrase. */
+	passphrase?: string;
+	unlockOptions?: UnlockOptions;
 }
+
+export { waitForServiceWorkerControlled };
 
 /**
  * Waits until TiddlyWiki has booted, the unlock modal is closed, and
@@ -91,8 +85,8 @@ export async function waitForWikiReady(
 }
 
 /**
- * Submits the currently displayed TiddlyPWA unlock/login modal form with the given passphrase
- * (and optional token/salt) and waits for the wiki to finish unlocking.
+ * Submits the currently displayed TiddlyPWA unlock/login modal (or Stage B pre-boot unlock modal)
+ * with the given passphrase and waits for the wiki to finish unlocking.
  */
 export async function unlockPrompt(
 	page: Page,
@@ -122,6 +116,17 @@ export async function unlockPrompt(
 		}
 		await expect(saltInput).toBeVisible({ timeout });
 		await saltInput.fill(options.salt);
+	}
+
+	if (options.remember !== undefined) {
+		const rememberBox = page.locator('#tiddlypwa-remember');
+		if (await rememberBox.isVisible()) {
+			if (options.remember) {
+				await rememberBox.check();
+			} else {
+				await rememberBox.uncheck();
+			}
+		}
 	}
 
 	await passInput.fill(passphrase);
@@ -164,15 +169,55 @@ export async function unlockExistingWiki(
 	passphrase: string,
 	options: UnlockOptions = {},
 ): Promise<void> {
-	const url = typeof wikiOrUrl === 'string' ? wikiOrUrl : wikiOrUrl.urlWithToken;
+	let url = typeof wikiOrUrl === 'string' ? wikiOrUrl : wikiOrUrl.urlWithToken;
 	const token = options.token ?? (typeof wikiOrUrl === 'string' ? undefined : wikiOrUrl.token);
+	if (typeof wikiOrUrl !== 'string') {
+		const ticket = options.pairingTicket ?? (await wikiOrUrl.mintPairingTicket());
+		url = `${wikiOrUrl.url}#token=${encodeURIComponent(wikiOrUrl.token)}&ticket=${encodeURIComponent(ticket)}`;
+	}
 	await page.goto(url, { waitUntil: 'domcontentloaded' });
 	await unlockPrompt(page, passphrase, { ...options, token });
 }
 
 /**
+ * Waits until all dirty/throttled TiddlyWiki syncer tasks and in-flight IndexedDB writes
+ * have committed locally (works offline without requiring server sync).
+ */
+export async function waitForLocalWriteCommitted(
+	page: Page,
+	options: WaitOptions & { flush?: boolean } = {},
+): Promise<void> {
+	const timeout = options.timeout ?? 15_000;
+	if (options.flush) {
+		await page.evaluate(async () => {
+			const adaptor = window.$tw?.syncadaptor;
+			if (adaptor && typeof adaptor.flushLocalWrites === 'function') {
+				await adaptor.flushLocalWrites();
+			}
+		});
+	}
+	await page.waitForFunction(
+		() => {
+			const tw = window.$tw;
+			const adaptor = tw?.syncadaptor;
+			if (!tw?.wiki || !adaptor?.isReady?.()) return false;
+			const syncer = tw.syncer;
+			if (syncer) {
+				if ((syncer.numTasksInProgress || 0) > 0) return false;
+				if (syncer.isDirty?.()) return false;
+			}
+			const pending = adaptor._pendingIdbWrites ? adaptor._pendingIdbWrites.size : 0;
+			return pending === 0;
+		},
+		undefined,
+		{ timeout },
+	);
+}
+
+/**
  * Waits until TiddlyPWA has no in-flight sync, no pending debounce timer,
- * no queued TiddlyWiki syncer tasks, and `$:/status/TiddlyPWASyncState` is settled.
+ * no dirty/in-flight TiddlyWiki syncer tasks, no pending IDB writes,
+ * and `$:/status/TiddlyPWASyncState` is settled.
  */
 export async function waitForSyncIdle(
 	page: Page,
@@ -188,8 +233,12 @@ export async function waitForSyncIdle(
 			if (adaptor.isSyncing) return null;
 			if (adaptor.syncTimer) return null;
 			if (tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncing') === 'yes') return null;
-			const queue = tw.syncer?.taskQueue;
-			if (queue && Object.keys(queue).length > 0) return null;
+			const syncer = tw.syncer;
+			if (syncer) {
+				if ((syncer.numTasksInProgress || 0) > 0) return null;
+				if (syncer.isDirty?.()) return null;
+			}
+			if (adaptor._pendingIdbWrites && adaptor._pendingIdbWrites.size > 0) return null;
 			const state = tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncState') || '';
 			if (state === 'synced' || state === 'local-only') return state;
 			if (allowOff && state === 'offline') return state;
@@ -199,6 +248,60 @@ export async function waitForSyncIdle(
 		{ timeout },
 	);
 	return String(await handle.jsonValue());
+}
+
+/**
+ * Cross-browser replacement for deprecated `page.waitForNavigation()` on same-URL reloads.
+ * Stamps a unique sentinel on `window` before running `triggerFn()`, waits for the sentinel
+ * to vanish (document reload), and then waits for either `#tiddlypwa-password` (unlocking if
+ * `passphrase` is provided) or `waitForWikiReady()`.
+ */
+export async function reloadAndWait(
+	page: Page,
+	triggerFn: () => Promise<unknown>,
+	options: ReloadAndWaitOptions = {},
+): Promise<void> {
+	const timeout = options.timeout ?? 30_000;
+	const sentinel = `e2e-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	await page.evaluate((id: string) => {
+		(window as unknown as Record<string, unknown>).__e2ePageInstanceId = id;
+	}, sentinel);
+
+	await triggerFn();
+
+	await page.waitForFunction(
+		(prevId: string) => (window as unknown as Record<string, unknown>).__e2ePageInstanceId !== prevId,
+		sentinel,
+		{ timeout },
+	);
+
+	await page.waitForFunction(
+		() =>
+			Boolean(
+				document.querySelector('#tiddlypwa-password') ||
+					document.querySelector('.tiddlypwa-preboot-recovery') ||
+					(window.$tw?.wiki &&
+						window.$tw?.syncadaptor?.isReady?.() &&
+						!document.querySelector('.tiddlypwa-modal-wrapper') &&
+						document.querySelector('.tc-page-container')),
+			),
+		undefined,
+		{ timeout },
+	);
+
+	if (await page.locator('.tiddlypwa-preboot-recovery').isVisible()) {
+		return;
+	}
+
+	const passInput = page.locator('#tiddlypwa-password');
+	if (await passInput.isVisible()) {
+		if (!options.passphrase) {
+			throw new Error('Reloaded wiki prompted for passphrase, but reloadAndWait() was called without passphrase');
+		}
+		await unlockPrompt(page, options.passphrase, { ...options.unlockOptions, timeout });
+	} else {
+		await waitForWikiReady(page, { timeout });
+	}
 }
 
 /**
@@ -269,43 +372,106 @@ export async function getSyncStatus(page: Page): Promise<SyncStatusSnapshot> {
 			lastError: wiki?.getTiddlerText('$:/status/TiddlyPWALastSyncError') || '',
 			online: wiki?.getTiddlerText('$:/status/TiddlyPWAOnline') !== 'no',
 			realtime: wiki?.getTiddlerText('$:/status/TiddlyPWARealtime') || '',
+			realtimeState: wiki?.getTiddlerText('$:/status/TiddlyPWARealtimeState') || '',
 		};
 	});
 }
 
 /**
- * Inspects the real IndexedDB database (`tiddlypwa:${location.pathname}`) in read-only mode.
+ * Ghost-DB-safe read-only inspection of `tiddlypwa:${location.pathname}`.
  */
 export async function getIndexedDbStats(page: Page): Promise<IndexedDbStats> {
-	return await page.evaluate(async () => {
-		const dbName = `tiddlypwa:${location.pathname}`;
-		const db = await new Promise<IDBDatabase>((resolve, reject) => {
-			const req = indexedDB.open(dbName, 1);
-			req.onsuccess = () => resolve(req.result);
-			req.onerror = () => reject(req.error);
-		});
-		try {
-			const countStore = (name: string) =>
-				new Promise<number>((resolve, reject) => {
-					const req = db.transaction(name, 'readonly').objectStore(name).count();
-					req.onsuccess = () => resolve(req.result);
-					req.onerror = () => reject(req.error);
-				});
-			const [tiddlerCount, syncServerCount, sessionCount, metaCount] = await Promise.all([
-				countStore('tiddlers'),
-				countStore('syncservers'),
-				countStore('session'),
-				countStore('metadata'),
-			]);
-			return {
-				dbName,
-				tiddlerCount,
-				syncServerCount,
-				hasSession: sessionCount > 0,
-				hasSalt: metaCount > 0,
-			};
-		} finally {
-			db.close();
+	const info = await inspectIndexedDb(page);
+	return {
+		dbName: info.dbName,
+		tiddlerCount: info.tiddlerCount,
+		syncServerCount: info.syncServerCount,
+		hasSession: info.hasSession,
+		hasSalt: info.hasSalt,
+	};
+}
+
+/**
+ * Imports one or more tiddler JSON objects through the real TiddlyWiki UI import pipeline
+ * (real file input if mounted, otherwise a real `File` drop onto `.tc-dropzone` -> `$:/Import`
+ * upgrader pipeline -> click the real `Import` button).
+ */
+export async function importTiddlersViaUi(
+	page: Page,
+	tiddlers: Array<Record<string, unknown>>,
+	filename = 'e2e-import.json',
+): Promise<void> {
+	// Clear any previous $:/Import tiddler so status transitions cleanly to 'pending' -> 'complete'
+	await page.evaluate(() => {
+		if (window.$tw?.wiki?.tiddlerExists('$:/Import')) {
+			window.$tw.wiki.deleteTiddler('$:/Import');
 		}
 	});
+	const jsonPayload = JSON.stringify(tiddlers);
+	const fileInput = page.locator('.tc-file-input-wrapper input[type="file"]').first();
+	if ((await fileInput.count()) > 0) {
+		await fileInput.setInputFiles({
+			name: filename,
+			mimeType: 'application/json',
+			buffer: Buffer.from(jsonPayload, 'utf8'),
+		});
+	} else {
+		// Notebook theme hides the sidebar Tools tab by default; .tc-dropzone is always mounted
+		// and executes the exact same TW5 FileReader -> deserializer -> upgrader -> $:/Import flow.
+		await page.evaluate(
+			({ payload, name }: { payload: string; name: string }) => {
+				const dropzone = document.querySelector('.tc-dropzone') || document.body;
+				const dt = new DataTransfer();
+				dt.items.add(new File([payload], name, { type: 'application/json' }));
+				const dropEvt = new DragEvent('drop', {
+					bubbles: true,
+					cancelable: true,
+					dataTransfer: dt,
+				});
+				dropzone.dispatchEvent(dropEvt);
+			},
+			{ payload: jsonPayload, name: filename },
+		);
+	}
+
+	// Wait for $:/Import to finish parsing and enter 'pending' state before clicking Import
+	await page.waitForFunction(
+		() => window.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status === 'pending',
+		undefined,
+		{ timeout: 15_000 },
+	);
+
+	const importBtn = page
+		.locator('.tc-tiddler-frame[data-tiddler-title="$:/Import"] button', {
+			hasText: /^Import$/,
+		})
+		.first();
+	await expect(importBtn).toBeVisible({ timeout: 15_000 });
+	await importBtn.scrollIntoViewIfNeeded();
+	await importBtn.click();
+
+	// Wait for import confirmation ("The following tiddlers were imported")
+	await page.waitForFunction(
+		() => {
+			const status = window.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status;
+			return status === 'complete';
+		},
+		undefined,
+		{ timeout: 15_000 },
+	);
+}
+
+/**
+ * Clicks the real `.tc-plugin-reload-warning[role="alert"]` action button
+ * ("Reload now to activate" / "Reload now to apply") and awaits the single reload.
+ */
+export async function clickPluginReloadBannerAndWait(
+	page: Page,
+	passphrase?: string,
+): Promise<void> {
+	const banner = page.locator('.tc-plugin-reload-warning[role="alert"]');
+	await expect(banner).toBeVisible({ timeout: 15_000 });
+	const reloadBtn = banner.locator('button', { hasText: /Reload now/i }).first();
+	await expect(reloadBtn).toBeVisible({ timeout: 15_000 });
+	await reloadAndWait(page, () => reloadBtn.click(), { passphrase });
 }

@@ -4,6 +4,7 @@ import {
 	expect,
 	getTiddler,
 	putTiddler,
+	reloadAndWait,
 	test,
 	unlockFreshWiki,
 	unlockPrompt,
@@ -157,14 +158,13 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		const lockNowBtn = page.locator('[data-testid="lock-now-btn"]');
 		await expect(lockNowBtn).toBeVisible();
 
-		await Promise.all([
-			page.waitForNavigation({ waitUntil: 'domcontentloaded' }),
-			lockNowBtn.click(),
-		]);
+		await reloadAndWait(
+			page,
+			() => lockNowBtn.click(),
+			{ passphrase },
+		);
 
-		// Re-unlock after hard lock reload
-		await unlockPrompt(page, passphrase);
-		await waitForWikiReady(page);
+		// Verify open draft survived lock-reload intact
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
 		// Verify open draft survived lock-reload intact
