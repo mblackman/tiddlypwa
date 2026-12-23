@@ -352,3 +352,26 @@ Deno.test('Bug #11: registers pagehide lifecycle listener and does NOT register 
 		h.cleanup();
 	}
 });
+
+Deno.test('_reloadAfterFlush aborts reload and alerts when flushLocalWrites times out (returns false)', async () => {
+	const h = await createMainHarness({ preRegisterCoreRefresh: true });
+	try {
+		const alerts: string[] = [];
+		h.adaptor.logger = { log() {}, alert: (msg: string) => alerts.push(String(msg)) };
+		let allowDrain = false;
+		h.adaptor.flushLocalWrites = () => Promise.resolve(allowDrain);
+
+		h.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		await new Promise((r) => setTimeout(r, 20));
+		assertEquals(h.getLocationReloadCount(), 0, 'Must NOT reload when flushLocalWrites returns false');
+		assertEquals(alerts.length, 1, 'Must alert user that local saves are still finishing');
+
+		// Once saves finish, retrying reload succeeds
+		allowDrain = true;
+		h.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		await new Promise((r) => setTimeout(r, 20));
+		assertEquals(h.getLocationReloadCount(), 1, 'Reload must succeed once flushLocalWrites returns true');
+	} finally {
+		h.cleanup();
+	}
+});

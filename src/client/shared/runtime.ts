@@ -422,6 +422,12 @@ export interface PwaStorageHost {
 	_isLockingVault: boolean;
 	storageInfoTimer: ReturnType<typeof setTimeout> | null;
 	syncTimer: ReturnType<typeof setTimeout> | null;
+	unsyncedRefreshTimer?: ReturnType<typeof setTimeout> | null;
+	broadcastBatchTimer?: ReturnType<typeof setTimeout> | null;
+	_pendingBroadcastTitles?: Set<string>;
+	_pendingBroadcastDeleted?: Set<string>;
+	_syncDeferStartMs?: number;
+	_learnedPushMaxDecodedBytes?: Map<string, number>;
 	wakeTimer?: ReturnType<typeof setTimeout>;
 	visibilityTimer?: ReturnType<typeof setTimeout>;
 	tabChangesReflTimer?: ReturnType<typeof setTimeout>;
@@ -452,7 +458,7 @@ export interface PwaStorageHost {
 	registerTitleHash(title: string, thash: ArrayBuffer, b64: string): void;
 	trackIdbWrite<T>(promise: Promise<T>): Promise<T>;
 	drainPendingWrites(): Promise<void>;
-	flushLocalWrites(timeoutMs?: number): Promise<void>;
+	flushLocalWrites(timeoutMs?: number): Promise<boolean | void>;
 	firstChange(): Promise<void>;
 
 	// Storage accessors
@@ -626,6 +632,9 @@ export interface PwaStorageHost {
 		message?: string;
 	}): string;
 	refreshUnsyncedCount(overrides?: Record<string, unknown>): Promise<string>;
+	scheduleRefreshUnsyncedCount?(delayMs?: number): void;
+	queueTabBroadcast?(title: string, deleted?: boolean): void;
+	flushTabBroadcasts?(): void;
 	reflectSyncServers(): Promise<void>;
 	reflectPushStatus(): Promise<void>;
 	reflectSplashCache(): void;

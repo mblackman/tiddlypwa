@@ -90,9 +90,16 @@ export function updateSyncUiStatus(
 		state = 'dirty';
 	}
 
-	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncState', text: state });
-	host.wiki.addTiddler({ title: '$:/status/TiddlyPWALastSyncError', text: host.lastSyncError });
-	host.wiki.addTiddler({ title: '$:/status/TiddlyPWAUnsyncedCount', text: String(host.lastUnsyncedCount) });
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWASyncState', '') !== state) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncState', text: state });
+	}
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWALastSyncError', '') !== host.lastSyncError) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALastSyncError', text: host.lastSyncError });
+	}
+	const unsyncedText = String(host.lastUnsyncedCount);
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWAUnsyncedCount', '') !== unsyncedText) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAUnsyncedCount', text: unsyncedText });
+	}
 
 	if (typeof document !== 'undefined' && document.body) {
 		for (const cls of ['local-only', 'offline', 'syncing', 'dirty', 'error', 'synced']) {
@@ -226,13 +233,27 @@ export async function refreshOversizedStatus(
 	return { count: titles.length, titles };
 }
 
+export function setSyncProgress(host: PwaStorageHost, text: string): void {
+	if (!host.wiki) return;
+	const next = text ? String(text) : '';
+	if (host.wiki.getTiddlerText('$:/status/TiddlyPWASyncProgress', '') !== next) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncProgress', text: next });
+	}
+}
+
 export async function refreshUnsyncedCount(
 	host: PwaStorageHost,
 	overrides: Record<string, unknown> = {},
 ): Promise<string> {
+	if (host.unsyncedRefreshTimer) {
+		clearTimeout(host.unsyncedRefreshTimer);
+		host.unsyncedRefreshTimer = null;
+	}
 	if (!host.db) {
-		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
-		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+		if (host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0') {
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+		}
 		return updateSyncUiStatus(host, { ...overrides, serverCount: 0, unsyncedCount: 0 });
 	}
 	const server = await host.getPrimarySyncServer();
@@ -240,42 +261,54 @@ export async function refreshUnsyncedCount(
 	let unsyncedCount = 0;
 	let dirtyRecords: Array<Record<string, unknown>> | undefined;
 	if (serverCount > 0) {
-		let rawDirtyCount = 0;
-		if (host.store && host.store.db === host.db) {
-			try {
-				rawDirtyCount = await host.store.countDirtyFromIndex();
-			} catch (_e) {
-				rawDirtyCount = host.store.dirtyCount;
-			}
+		const hasHydratedStore = Boolean(host.store && host.store.db === host.db && host.store.countersHydrated);
+		const hadOversizedUi = host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0';
+		if (hasHydratedStore && host.store!.oversizedCount === 0 && !hadOversizedUi) {
+			unsyncedCount = Math.max(0, host.store!.dirtyCount);
 		} else {
-			dirtyRecords = await readDirtyRecords(host);
-			rawDirtyCount = dirtyRecords.filter(
-				(tid) =>
-					!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
-			).length;
-		}
-		if (rawDirtyCount > 0) {
-			if (!dirtyRecords) {
+			let rawDirtyCount = 0;
+			if (host.store && host.store.db === host.db) {
+				try {
+					rawDirtyCount = await host.store.countDirtyFromIndex();
+				} catch (_e) {
+					rawDirtyCount = host.store.dirtyCount;
+				}
+			} else {
 				dirtyRecords = await readDirtyRecords(host);
-			}
-			const oversizedRes = await refreshOversizedStatus(host, dirtyRecords);
-			unsyncedCount = Math.max(
-				0,
-				dirtyRecords.filter(
+				rawDirtyCount = dirtyRecords.filter(
 					(tid) =>
-						tid.oversizedError !== true &&
 						!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
-				).length,
-			);
-			if (oversizedRes.count === 0 && rawDirtyCount > 0 && unsyncedCount === 0) {
-				unsyncedCount = rawDirtyCount;
+				).length;
 			}
-		} else {
-			if (host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0') {
-				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
-				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+			if (rawDirtyCount > 0) {
+				if (!dirtyRecords) {
+					dirtyRecords = await readDirtyRecords(host);
+				}
+				const oversizedRes = await refreshOversizedStatus(host, dirtyRecords);
+				if (host.store && host.store.db === host.db) {
+					host.store.oversizedCount = oversizedRes.count;
+				}
+				unsyncedCount = Math.max(
+					0,
+					dirtyRecords.filter(
+						(tid) =>
+							tid.oversizedError !== true &&
+							!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
+					).length,
+				);
+				if (oversizedRes.count === 0 && rawDirtyCount > 0 && unsyncedCount === 0) {
+					unsyncedCount = rawDirtyCount;
+				}
+			} else {
+				if (host.store && host.store.db === host.db) {
+					host.store.oversizedCount = 0;
+				}
+				if (hadOversizedUi) {
+					host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
+					host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+				}
+				unsyncedCount = 0;
 			}
-			unsyncedCount = 0;
 		}
 	}
 	return updateSyncUiStatus(host, {
@@ -283,6 +316,21 @@ export async function refreshUnsyncedCount(
 		serverCount,
 		unsyncedCount,
 	});
+}
+
+export function scheduleRefreshUnsyncedCount(host: PwaStorageHost, delayMs = 150): void {
+	if (host.unsyncedRefreshTimer) return;
+	host.unsyncedRefreshTimer = setTimeout(() => {
+		host.unsyncedRefreshTimer = null;
+		const $tw = getTw();
+		const syncerBusy = Boolean(
+			$tw?.syncer && (($tw.syncer.numTasksInProgress || 0) > 0 || $tw.syncer.isDirty?.()),
+		);
+		if (!host.isSyncing) {
+			setSyncProgress(host, syncerBusy ? 'Saving locally...' : '');
+		}
+		refreshUnsyncedCount(host).catch(() => {});
+	}, delayMs);
 }
 
 export async function reflectSyncServers(host: PwaStorageHost): Promise<void> {
@@ -385,7 +433,7 @@ export function reflectSplashCache(host: PwaStorageHost): void {
 
 const syncerThrottleState = new WeakMap<object, { depth: number; origThrottle: number }>();
 
-export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000): Promise<void> {
+export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000): Promise<boolean> {
 	const $tw = getTw();
 	const deadline = Date.now() + timeoutMs;
 	const syncer = $tw?.syncer as
@@ -401,10 +449,17 @@ export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000):
 		if (!syncer) return false;
 		return Boolean(syncer.isDirty?.());
 	};
+	const flushPendingUi = async () => {
+		host.flushTabBroadcasts?.();
+		if (host.unsyncedRefreshTimer) {
+			await refreshUnsyncedCount(host).catch(() => {});
+		}
+	};
 	if (!host.isReady()) {
 		await host.drainPendingWrites();
 		await host.flushPendingPluginSnapshot?.();
-		return;
+		await flushPendingUi();
+		return true;
 	}
 	let acquiredThrottleOverride = false;
 	if (syncer && typeof syncer.throttleInterval === 'number') {
@@ -440,13 +495,18 @@ export async function flushLocalWrites(host: PwaStorageHost, timeoutMs = 10000):
 				const postInFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
 				const postPending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
 				if (postInFlight === 0 && postPending === 0 && !isSyncerDirty()) {
-					return;
+					await flushPendingUi();
+					return true;
 				}
 			}
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
 		await host.drainPendingWrites();
 		await host.flushPendingPluginSnapshot?.();
+		await flushPendingUi();
+		const finalInFlight = syncer ? (syncer.numTasksInProgress || 0) : 0;
+		const finalPending = host._pendingIdbWrites ? host._pendingIdbWrites.size : 0;
+		return finalInFlight === 0 && finalPending === 0 && !isSyncerDirty();
 	} finally {
 		if (acquiredThrottleOverride && syncer) {
 			const state = syncerThrottleState.get(syncer);
@@ -557,6 +617,7 @@ export async function syncOneUnlocked(
 
 	const pushPayloads: PushChangePayload[] = [];
 	const localChangesByHash = new Map<string, Record<string, unknown>>();
+	let hasAnyBlobChanges = false;
 	for (const tid of changes) {
 		const thash = tid.thash as ArrayBuffer | Uint8Array | undefined;
 		if (!thash || (host.storyListHash && arrayEq(thash, host.storyListHash))) continue;
@@ -566,14 +627,13 @@ export async function syncOneUnlocked(
 		const mtime = tid.mtime;
 		const deleted = tid.deleted;
 		const b64hash = await b64enc(thash);
-		let sbiv = tid.sbiv as ArrayBuffer | Uint8Array | undefined;
-		let sbct = tid.sbct as ArrayBuffer | Uint8Array | undefined;
-		if ((!sbiv || !sbct) && tid.hasBlob) {
-			const blobRec = await host.getBlobRecord(thash);
-			if (blobRec) {
-				sbiv = blobRec.sbiv;
-				sbct = blobRec.sbct;
-			}
+		const inlineSbiv = tid.sbiv as ArrayBuffer | Uint8Array | undefined;
+		const inlineSbct = tid.sbct as ArrayBuffer | Uint8Array | undefined;
+		const estBlobBytes = inlineSbct
+			? (inlineSbiv?.byteLength || 0) + inlineSbct.byteLength
+			: (tid.hasBlob ? (typeof tid.blobSize === 'number' && tid.blobSize > 0 ? tid.blobSize + 12 : 0) : 0);
+		if (tid.hasBlob || Boolean(inlineSbct)) {
+			hasAnyBlobChanges = true;
 		}
 		const isDeleted = Boolean(deleted);
 		const hasSyncedSeq = typeof tid.syncedSeq === 'number' && tid.syncedSeq > 0;
@@ -583,14 +643,10 @@ export async function syncOneUnlocked(
 		const decodedBytes = (thash.byteLength || 0) +
 			(iv?.byteLength || 0) +
 			(ct?.byteLength || 0) +
-			(sbiv?.byteLength || 0) +
-			(sbct?.byteLength || 0);
+			estBlobBytes;
+		// Lightweight descriptor: iv/ct/sbiv/sbct are base64-encoded lazily per batch in materializeBatch.
 		const tidjson: PushChangePayload = {
 			thash: b64hash,
-			ct: ct ? await b64enc(ct) : null,
-			iv: iv ? await b64enc(iv) : null,
-			sbct: sbct ? await b64enc(sbct) : null,
-			sbiv: sbiv ? await b64enc(sbiv) : null,
 			mtime: mtime instanceof Date ? mtime.toISOString() : new Date((mtime as string | number) || 0).toISOString(),
 			deleted: isDeleted,
 			...(isDeleted && iv && ct ? { retainPayload: true } : {}),
@@ -600,10 +656,7 @@ export async function syncOneUnlocked(
 			_decodedBytes: decodedBytes,
 		};
 		pushPayloads.push(tidjson);
-		localChangesByHash.set(b64hash, {
-			...tid,
-			...(sbiv && sbct ? { sbiv, sbct } : {}),
-		});
+		localChangesByHash.set(b64hash, tid);
 	}
 
 	if (host.deviceRevoked) throw new Error(KNOWN_ERRORS.EDEVICEREVOKED);
@@ -612,7 +665,7 @@ export async function syncOneUnlocked(
 	const isBulkSync = Boolean(
 		all ||
 			pushPayloads.length >= WAKE_LOCK_BULK_SYNC_THRESHOLD ||
-			pushPayloads.some((c) => Boolean(c.sbct)),
+			hasAnyBlobChanges,
 	);
 	const acquiredSyncWakeLock = isBulkSync && Boolean(host.wakeLock && wakeLockMod);
 	if (acquiredSyncWakeLock && wakeLockMod) {
@@ -629,17 +682,10 @@ export async function syncOneUnlocked(
 	const rpc: SyncRpcCaller = {
 		postJson: async <T>(body: Record<string, unknown>, rpcOpts: { keepalive?: boolean } = {}): Promise<T> => {
 			host.syncAbort = new AbortController();
-			const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : null;
-			const syncSignal = (typeof AbortSignal.any === 'function' && timeoutSignal)
-				? AbortSignal.any([host.syncAbort.signal, timeoutSignal])
-				: host.syncAbort.signal;
-			let syncTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
-			if (!AbortSignal.any || !timeoutSignal) {
-				syncTimeoutTimer = setTimeout(() => host.syncAbort?.abort(), 30000);
-			}
 			const bodyStr = JSON.stringify(body);
 			const bodyBytes = utfenc.encode(bodyStr).byteLength;
 			const useKeepalive = Boolean((rpcOpts.keepalive ?? wantKeepalive) && bodyBytes < KEEPALIVE_MAX_BYTES);
+			const timeoutMs = Math.min(180_000, Math.max(30_000, 30_000 + Math.ceil(bodyBytes / (100 * 1024)) * 1000));
 			const doPost = async (retriedTimeSync = false, retriedReplay = false): Promise<T> => {
 				const signedHeaders = await host.buildSignedDeviceHeaders({
 					method: 'POST',
@@ -647,74 +693,107 @@ export async function syncOneUnlocked(
 					op: String(body.op || ''),
 					bodyStr,
 				});
-				const resp = await fetch(url, {
-					signal: syncSignal,
-					method: 'POST',
-					...(useKeepalive ? { keepalive: true } : {}),
-					headers: {
-						'Content-Type': 'application/json',
-						...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-						...signedHeaders,
-					},
-					body: bodyStr,
-				});
-				const serverTimeRaw = resp.headers?.get?.('x-server-time');
-				if (serverTimeRaw) {
-					const serverMs = Number(serverTimeRaw);
-					if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
-						host._serverClockOffsetMs = serverMs - Date.now();
-					}
+				const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : null;
+				const fallbackCtrl = !AbortSignal.any || !timeoutSignal ? new AbortController() : null;
+				let timedOut = false;
+				let syncTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+				if (fallbackCtrl) {
+					syncTimeoutTimer = setTimeout(() => {
+						timedOut = true;
+						fallbackCtrl.abort();
+					}, timeoutMs);
 				}
-				if (!resp.ok) {
-					const errJson = await resp
-						.json()
-						.then((d: Record<string, unknown>) => d)
-						.catch(() => ({} as Record<string, unknown>));
-					const errCode = typeof errJson?.error === 'string'
-						? errJson.error
-						: (resp.status === 413 ? 'ETOOLARGE' : null);
-					if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
-						host.handleUpgradeRequired?.();
-						throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
+				const syncSignal = (typeof AbortSignal.any === 'function' && timeoutSignal)
+					? AbortSignal.any([host.syncAbort!.signal, timeoutSignal])
+					: (fallbackCtrl
+						? (typeof AbortSignal.any === 'function'
+							? AbortSignal.any([host.syncAbort!.signal, fallbackCtrl.signal])
+							: fallbackCtrl.signal)
+						: host.syncAbort!.signal);
+				try {
+					const resp = await fetch(url, {
+						signal: syncSignal,
+						method: 'POST',
+						...(useKeepalive ? { keepalive: true } : {}),
+						headers: {
+							'Content-Type': 'application/json',
+							...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
+							...signedHeaders,
+						},
+						body: bodyStr,
+					});
+					const serverTimeRaw = resp.headers?.get?.('x-server-time');
+					if (serverTimeRaw) {
+						const serverMs = Number(serverTimeRaw);
+						if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+							host._serverClockOffsetMs = serverMs - Date.now();
+						}
 					}
-					if (errCode === 'ETIMESYNC' && !retriedTimeSync) {
-						return await doPost(true, retriedReplay);
+					if (!resp.ok) {
+						const errJson = await resp
+							.json()
+							.then((d: Record<string, unknown>) => d)
+							.catch(() => ({} as Record<string, unknown>));
+						const errCode = typeof errJson?.error === 'string'
+							? errJson.error
+							: (resp.status === 413 ? 'ETOOLARGE' : null);
+						if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
+							host.handleUpgradeRequired?.();
+							throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
+						}
+						if (errCode === 'ETIMESYNC' && !retriedTimeSync) {
+							return await doPost(true, retriedReplay);
+						}
+						if (resp.status === 401 && errCode === 'EREPLAY' && !retriedReplay) {
+							return await doPost(retriedTimeSync, true);
+						}
+						if (errCode === 'EPAIRINGREQUIRED') {
+							handleDevicePairingRequired(host, server, 'EPAIRINGREQUIRED');
+						} else if (errCode === 'EDEVICEUNREGISTERED') {
+							handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
+						} else if (errCode === 'EDEVICEREVOKED') {
+							await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
+						}
+						const err = new Error(
+							(errCode && (KNOWN_ERRORS[errCode] || errCode)) || 'Server returned error ' + resp.status,
+						) as Error & { status?: number; code?: string };
+						err.status = resp.status;
+						if (errCode) err.code = errCode;
+						throw err;
 					}
-					if (resp.status === 401 && errCode === 'EREPLAY' && !retriedReplay) {
-						return await doPost(retriedTimeSync, true);
+					const json = (await resp.json()) as T;
+					if (Array.isArray(body.ackPatches) && body.ackPatches.length > 0) {
+						for (const pId of body.ackPatches as string[]) {
+							host.ackedPatchIds.delete(pId);
+						}
 					}
-					if (errCode === 'EPAIRINGREQUIRED') {
-						handleDevicePairingRequired(host, server, 'EPAIRINGREQUIRED');
-					} else if (errCode === 'EDEVICEUNREGISTERED') {
-						handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
-					} else if (errCode === 'EDEVICEREVOKED') {
-						await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
+					return json;
+				} catch (fetchErr) {
+					const isTimeoutAbort = timedOut ||
+						Boolean(timeoutSignal?.aborted && !host.syncAbort?.signal.aborted) ||
+						(fetchErr as { name?: string } | null)?.name === 'TimeoutError';
+					if (isTimeoutAbort) {
+						const timeoutErr = new Error('Sync request timed out') as Error & { code?: string; isTimeout?: boolean };
+						timeoutErr.name = 'TimeoutError';
+						timeoutErr.code = 'ETIMEOUT';
+						timeoutErr.isTimeout = true;
+						throw timeoutErr;
 					}
-					const err = new Error(
-						(errCode && (KNOWN_ERRORS[errCode] || errCode)) || 'Server returned error ' + resp.status,
-					) as Error & { status?: number; code?: string };
-					err.status = resp.status;
-					if (errCode) err.code = errCode;
-					throw err;
+					throw fetchErr;
+				} finally {
+					if (syncTimeoutTimer) clearTimeout(syncTimeoutTimer);
 				}
-				const json = (await resp.json()) as T;
-				if (Array.isArray(body.ackPatches) && body.ackPatches.length > 0) {
-					for (const pId of body.ackPatches as string[]) {
-						host.ackedPatchIds.delete(pId);
-					}
-				}
-				return json;
 			};
 			try {
 				return await doPost(false, false);
 			} catch (e) {
-				const errObj = e as { status?: number; code?: string; name?: string; message?: string } | null;
-				if (errObj?.name === 'AbortError') throw e;
+				const errObj = e as
+					| { status?: number; code?: string; name?: string; message?: string; isTimeout?: boolean }
+					| null;
+				if (errObj?.name === 'AbortError' || errObj?.name === 'TimeoutError' || errObj?.isTimeout) throw e;
 				if (errObj?.status === 413 || errObj?.code === 'ETOOLARGE') throw e;
 				if (errObj?.message && Object.values(KNOWN_ERRORS).includes(errObj.message)) throw e;
 				throw new FetchError(e);
-			} finally {
-				if (syncTimeoutTimer) clearTimeout(syncTimeoutTimer);
 			}
 		},
 	};
@@ -817,6 +896,9 @@ export async function syncOneUnlocked(
 					const pDirty = prev?.dirty === 1 ? 1 : 0;
 					const nDirty = next?.dirty === 1 ? 1 : 0;
 					host.store.dirtyCount = Math.max(0, host.store.dirtyCount + (nDirty - pDirty));
+					const pOversized = prev?.dirty === 1 && prev?.oversizedError === true ? 1 : 0;
+					const nOversized = next?.dirty === 1 && next?.oversizedError === true ? 1 : 0;
+					host.store.oversizedCount = Math.max(0, host.store.oversizedCount + (nOversized - pOversized));
 					const pTrash = Boolean(prev && prev.deleted === 1 && prev.iv && prev.ct);
 					const nTrash = Boolean(next && next.deleted === 1 && next.iv && next.ct);
 					const pB = pTrash
@@ -1189,6 +1271,11 @@ export async function syncOneUnlocked(
 
 	try {
 		if (pushPayloads.length > 0) {
+			const serverSyncKey = getServerSyncKey(server);
+			const learnedMaxBytes = host._learnedPushMaxDecodedBytes?.get(serverSyncKey);
+			if (pushPayloads.length > 1) {
+				setSyncProgress(host, `Uploading 0 / ${pushPayloads.length.toLocaleString()}...`);
+			}
 			pushResult = await runChunkedSyncPush({
 				rpc,
 				token,
@@ -1198,6 +1285,56 @@ export async function syncOneUnlocked(
 				changes: pushPayloads,
 				ackPatches: ackPatchesPayload,
 				keepalive: wantKeepalive,
+				...(typeof learnedMaxBytes === 'number' && learnedMaxBytes > 0
+					? { maxDecodedBytesPerBatch: learnedMaxBytes }
+					: {}),
+				materializeBatch: async (batch) => {
+					const materialized: PushChangePayload[] = [];
+					for (const item of batch) {
+						const tid = localChangesByHash.get(item.thash);
+						if (!tid) {
+							materialized.push(item);
+							continue;
+						}
+						const thash = tid.thash as ArrayBuffer | Uint8Array;
+						const iv = tid.iv as ArrayBuffer | Uint8Array | undefined;
+						const ct = tid.ct as ArrayBuffer | Uint8Array | undefined;
+						let sbiv = tid.sbiv as ArrayBuffer | Uint8Array | undefined;
+						let sbct = tid.sbct as ArrayBuffer | Uint8Array | undefined;
+						if ((!sbiv || !sbct) && tid.hasBlob) {
+							const blobRec = await host.getBlobRecord(thash);
+							if (blobRec) {
+								sbiv = blobRec.sbiv;
+								sbct = blobRec.sbct;
+							}
+						}
+						const decodedBytes = (thash.byteLength || 0) +
+							(iv?.byteLength || 0) +
+							(ct?.byteLength || 0) +
+							(sbiv?.byteLength || 0) +
+							(sbct?.byteLength || 0);
+						materialized.push({
+							...item,
+							iv: iv ? await b64enc(iv) : null,
+							ct: ct ? await b64enc(ct) : null,
+							sbiv: sbiv ? await b64enc(sbiv) : null,
+							sbct: sbct ? await b64enc(sbct) : null,
+							_decodedBytes: decodedBytes,
+						});
+					}
+					return materialized;
+				},
+				onProgress: ({ uploaded, total }) => {
+					if (total > 1) {
+						setSyncProgress(host, `Uploading ${uploaded.toLocaleString()} / ${total.toLocaleString()}...`);
+					}
+				},
+				onMaxDecodedBytesAdjusted: (nextMaxBytes) => {
+					if (!host._learnedPushMaxDecodedBytes) {
+						host._learnedPushMaxDecodedBytes = new Map();
+					}
+					host._learnedPushMaxDecodedBytes.set(serverSyncKey, nextMaxBytes);
+				},
 				onItemOversized: async (item) => {
 					const snap = localChangesByHash.get(item.thash);
 					const rawThash = snap?.thash ? toBufferSource(snap.thash as ArrayBuffer | Uint8Array) : b64dec(item.thash);
@@ -1205,6 +1342,7 @@ export async function syncOneUnlocked(
 					const snapMs = snap?.mtime instanceof Date
 						? snap.mtime.getTime()
 						: (snap?.mtime ? new Date(snap.mtime as string | number).getTime() : 0);
+					let newlyQuarantined = false;
 					await new Promise<void>((resolve, reject) => {
 						const txn = host.db!.transaction('tiddlers', 'readwrite');
 						const store = txn.objectStore('tiddlers');
@@ -1217,6 +1355,9 @@ export async function syncOneUnlocked(
 								: new Date((current.mtime as string | number) || 0).getTime();
 							// Only quarantine if not concurrently edited during fetch.
 							if (!snapMs || curMs === snapMs) {
+								if (current.dirty === 1 && current.oversizedError !== true) {
+									newlyQuarantined = true;
+								}
 								current.oversizedError = true;
 								store.put(current);
 							}
@@ -1224,6 +1365,9 @@ export async function syncOneUnlocked(
 						txn.oncomplete = () => resolve();
 						txn.onerror = () => reject(txn.error);
 					});
+					if (newlyQuarantined && host.store && host.store.countersHydrated) {
+						host.store.oversizedCount += 1;
+					}
 					const knownTitle = host.hashB64ToTitle.get(item.thash) || item.thash;
 					host.logger.alert(
 						`Skipped oversized tiddler "${knownTitle}" (413 ETOOLARGE). Edit to reduce size or delete to resume syncing it.`,
@@ -1547,6 +1691,9 @@ export async function syncManyUnlocked(
 				const err = e as { name?: string; message?: string; code?: string } | null;
 				if (err?.name === 'AbortError') {
 					lastError = 'Sync cancelled or timed out';
+				} else if (err?.name === 'TimeoutError' || err?.code === 'ETIMEOUT') {
+					lastError = 'Sync timed out waiting for the server';
+					host.logger.alert(`Sync with server "${server.url}" timed out. Retry to continue uploading remaining items.`);
 				} else if (err?.name === 'FetchError') {
 					lastError = `Could not reach sync server "${server.url}"`;
 					if (!host.hadFetchError) {
@@ -1594,6 +1741,7 @@ export async function syncManyUnlocked(
 		host.scheduleWatcherSync();
 	} finally {
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncing', text: 'no' });
+		setSyncProgress(host, '');
 		if (typeof document !== 'undefined' && document.body) {
 			$tw.utils.removeClass(document.body, 'tiddlypwa-syncing');
 		}

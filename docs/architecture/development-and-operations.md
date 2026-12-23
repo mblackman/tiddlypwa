@@ -203,7 +203,7 @@ The container entrypoint multiplexes commands:
 | `VAPID_SUBJECT`         | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
 | `SCHEDULER_INTERVAL_MS` | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
 | `TRUST_PROXY`           | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
-| `MAX_BODY_BYTES`        | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
+| `MAX_BODY_BYTES`        | _(Env only)_          | `75497472` (72 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
 | `MAX_SSE_PER_WIKI`      | _(Env only)_          | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)      |
 | `MAX_SSE_TOTAL`         | _(Env only)_          | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)      |
 | `CORS_ORIGIN`           | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
@@ -279,6 +279,7 @@ TiddlyPWA's real-time SSE endpoint (`GET /api/events`) emits `Content-Type: text
 Key requirements for Nginx:
 
 - **SSE Buffering Disabled**: Set `proxy_buffering off;` and `proxy_cache off;` on `/api/events` (and `/tid.dly` for streamed sync responses). Nginx also honors TiddlyPWA's `X-Accel-Buffering: no` response header automatically.
+- **Request Body Limit**: Raise `client_max_body_size 72m;` (Nginx defaults to `1m`, which rejects large sync batches and attachments with HTTP `413`).
 - **HTTP/1.1 & Long Read Timeout**: Use `proxy_http_version 1.1;`, clear `Connection ""`, and raise `proxy_read_timeout` (e.g. `86400s`) so idle SSE streams stay open between keepalives.
 - **Pass Through Headers**: Forward `Host`, `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto`.
 
@@ -289,6 +290,9 @@ server {
 
     ssl_certificate /etc/letsencrypt/live/notes.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/notes.example.com/privkey.pem;
+
+    # Match TiddlyPWA's 72 MiB MAX_BODY_BYTES default for bulk sync batches and binary attachments
+    client_max_body_size 72m;
 
     # Dedicated SSE location (prefix with your BASE_PATH if configured)
     location = /api/events {

@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import {
 	MAX_PUSH_BATCH_DECODED_BYTES,
 	MAX_PUSH_BATCH_ITEMS,
@@ -8,6 +8,8 @@ import {
 	runPagedSyncPull,
 	slicePushBatches,
 } from '../../src/client/sync/sync-engine.ts';
+import { refreshUnsyncedCount } from '../../src/client/sync/sync-orchestrator.ts';
+import { FetchError, type PwaStorageHost, setTw } from '../../src/client/shared/runtime.ts';
 import { META_KEY, PRIMARY_SERVER_KEY, SESSION_KEY, upgradeWikiDb } from '../../src/client/storage/idb-store.ts';
 
 function makeMockUpgradeEnv(v1Seed: {
@@ -329,4 +331,211 @@ Deno.test('Sync v2 runChunkedSyncPush and runPagedSyncPull handle multi-batch pu
 	assertEquals(drainedSnapshot, { count: 3, seq: 5 });
 	assertEquals(pullRes.finalSeq, 6);
 	assertEquals(pullRes.resetPerformed, true);
+});
+
+Deno.test('Sync v2 runChunkedSyncPush: adaptive 413 ceiling learning, lazy materializeBatch, and progress updates', async () => {
+	// 16 items x 256 KiB = 4 MiB total; proxy rejects any batch > 700 KiB decoded with HTTP 413.
+	const items: PushChangePayload[] = Array.from({ length: 16 }, (_, i) => ({
+		thash: btoa(`proxy-item-${i}`),
+		mtime: '2026-12-23T00:00:00Z',
+		deleted: false,
+		_decodedBytes: 256 * 1024,
+	}));
+
+	let err413Count = 0;
+	let seq = 0;
+	const materializedSizes: number[] = [];
+	const adjustedCaps: number[] = [];
+	const progressEvents: Array<{ uploaded: number; total: number }> = [];
+
+	const res = await runChunkedSyncPush({
+		rpc: {
+			postJson<T>(body: Record<string, unknown>): Promise<T> {
+				const batch = body.changes as PushChangePayload[];
+				const totalDecoded = batch.length * 256 * 1024;
+				if (totalDecoded > 700 * 1024) {
+					err413Count++;
+					return Promise.reject(Object.assign(new Error('HTTP 413'), { status: 413, code: 'ETOOLARGE' }));
+				}
+				const committed = batch.map((c) => ({ thash: c.thash, mtime: String(c.mtime), serverSeq: ++seq }));
+				return Promise.resolve({ committed, conflicts: [], headSeq: seq } as unknown as T);
+			},
+		},
+		token: 'tok',
+		authcode: 'auth',
+		saltB64: 'c2FsdA==',
+		changes: items,
+		materializeBatch: (batch) => {
+			materializedSizes.push(batch.length);
+			return batch.map((c) => ({ ...c, iv: 'iv', ct: 'ct' }));
+		},
+		onMaxDecodedBytesAdjusted: (cap) => adjustedCaps.push(cap),
+		onProgress: ({ uploaded, total }) => progressEvents.push({ uploaded, total }),
+	});
+
+	assertEquals(res.committedByHash.size, 16);
+	assertEquals(res.quarantinedHashes, []);
+	assert(adjustedCaps.length >= 1, 'Expected adaptive byte ceiling adjustment');
+	assert(
+		typeof res.learnedMaxDecodedBytes === 'number' && res.learnedMaxDecodedBytes <= 700 * 1024,
+		`Learned cap should be <= 700 KiB, got ${res.learnedMaxDecodedBytes}`,
+	);
+	// Initial batch probes 16 -> 8 -> 4 -> 2 (3 rejections), then remaining batches fit without repeating 413 storms
+	assert(err413Count <= 4, `Expected <= 4 total 413 probes with adaptive learning, got ${err413Count}`);
+	assert(materializedSizes.every((n) => n <= 16));
+	assertEquals(progressEvents[progressEvents.length - 1], { uploaded: 16, total: 16 });
+});
+
+Deno.test('Sync v2 runChunkedSyncPush: TimeoutError bisects multi-item batches without quarantining and propagates single-item timeout', async () => {
+	const items: PushChangePayload[] = Array.from({ length: 4 }, (_, i) => ({
+		thash: btoa(`timeout-item-${i}`),
+		mtime: '2026-12-23T00:00:00Z',
+		deleted: false,
+		_decodedBytes: 512 * 1024,
+	}));
+
+	let seq = 0;
+	const res = await runChunkedSyncPush({
+		rpc: {
+			postJson<T>(body: Record<string, unknown>): Promise<T> {
+				const batch = body.changes as PushChangePayload[];
+				if (batch.length > 2) {
+					const err = Object.assign(new Error('Sync request timed out'), {
+						name: 'TimeoutError',
+						code: 'ETIMEOUT',
+						isTimeout: true,
+					});
+					return Promise.reject(err);
+				}
+				const committed = batch.map((c) => ({ thash: c.thash, mtime: String(c.mtime), serverSeq: ++seq }));
+				return Promise.resolve({ committed, conflicts: [], headSeq: seq } as unknown as T);
+			},
+		},
+		token: 'tok',
+		authcode: 'auth',
+		saltB64: 'c2FsdA==',
+		changes: items,
+	});
+	assertEquals(res.committedByHash.size, 4);
+	assertEquals(res.quarantinedHashes, []);
+
+	// Single-item timeout must propagate (never quarantine)
+	await assertRejects(
+		() =>
+			runChunkedSyncPush({
+				rpc: {
+					postJson: () =>
+						Promise.reject(
+							Object.assign(new Error('Sync request timed out'), {
+								name: 'TimeoutError',
+								code: 'ETIMEOUT',
+								isTimeout: true,
+							}),
+						),
+				},
+				token: 'tok',
+				authcode: 'auth',
+				saltB64: 'c2FsdA==',
+				changes: [items[0]],
+			}),
+		Error,
+		'timed out',
+	);
+});
+
+Deno.test('Sync v2 runChunkedSyncPush: CORS-less proxy FetchError probes 1 item, learns cap when online, and fails fast when offline', async () => {
+	const items: PushChangePayload[] = Array.from({ length: 6 }, (_, i) => ({
+		thash: btoa(`cors-proxy-${i}`),
+		mtime: '2026-12-23T00:00:00Z',
+		deleted: false,
+		_decodedBytes: 200 * 1024,
+	}));
+
+	// Case 1: proxy drops batches > 500 KiB without CORS headers (throws FetchError)
+	let seq = 0;
+	const res = await runChunkedSyncPush({
+		rpc: {
+			postJson<T>(body: Record<string, unknown>): Promise<T> {
+				const batch = body.changes as PushChangePayload[];
+				if (batch.length * 200 * 1024 > 500 * 1024) {
+					return Promise.reject(new FetchError(new TypeError('Failed to fetch')));
+				}
+				const committed = batch.map((c) => ({ thash: c.thash, mtime: String(c.mtime), serverSeq: ++seq }));
+				return Promise.resolve({ committed, conflicts: [], headSeq: seq } as unknown as T);
+			},
+		},
+		token: 'tok',
+		authcode: 'auth',
+		saltB64: 'c2FsdA==',
+		changes: items,
+	});
+	assertEquals(res.committedByHash.size, 6);
+	assertEquals(res.quarantinedHashes, []);
+
+	// Case 2: server is genuinely unreachable -> 1 probe fails fast (only 2 total calls: initial + 1-item probe)
+	let offlineCalls = 0;
+	await assertRejects(
+		() =>
+			runChunkedSyncPush({
+				rpc: {
+					postJson: () => {
+						offlineCalls++;
+						return Promise.reject(new FetchError(new TypeError('Failed to fetch')));
+					},
+				},
+				token: 'tok',
+				authcode: 'auth',
+				saltB64: 'c2FsdA==',
+				changes: items,
+			}),
+		FetchError,
+	);
+	assertEquals(offlineCalls, 2, 'Offline server must fail fast after 1 single-item probe');
+});
+
+Deno.test('refreshUnsyncedCount uses O(1) IdbStore counters with zero by_dirty.getAll scans when oversizedCount === 0', async () => {
+	const tiddlers = new Map<string, { fields: Record<string, unknown> }>();
+	const mockTw = {
+		utils: {
+			addClass() {},
+			removeClass() {},
+			stringifyList: (l: string[]) => l.join(' '),
+		},
+	};
+	setTw(mockTw as unknown as Parameters<typeof setTw>[0]);
+
+	let getDirtyCalls = 0;
+	const fakeDb = {} as IDBDatabase;
+	const host = {
+		db: fakeDb,
+		store: {
+			db: fakeDb,
+			countersHydrated: true,
+			dirtyCount: 42,
+			oversizedCount: 0,
+			countDirtyFromIndex: () => Promise.resolve(42),
+			getDirtyTiddlers: () => {
+				getDirtyCalls++;
+				return Promise.resolve([]);
+			},
+		},
+		wiki: {
+			getTiddlerText: (title: string, def = '') => String(tiddlers.get(title)?.fields.text ?? def),
+			addTiddler: (t: Record<string, unknown>) => {
+				tiddlers.set(String(t.title), { fields: t });
+			},
+			filterTiddlers: () => [],
+		},
+		getPrimarySyncServer: () => Promise.resolve({ url: 'https://srv/tid.dly', token: 'tok', lastSeq: 0 }),
+		syncAppBadge() {},
+		isSyncing: false,
+		lastServerCount: 0,
+		lastUnsyncedCount: 0,
+		lastSyncError: '',
+	} as unknown as PwaStorageHost;
+
+	const state = await refreshUnsyncedCount(host);
+	assertEquals(state, 'dirty');
+	assertEquals(getDirtyCalls, 0, 'Must NOT call getDirtyTiddlers (by_dirty.getAll) when oversizedCount === 0');
+	assertEquals(tiddlers.get('$:/status/TiddlyPWAUnsyncedCount')?.fields.text, '42');
 });

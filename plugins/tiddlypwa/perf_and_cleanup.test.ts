@@ -521,3 +521,28 @@ Deno.test('Export hydration completeness: exportSingleFile hydrates skinny binar
 		URL.revokeObjectURL = origRevoke;
 	}
 });
+
+Deno.test('Malformed Base64 in binary-typed tiddler saves cleanly via raw UTF-8 fallback without throwing', async () => {
+	const h = createPerfHarness();
+	const origCreate = URL.createObjectURL;
+	const origRevoke = URL.revokeObjectURL;
+	URL.createObjectURL = h.mockURL.createObjectURL;
+	URL.revokeObjectURL = h.mockURL.revokeObjectURL;
+	try {
+		await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(19));
+		const malformedText = 'not-valid-base64!!! @@@ ###';
+		await h.adaptor._saveTiddler(
+			new h.$tw.Tiddler({ title: 'CorruptImage.png', type: 'image/png', text: malformedText }),
+		);
+
+		const loaded = await h.adaptor._loadTiddler('CorruptImage.png');
+		assert(loaded, 'Malformed binary tiddler must still load cleanly');
+		assert(loaded._canonical_uri?.startsWith('blob:'), 'Fallback binary bytes must produce a valid blob URL');
+		const blob = h.blobUrls.get(loaded._canonical_uri);
+		assert(blob);
+		assertEquals(new TextDecoder().decode(await blob.arrayBuffer()), malformedText);
+	} finally {
+		URL.createObjectURL = origCreate;
+		URL.revokeObjectURL = origRevoke;
+	}
+});

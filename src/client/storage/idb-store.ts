@@ -98,6 +98,7 @@ export interface TiddlerWithBlobRecord extends TiddlerIdbRecord {
 
 export interface StorageCounters {
 	dirtyCount: number;
+	oversizedCount: number;
 	trashCount: number;
 	trashBytes: number;
 }
@@ -495,6 +496,7 @@ export class IdbStore {
 	#onVersionChange?: () => void;
 	db: IDBDatabase | null = null;
 	dirtyCount = 0;
+	oversizedCount = 0;
 	trashCount = 0;
 	trashBytes = 0;
 	countersHydrated = false;
@@ -710,6 +712,10 @@ export class IdbStore {
 		const nextDirty = next?.dirty === 1 ? 1 : 0;
 		this.dirtyCount = Math.max(0, this.dirtyCount + (nextDirty - prevDirty));
 
+		const prevOversized = prev?.dirty === 1 && prev?.oversizedError === true ? 1 : 0;
+		const nextOversized = next?.dirty === 1 && next?.oversizedError === true ? 1 : 0;
+		this.oversizedCount = Math.max(0, this.oversizedCount + (nextOversized - prevOversized));
+
 		const prevTrash = isTrashRecord(prev) ? 1 : 0;
 		const nextTrash = isTrashRecord(next) ? 1 : 0;
 		this.trashCount = Math.max(0, this.trashCount + (nextTrash - prevTrash));
@@ -748,6 +754,7 @@ export class IdbStore {
 		const live: TiddlerIdbRecord[] = [];
 		const deleted: TiddlerIdbRecord[] = [];
 		let dirtyCount = 0;
+		let oversizedCount = 0;
 		let trashCount = 0;
 		let trashBytes = 0;
 
@@ -759,7 +766,10 @@ export class IdbStore {
 				if (!cursor) return resolve();
 				const rec = cursor.value as TiddlerIdbRecord;
 				if (rec) {
-					if (rec.dirty === 1) dirtyCount++;
+					if (rec.dirty === 1) {
+						dirtyCount++;
+						if (rec.oversizedError === true) oversizedCount++;
+					}
 					if (rec.deleted === 1) {
 						deleted.push(rec);
 						if (isTrashRecord(rec)) {
@@ -777,10 +787,11 @@ export class IdbStore {
 		});
 
 		this.dirtyCount = dirtyCount;
+		this.oversizedCount = oversizedCount;
 		this.trashCount = trashCount;
 		this.trashBytes = trashBytes;
 		this.countersHydrated = true;
-		return { live, deleted, counters: { dirtyCount, trashCount, trashBytes } };
+		return { live, deleted, counters: { dirtyCount, oversizedCount, trashCount, trashBytes } };
 	}
 
 	/**

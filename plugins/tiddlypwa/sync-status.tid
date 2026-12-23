@@ -35,7 +35,7 @@ title: $:/plugins/mblackman/tiddlypwa/sync-status
 <$reveal type="match" state="$:/status/TiddlyPWASyncState" text="dirty" tag="div">
 <div class="tiddlypwa-status-row">
 <span class="tiddlypwa-status-pill tiddlypwa-status-pill-info">Pending</span>
-<span><strong>Status: Unsynced changes pending</strong> ({{$:/status/TiddlyPWAUnsyncedCount}}).</span>
+<span><strong>Status: Unsynced changes pending</strong> ({{$:/status/TiddlyPWAUnsyncedCount}}).<$reveal type="nomatch" state="$:/status/TiddlyPWASyncProgress" text=""> <span class="tiddlypwa-text-muted">{{$:/status/TiddlyPWASyncProgress}}</span></$reveal></span>
 </div>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWASyncState" text="synced" tag="div">
@@ -49,7 +49,7 @@ title: $:/plugins/mblackman/tiddlypwa/sync-status
 <$button message="tiddlypwa-sync" class="tiddlypwa-btn tiddlypwa-btn-primary">Sync now</$button>
 </$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWASyncing" text="yes">
-<span class="tiddlypwa-text-muted"><strong>Currently syncing</strong> with {{$:/status/TiddlyPWASyncingWith}}.</span>
+<span class="tiddlypwa-text-muted"><strong>Currently syncing</strong> with {{$:/status/TiddlyPWASyncingWith}}.<$reveal type="nomatch" state="$:/status/TiddlyPWASyncProgress" text=""> {{$:/status/TiddlyPWASyncProgress}}</$reveal></span>
 <$button message="tiddlypwa-sync-cancel" class="tiddlypwa-btn tiddlypwa-btn-secondary">Cancel</$button>
 </$reveal>
 <span class="tiddlypwa-realtime-status tiddlypwa-text-muted">

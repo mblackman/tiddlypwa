@@ -209,6 +209,12 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		private _isReloading = false;
 		storageInfoTimer: ReturnType<typeof setTimeout> | null = null;
 		syncTimer: ReturnType<typeof setTimeout> | null = null;
+		unsyncedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+		broadcastBatchTimer: ReturnType<typeof setTimeout> | null = null;
+		_pendingBroadcastTitles: Set<string> = new Set();
+		_pendingBroadcastDeleted: Set<string> = new Set();
+		_syncDeferStartMs = 0;
+		_learnedPushMaxDecodedBytes: Map<string, number> = new Map();
 		wakeTimer?: ReturnType<typeof setTimeout>;
 		visibilityTimer?: ReturnType<typeof setTimeout>;
 		tabChangesReflTimer?: ReturnType<typeof setTimeout>;
@@ -488,6 +494,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			});
 			const cleanupOnUnload = () => {
 				this.cancelPendingPluginSnapshot();
+				this.flushTabBroadcasts();
 				flushPendingSync();
 				if (this.realtimePullTimer) clearTimeout(this.realtimePullTimer);
 				this.realtimePullTimer = null;
@@ -899,10 +906,15 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			}
 			let reloading = false;
 			try {
+				let drained: boolean | void = true;
 				try {
-					await this.flushLocalWrites(timeoutMs);
+					drained = await this.flushLocalWrites(timeoutMs);
 				} catch (e) {
 					console.warn('Failed to flush local writes before reload:', e);
+				}
+				if (drained === false) {
+					this.logger.alert('Local saves are still finishing; wait a moment and click Reload again.');
+					return;
 				}
 				this.syncAbort?.abort();
 				await this._activateWaitingServiceWorker(2000);
@@ -1500,6 +1512,35 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		refreshUnsyncedCount(overrides?: Record<string, unknown>) {
 			return syncOrchestrator.refreshUnsyncedCount(this, overrides);
 		}
+		scheduleRefreshUnsyncedCount(delayMs = 150) {
+			return syncOrchestrator.scheduleRefreshUnsyncedCount(this, delayMs);
+		}
+		queueTabBroadcast(title: string, deleted = false) {
+			if (!title) return;
+			if (deleted) {
+				this._pendingBroadcastTitles.delete(title);
+				this._pendingBroadcastDeleted.add(title);
+			} else {
+				this._pendingBroadcastDeleted.delete(title);
+				this._pendingBroadcastTitles.add(title);
+			}
+			if (this.broadcastBatchTimer) return;
+			this.broadcastBatchTimer = setTimeout(() => {
+				this.flushTabBroadcasts();
+			}, 200);
+		}
+		flushTabBroadcasts() {
+			if (this.broadcastBatchTimer) {
+				clearTimeout(this.broadcastBatchTimer);
+				this.broadcastBatchTimer = null;
+			}
+			if (this._pendingBroadcastTitles.size === 0 && this._pendingBroadcastDeleted.size === 0) return;
+			const titles = Array.from(this._pendingBroadcastTitles);
+			const deletedTitles = Array.from(this._pendingBroadcastDeleted);
+			this._pendingBroadcastTitles.clear();
+			this._pendingBroadcastDeleted.clear();
+			this.broadcastTabEvent({ type: 'tiddlers-updated', titles, deletedTitles });
+		}
 		reflectSyncServers() {
 			return syncOrchestrator.reflectSyncServers(this);
 		}
@@ -1523,6 +1564,8 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			return syncOrchestrator.syncManyUnlocked(this, wakeLockMod, all, options);
 		}
 		sync(all = false, options: { keepalive?: boolean } = {}): Promise<void> | undefined {
+			this._syncDeferStartMs = 0;
+			this.flushTabBroadcasts();
 			this._reconcileOnlineStatus(false);
 			if (this.isSyncing) {
 				this.wantResync = true;
@@ -1547,10 +1590,30 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			this._reconcileOnlineStatus(false);
 			if (!navigator.onLine || !this.isReady() || this._isReloading) return;
 			if (this.syncTimer) clearTimeout(this.syncTimer);
-			this.syncTimer = setTimeout(() => {
-				this.syncTimer = null;
-				this.sync(false);
-			}, 1000);
+			const scheduleAttempt = (delayMs: number) => {
+				this.syncTimer = setTimeout(() => {
+					this.syncTimer = null;
+					if (!navigator.onLine || !this.isReady() || this._isReloading) {
+						this._syncDeferStartMs = 0;
+						return;
+					}
+					const savesActive = Boolean(
+						($tw.syncer && ($tw.syncer.numTasksInProgress || 0) > 0) ||
+							(this._pendingIdbWrites && this._pendingIdbWrites.size > 0),
+					);
+					if (savesActive) {
+						const now = Date.now();
+						if (!this._syncDeferStartMs) this._syncDeferStartMs = now;
+						if (now - this._syncDeferStartMs < 5000) {
+							scheduleAttempt(500);
+							return;
+						}
+					}
+					this._syncDeferStartMs = 0;
+					this.sync(false);
+				}, delayMs);
+			};
+			scheduleAttempt(1000);
 		}
 	}
 

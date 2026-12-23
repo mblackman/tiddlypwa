@@ -22,6 +22,7 @@ import {
 	toBufferSource,
 	TRASH_BINARY_MAX_BYTES,
 	TRASH_DAY_MS,
+	utfenc,
 } from '../shared/runtime.ts';
 import { suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
 import type { Tw5Tiddler } from '../tw5/tw5-bridge.ts';
@@ -153,6 +154,32 @@ export async function putBlobRecord(
 	);
 }
 
+async function encodeSeparateTiddlerBody(
+	host: PwaStorageHost,
+	title: string,
+	textVal: string,
+	isBin: boolean,
+): Promise<Uint8Array<ArrayBuffer>> {
+	if (!isBin) {
+		return await encodeData(textVal, false, 256);
+	}
+	try {
+		return await encodeData(textVal, true, 256);
+	} catch (_firstErr) {
+		// Normalize ASCII whitespace and Base64URL alphabet before retrying atob().
+		const stripped = textVal.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+		const padded = stripped + '='.repeat((4 - (stripped.length % 4)) % 4);
+		try {
+			return await encodeData(padded, true, 256);
+		} catch (_secondErr) {
+			// Preserve malformed binary tiddler text as raw UTF-8 bytes so TW5's serial
+			// syncer never wedges retrying an un-decodable base64 string forever.
+			host.logger?.log?.(`Invalid Base64 in binary tiddler "${title}", storing raw UTF-8 bytes`);
+			return await encodeBinaryBytes(utfenc.encode(textVal), 256);
+		}
+	}
+}
+
 export async function encryptTiddlerFields(
 	host: PwaStorageHost,
 	fields: Record<string, unknown> | Tw5Tiddler,
@@ -197,7 +224,7 @@ export async function encryptTiddlerFields(
 		sbct = await crypto.subtle.encrypt(
 			{ name: 'AES-GCM', iv: sbiv },
 			key,
-			await encodeData(textVal, isBin, 256),
+			await encodeSeparateTiddlerBody(host, titleStr, textVal, isBin),
 		);
 	} else if (blobEntry) {
 		sbiv = crypto.getRandomValues(new Uint8Array(12));
@@ -724,7 +751,7 @@ export async function saveTiddlerImpl(
 		sbct = await crypto.subtle.encrypt(
 			{ name: 'AES-GCM', iv: sbiv },
 			key,
-			await encodeData(textVal, isBin, 256),
+			await encodeSeparateTiddlerBody(host, title, textVal, isBin),
 		);
 		host.savedBlobSha.delete(b64thash);
 		if (isBin) {
@@ -836,6 +863,9 @@ export async function saveTiddlerImpl(
 		const prevDirty = prevRec?.dirty === 1 ? 1 : 0;
 		const nextDirty = savedRec.dirty === 1 ? 1 : 0;
 		host.store.dirtyCount = Math.max(0, host.store.dirtyCount + (nextDirty - prevDirty));
+		if (prevRec?.dirty === 1 && prevRec?.oversizedError === true) {
+			host.store.oversizedCount = Math.max(0, host.store.oversizedCount - 1);
+		}
 		if (prevRec && prevRec.deleted === 1 && prevRec.iv && prevRec.ct) {
 			host.store.trashCount = Math.max(0, host.store.trashCount - 1);
 			const prevCt = prevRec.ct as { byteLength?: number } | undefined;
@@ -849,7 +879,11 @@ export async function saveTiddlerImpl(
 	}
 	host.registerTitleHash(title, thash, b64thash);
 	host.reflectStorageInfo();
-	await host.refreshUnsyncedCount();
+	if (typeof host.scheduleRefreshUnsyncedCount === 'function') {
+		host.scheduleRefreshUnsyncedCount();
+	} else {
+		await host.refreshUnsyncedCount();
+	}
 	return savedRecord;
 }
 
@@ -893,7 +927,11 @@ export function saveTiddler(
 	savePromise.then(() => {
 		cb(null, '', 1);
 		if (title !== '$:/StoryList') {
-			host.broadcastTabEvent({ type: 'tiddlers-updated', titles: [title], deletedTitles: [] });
+			if (typeof host.queueTabBroadcast === 'function') {
+				host.queueTabBroadcast(title, false);
+			} else {
+				host.broadcastTabEvent({ type: 'tiddlers-updated', titles: [title], deletedTitles: [] });
+			}
 			host.backgroundSync();
 		}
 	}).catch((e) => {
@@ -1374,6 +1412,9 @@ export async function purgeTrashItems(
 	if (host.store && host.store.countersHydrated) {
 		for (const rec of toPurge) {
 			if (rec.dirty !== 1) host.store.dirtyCount++;
+			if (rec.dirty === 1 && rec.oversizedError === true) {
+				host.store.oversizedCount = Math.max(0, host.store.oversizedCount - 1);
+			}
 		}
 	}
 	await updateTrashCount(host, true);
@@ -1469,6 +1510,9 @@ export async function deleteTiddlerImpl(host: PwaStorageHost, title: string): Pr
 		const nextR = nextRec as Record<string, unknown>;
 		const prevDirty = prevR?.dirty === 1 ? 1 : 0;
 		host.store.dirtyCount = Math.max(0, host.store.dirtyCount + (1 - prevDirty));
+		if (prevR?.dirty === 1 && prevR?.oversizedError === true) {
+			host.store.oversizedCount = Math.max(0, host.store.oversizedCount - 1);
+		}
 		const wasTrash = Boolean(prevR && prevR.deleted === 1 && prevR.iv && prevR.ct);
 		const nowTrash = Boolean(nextR.deleted === 1 && nextR.iv && nextR.ct);
 		const prevB = wasTrash
@@ -1484,7 +1528,11 @@ export async function deleteTiddlerImpl(host: PwaStorageHost, title: string): Pr
 	}
 	await updateTrashCount(host);
 	host.reflectStorageInfo();
-	await host.refreshUnsyncedCount();
+	if (typeof host.scheduleRefreshUnsyncedCount === 'function') {
+		host.scheduleRefreshUnsyncedCount();
+	} else {
+		await host.refreshUnsyncedCount();
+	}
 }
 
 export function deleteTiddler(
@@ -1550,7 +1598,11 @@ export function deleteTiddler(
 	host.trackIdbWrite(deletePromise);
 	deletePromise.then(() => {
 		cb(null);
-		host.broadcastTabEvent({ type: 'tiddlers-updated', titles: [], deletedTitles: [title] });
+		if (typeof host.queueTabBroadcast === 'function') {
+			host.queueTabBroadcast(title, true);
+		} else {
+			host.broadcastTabEvent({ type: 'tiddlers-updated', titles: [], deletedTitles: [title] });
+		}
 		host.backgroundSync();
 	}).catch((e) => {
 		console.error(e);
