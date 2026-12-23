@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [ trunk ]
+    branches: [ main ]
   push:
-    branches: [ trunk ]
+    branches: [ main ]
   schedule:
     # Nightly full 3-browser E2E matrix and scale benchmark at 07:00 UTC
     - cron: '0 7 * * *'
