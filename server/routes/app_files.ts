@@ -1,6 +1,6 @@
 import { brotliDecompress } from 'node:zlib';
 import { decodeBase64Url } from '@std/encoding/base64url';
-import { renderHomePage } from '../pages.ts';
+import { buildAdminPageCsp, renderHomePage } from '../pages.ts';
 import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
 
 const MAX_DECOMPRESS_BYTES = 50 * 1024 * 1024;
@@ -224,7 +224,7 @@ export function handleHealthz(ctx: ServerContext, req: Request): Response {
 }
 
 export function handleHomePage(ctx: ServerContext, req: Request): Response {
-	const html = renderHomePage(ctx.defaultAppVersion);
+	const html = renderHomePage(ctx.defaultAppVersion, ctx.basepath);
 	const headers = new Headers({
 		'content-type': 'text/html;charset=utf-8',
 		'content-length': utfenc.encode(html).length.toString(),
@@ -233,8 +233,76 @@ export function handleHomePage(ctx: ServerContext, req: Request): Response {
 		'x-frame-options': 'SAMEORIGIN',
 		'referrer-policy': 'no-referrer',
 		'cross-origin-opener-policy': 'same-origin',
-		'content-security-policy':
-			"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';",
+		'content-security-policy': buildAdminPageCsp(),
 	});
 	return new Response(req.method === 'HEAD' ? null : html, { headers });
+}
+
+const ADMIN_ASSET_MAP: Record<string, { key: string; fallbackPath: string; ctype: string }> = {
+	'app.js': {
+		key: 'admin.js',
+		fallbackPath: 'output/admin/admin.js',
+		ctype: 'application/javascript; charset=utf-8',
+	},
+	'app.css': {
+		key: 'admin.css',
+		fallbackPath: 'output/admin/admin.css',
+		ctype: 'text/css; charset=utf-8',
+	},
+};
+
+export async function handleAdminAsset(
+	ctx: ServerContext,
+	req: Request,
+	assetName: string,
+): Promise<Response> {
+	const spec = Object.hasOwn(ADMIN_ASSET_MAP, assetName) ? ADMIN_ASSET_MAP[assetName] : undefined;
+	if (!spec) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const defaultFile = ctx.defaultAppFiles.get(spec.key);
+	if (defaultFile) {
+		const etagBytes = decodeBase64Url(defaultFile.etag);
+		const [supportsBrotli, etagstr] = processEtag(etagBytes, req.headers);
+		const headers = new Headers({
+			'content-type': defaultFile.ctype,
+			'vary': 'Accept-Encoding',
+			'cache-control': 'no-cache',
+			'etag': etagstr,
+			'x-content-type-options': 'nosniff',
+			'referrer-policy': 'no-referrer',
+		});
+		if (stripWeak(req.headers.get('if-none-match')) === etagstr) {
+			return new Response(null, { status: 304, headers });
+		}
+		let body: Uint8Array | null = null;
+		if (supportsBrotli) {
+			headers.set('content-encoding', 'br');
+			headers.set('content-length', defaultFile.body.length.toString());
+			if (req.method !== 'HEAD') {
+				body = defaultFile.body;
+			}
+		} else {
+			headers.set('content-length', defaultFile.rawsize.toString());
+			if (req.method !== 'HEAD') {
+				body = await decompressBrotliAsync(defaultFile.body);
+			}
+		}
+		return new Response(body as unknown as BodyInit, { headers });
+	}
+
+	// Fallback for direct dev/test runs where loadDefaultApp() was not invoked
+	try {
+		const raw = await Deno.readFile(spec.fallbackPath);
+		const headers = new Headers({
+			'content-type': spec.ctype,
+			'content-length': raw.byteLength.toString(),
+			'cache-control': 'no-cache',
+			'x-content-type-options': 'nosniff',
+			'referrer-policy': 'no-referrer',
+		});
+		return new Response(req.method === 'HEAD' ? null : raw, { headers });
+	} catch (_e) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
 }

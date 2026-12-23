@@ -4,6 +4,7 @@ import * as argon from 'argon2ian';
 import { resolveWebAuthnContext } from './admin_webauthn.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { renderHomePage } from './pages.ts';
+import { b64urlToBuf, bufToB64url, formatBytes, isIpHost, maskToken, wikiLaunchUrl } from '../src/admin/pure.ts';
 import { SQLiteDatastore } from './sqlite.ts';
 
 const enc = new TextEncoder();
@@ -398,44 +399,34 @@ Deno.test('Admin Passkey: bearer session expires after idle TTL and rejects tamp
 	}
 });
 
-Deno.test('Admin Panel script: valid JS, IPv4/IPv6 isIpHost detection, and b64url round-trip', () => {
-	const html = renderHomePage('5.4.1');
-	const match = html.match(/<script>([\s\S]*?)<\/script>/);
-	assert(match && match[1], 'Expected inline <script> block in renderHomePage');
-	const scriptBody = match[1];
+Deno.test('Admin Panel utilities: IPv4/IPv6 isIpHost detection, b64url round-trip, formatBytes, maskToken, and #token launch URLs', () => {
+	const html = renderHomePage('5.4.1', '/notes');
+	assertEquals(html.includes('/notes/admin/app.js'), true);
+	assertEquals(html.includes('/notes/admin/app.css'), true);
+	assertEquals(html.includes('?token='), false);
 
-	// Must parse cleanly and expose working helpers when evaluated with a minimal stub environment
-	const harness = new Function(
-		'window',
-		'document',
-		'location',
-		`${scriptBody}\nreturn { isIpHost, b64urlToBuf, bufToB64url };`,
-	);
+	assertEquals(isIpHost('192.168.1.50'), true);
+	assertEquals(isIpHost('127.0.0.1'), true);
+	assertEquals(isIpHost('::1'), true);
+	assertEquals(isIpHost('[::1]'), true);
+	assertEquals(isIpHost(''), true);
+	assertEquals(isIpHost('localhost'), false);
+	assertEquals(isIpHost('wiki.example.com'), false);
 
-	const testHost = (hostname: string): boolean => {
-		const fns = harness(
-			{ addEventListener() {} },
-			{},
-			{ hostname },
-		);
-		return fns.isIpHost();
-	};
-
-	assertEquals(testHost('192.168.1.50'), true);
-	assertEquals(testHost('127.0.0.1'), true);
-	assertEquals(testHost('::1'), true);
-	assertEquals(testHost('[::1]'), true);
-	assertEquals(testHost(''), true);
-	assertEquals(testHost('localhost'), false);
-	assertEquals(testHost('wiki.example.com'), false);
-
-	const fns = harness({ addEventListener() {} }, {}, { hostname: 'wiki.example.com' });
 	// Bytes chosen so standard base64 contains '+', '/', and '=' padding
 	const sample = new Uint8Array([0xfb, 0xff, 0xfe, 0x01]);
-	const encoded = fns.bufToB64url(sample);
+	const encoded = bufToB64url(sample);
 	assertEquals(encoded, '-__-AQ');
-	const decoded = fns.b64urlToBuf(encoded);
+	const decoded = b64urlToBuf(encoded);
 	assertEquals(Array.from(decoded), Array.from(sample));
+
+	assertEquals(formatBytes(0), '0 B');
+	assertEquals(formatBytes(1024), '1.0 KiB');
+	assertEquals(maskToken('abcdefghijklmnopqrstuvwxyz123456'), 'abcdefgh...3456');
+	assertEquals(
+		wikiLaunchUrl('https://wiki.example.com', '/sub', 'abcdef1234567890'),
+		'https://wiki.example.com/sub/abcdef12/app.html#token=abcdef1234567890',
+	);
 });
 
 Deno.test('resolveWebAuthnContext: proxy headers, Host injection, IPv6, localhost, and http rejection', () => {
@@ -798,10 +789,51 @@ Deno.test('SQLite migration: upgrades v11 database cleanly to v13 with admin_pas
 			});
 			assertEquals(added.ok, true);
 			assertEquals(db2.getAdminPasskey('migrated-cred')?.label, 'Migrated Key');
+			assertEquals(db2.renameAdminPasskey('migrated-cred', 'Renamed Key'), true);
+			assertEquals(db2.getAdminPasskey('migrated-cred')?.label, 'Renamed Key');
 		} finally {
 			db2.checkpointAndClose();
 		}
 	} finally {
 		await Deno.remove(tmpDir, { recursive: true });
+	}
+});
+
+Deno.test('Admin Passkeys: rename, Signal API metadata in list, and admin_logout_all', async () => {
+	const { app, db, adminToken } = createAdminApp();
+	try {
+		db.addAdminPasskey({
+			cred_id: 'dGVzdC1jcmVkLTAx',
+			public_key: new Uint8Array([1, 2, 3, 4]),
+			sign_count: 5,
+			transports: JSON.stringify(['internal']),
+			label: 'Old Label',
+			created_at: 1000,
+			last_used_at: 2000,
+		});
+
+		const renameResp = await postAdmin(app, {
+			op: 'admin_passkey_rename',
+			atoken: adminToken,
+			credId: 'dGVzdC1jcmVkLTAx',
+			label: 'Work Laptop Touch ID',
+		});
+		assertEquals(renameResp.status, 200);
+		assertEquals(await renameResp.json(), { ok: true, credId: 'dGVzdC1jcmVkLTAx', label: 'Work Laptop Touch ID' });
+
+		const listResp = await postAdmin(app, { op: 'admin_passkey_list', atoken: adminToken });
+		assertEquals(listResp.status, 200);
+		const listBody = await listResp.json();
+		assertEquals(listBody.rpId, 'wiki.example.com');
+		assertEquals(typeof listBody.userId, 'string');
+		assertEquals(listBody.userId.length > 16, true);
+		assertEquals(listBody.passkeys[0].label, 'Work Laptop Touch ID');
+		assertEquals(listBody.passkeys[0].signCount, 5);
+
+		const logoutAllResp = await postAdmin(app, { op: 'admin_logout_all', atoken: adminToken });
+		assertEquals(logoutAllResp.status, 200);
+		assertEquals((await logoutAllResp.json()).ok, true);
+	} finally {
+		db.checkpointAndClose();
 	}
 });

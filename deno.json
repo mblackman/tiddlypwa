@@ -15,6 +15,7 @@
 		"test:e2e:webkit": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=webkit",
 		"test:e2e:all": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts",
 		"check:client": "npm --prefix e2e exec -- tsc --noEmit -p src/client/tsconfig.json",
+		"check:admin": "npm --prefix e2e exec -- tsc --noEmit -p src/admin/tsconfig.json",
 		"check:e2e": "npm --prefix e2e exec -- tsc --noEmit -p e2e/tsconfig.json",
 		"check:plugins": "npm --prefix e2e exec -- tsc --noEmit -p plugins/tsconfig.json",
 		"fmt": "deno fmt plugins server scripts src tiddlers e2e",

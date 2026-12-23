@@ -1,8 +1,15 @@
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { encodeBase64Url } from '@std/encoding/base64url';
-import { type AdminWebAuthnManager, parseBearerToken, parseTransports } from '../admin_webauthn.ts';
+import {
+	type AdminWebAuthnManager,
+	parseBearerToken,
+	parseTransports,
+	resolveWebAuthnContext,
+} from '../admin_webauthn.ts';
+import { runDailyTombstoneMaintenance } from '../scheduler.ts';
+import { SHARE_ID_RE } from '../share_routes.ts';
 import { createZeroPermissionWorker } from '../worker_sandbox.ts';
-import { lookupWiki, type ServerContext, utfenc } from './context.ts';
+import { BodyTooLargeError, DEVICE_ID_RE, lookupWiki, readJsonBounded, type ServerContext, utfenc } from './context.ts';
 
 const ADMIN_RATE_LIMIT_MAX = 5;
 const ADMIN_GLOBAL_RATE_LIMIT_MAX = 30;
@@ -10,6 +17,8 @@ const ADMIN_PASSKEY_OPT_RATE_LIMIT_MAX = 15;
 const ADMIN_RATE_LIMIT_WINDOW_MS = 60_000;
 const ADMIN_FAILURES_MAX_KEYS = 4096;
 const ADMIN_VERIFY_MAX_INFLIGHT = 4;
+const MAX_PASSKEY_LABEL_LEN = 80;
+const MAX_BACKUP_AUTH_BODY_BYTES = 8 * 1024;
 
 export const ADMIN_OPS = new Set([
 	'list',
@@ -17,14 +26,27 @@ export const ADMIN_OPS = new Set([
 	'delete',
 	'reauth',
 	'admin_pairing_ticket',
+	'admin_update_note',
+	'admin_wiki_detail',
+	'admin_device_revoke',
+	'admin_device_disconnect',
+	'admin_share_revoke',
+	'admin_watcher_delete',
+	'admin_push_clear',
+	'admin_server_status',
+	'admin_run_maintenance',
+	'admin_db_verify',
+	'admin_db_gc',
 	'admin_passkey_status',
 	'admin_passkey_auth_options',
 	'admin_passkey_auth_verify',
 	'admin_passkey_register_options',
 	'admin_passkey_register_verify',
 	'admin_passkey_list',
+	'admin_passkey_rename',
 	'admin_passkey_delete',
 	'admin_logout',
+	'admin_logout_all',
 ]);
 
 export class AdminAuthGuard {
@@ -32,9 +54,20 @@ export class AdminAuthGuard {
 	#passkeyOptHits: Map<string, { count: number; resetAt: number }> = new Map();
 	#globalFailures: { count: number; resetAt: number } = { count: 0, resetAt: 0 };
 	#verifyInFlight = 0;
+	#dbOpInFlight = false;
 
 	isSaturated(): boolean {
 		return this.#verifyInFlight >= ADMIN_VERIFY_MAX_INFLIGHT;
+	}
+
+	tryAcquireDbOpLock(): boolean {
+		if (this.#dbOpInFlight) return false;
+		this.#dbOpInFlight = true;
+		return true;
+	}
+
+	releaseDbOpLock(): void {
+		this.#dbOpInFlight = false;
 	}
 
 	async verifyPassword(atoken: string, salt: Uint8Array, hash: Uint8Array): Promise<boolean> {
@@ -107,7 +140,7 @@ export class AdminAuthGuard {
 			const retryAfter = String(Math.max(1, Math.ceil((this.#globalFailures.resetAt - now) / 1000)));
 			return Response.json(
 				{ error: 'ERATELIMIT' },
-				{ headers: { ...ctx.corsHeaders(), 'retry-after': retryAfter }, status: 429 },
+				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store', 'retry-after': retryAfter }, status: 429 },
 			);
 		}
 		const entry = this.#failures.get(clientIp);
@@ -120,7 +153,7 @@ export class AdminAuthGuard {
 			const retryAfter = String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000)));
 			return Response.json(
 				{ error: 'ERATELIMIT' },
-				{ headers: { ...ctx.corsHeaders(), 'retry-after': retryAfter }, status: 429 },
+				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store', 'retry-after': retryAfter }, status: 429 },
 			);
 		}
 		return null;
@@ -243,17 +276,17 @@ export async function handleAdminRpc(
 		}
 	} else {
 		if (typeof data.atoken !== 'string') {
-			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
 		}
 		if (ctx.isAdminVerifySaturated()) {
 			return Response.json(
 				{ error: 'ERATELIMIT' },
-				{ headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 429 },
+				{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 429 },
 			);
 		}
 		if (!(await ctx.adminPasswordCorrect(data.atoken))) {
 			guard.recordAttempt(clientIp, true);
-			return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
 		}
 	}
 
@@ -261,6 +294,10 @@ export async function handleAdminRpc(
 	if (op === 'admin_logout') {
 		if (bearerToken) webauthn.sessions.revokeSession(bearerToken);
 		resp = Response.json({ ok: true }, { headers: noStoreHeaders, status: 200 });
+	} else if (op === 'admin_logout_all') {
+		const keepCurrent = data.keepCurrent === true && Boolean(bearerToken);
+		const revokedCount = webauthn.sessions.revokeAllSessions(keepCurrent ? bearerToken : null);
+		resp = Response.json({ ok: true, revokedCount }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'admin_passkey_register_options') {
 		const res = await webauthn.createRegistrationOptions(ctx.db, req, ctx.trustProxy);
 		if (!res.ok) {
@@ -289,14 +326,38 @@ export async function handleAdminRpc(
 			}
 		}
 	} else if (op === 'admin_passkey_list') {
+		const webauthnCtx = resolveWebAuthnContext(req, ctx.trustProxy);
+		const sessionExpiry = bearerToken ? webauthn.sessions.getSessionExpiry(bearerToken) : null;
 		const passkeys = ctx.db.listAdminPasskeys().map((p) => ({
 			credId: p.cred_id,
 			label: p.label,
+			signCount: p.sign_count,
 			createdAt: p.created_at,
 			lastUsedAt: p.last_used_at,
 			transports: parseTransports(p.transports) ?? [],
 		}));
-		resp = Response.json({ passkeys }, { headers: noStoreHeaders, status: 200 });
+		resp = Response.json(
+			{
+				passkeys,
+				rpId: webauthnCtx.ok ? webauthnCtx.rpID : null,
+				userId: webauthn.getAdminUserIdB64Url(ctx.db),
+				activeSessionCount: webauthn.sessions.getActiveSessionCount(),
+				currentSessionExpiresAt: sessionExpiry?.expiresAt ?? null,
+			},
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	} else if (op === 'admin_passkey_rename') {
+		const credId = typeof data.credId === 'string' ? data.credId.trim() : '';
+		const rawLabel = typeof data.label === 'string' ? data.label.trim() : '';
+		const label = rawLabel.slice(0, MAX_PASSKEY_LABEL_LEN);
+		if (!credId || !label) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const renamed = ctx.db.renameAdminPasskey(credId, label);
+			resp = renamed
+				? Response.json({ ok: true, credId, label }, { headers: noStoreHeaders, status: 200 })
+				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+		}
 	} else if (op === 'admin_passkey_delete') {
 		const credId = typeof data.credId === 'string' ? data.credId.trim() : '';
 		if (!credId) {
@@ -311,19 +372,231 @@ export async function handleAdminRpc(
 				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
 		}
 	} else if (op === 'list') {
-		const wikis = ctx.db.listWikis().map((w) => ({
+		const wikis = ctx.db.listWikisRich(Date.now()).map((w) => ({
 			...w,
-			activeDeviceCount: ctx.db.listWikiDevices(w.token).filter((d) => d.revoked_at === null).length,
+			sseConnectionCount: ctx.sseBroker.wikiConnectionCount(w.token),
+			onlineDeviceCount: ctx.sseBroker.onlineDeviceIds(w.token).size,
 		}));
-		resp = Response.json({ wikis }, { headers: ctx.corsHeaders(), status: 200 });
+		resp = Response.json({ wikis }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'create') {
 		const { note } = data;
 		if (note !== undefined && (typeof note !== 'string' || note.length > 1024)) {
-			resp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
 		} else {
 			const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 			ctx.db.createWiki(token, note);
-			resp = Response.json({ token }, { headers: ctx.corsHeaders(), status: 201 });
+			resp = Response.json({ token }, { headers: noStoreHeaders, status: 201 });
+		}
+	} else if (op === 'admin_update_note') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else if (
+			data.note !== null &&
+			data.note !== undefined &&
+			(typeof data.note !== 'string' || data.note.length > 1024)
+		) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const cleanNote = typeof data.note === 'string' ? data.note.trim() : '';
+			const storedNote = cleanNote.length > 0 ? cleanNote : null;
+			ctx.db.updateWikiNote(found.token, storedNote);
+			resp = Response.json({ ok: true, note: storedNote }, { headers: noStoreHeaders, status: 200 });
+		}
+	} else if (op === 'admin_wiki_detail') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const detail = ctx.db.getWikiAdminDetail(found.token, Date.now());
+			if (!detail) {
+				resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+			} else {
+				const onlineIds = ctx.sseBroker.onlineDeviceIds(found.token);
+				const sseConnectionCount = ctx.sseBroker.wikiConnectionCount(found.token);
+				resp = Response.json(
+					{
+						...detail,
+						summary: {
+							...detail.summary,
+							sseConnectionCount,
+							onlineDeviceCount: onlineIds.size,
+						},
+						devices: detail.devices.map((d) => ({
+							...d,
+							isOnline: d.revokedAt === null && onlineIds.has(d.deviceId),
+						})),
+					},
+					{ headers: noStoreHeaders, status: 200 },
+				);
+			}
+		}
+	} else if (op === 'admin_device_revoke') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const deviceId = typeof data.deviceId === 'string' ? data.deviceId.trim() : '';
+			if (!deviceId || !DEVICE_ID_RE.test(deviceId)) {
+				resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+			} else {
+				const wipeRequested = data.wipeRequested === true;
+				const res = ctx.db.revokeWikiDevice(found.token, deviceId, Date.now(), wipeRequested);
+				if (!res.revoked) {
+					resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+				} else {
+					const disconnectedSse = ctx.sseBroker.disconnectClient(found.token, deviceId);
+					resp = Response.json(
+						{
+							ok: true,
+							deviceId,
+							wipeRequested,
+							pushDeleted: Boolean(res.pushEndpoint),
+							disconnectedSse,
+						},
+						{ headers: noStoreHeaders, status: 200 },
+					);
+				}
+			}
+		}
+	} else if (op === 'admin_device_disconnect') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const deviceId = typeof data.deviceId === 'string' ? data.deviceId.trim() : '';
+			if (deviceId && !DEVICE_ID_RE.test(deviceId)) {
+				resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+			} else {
+				const disconnectedSse = deviceId
+					? ctx.sseBroker.disconnectClient(found.token, deviceId)
+					: ctx.sseBroker.disconnectWiki(found.token);
+				resp = Response.json({ ok: true, disconnectedSse }, { headers: noStoreHeaders, status: 200 });
+			}
+		}
+	} else if (op === 'admin_share_revoke') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const shareId = typeof data.shareId === 'string' ? data.shareId.trim() : '';
+			if (!SHARE_ID_RE.test(shareId)) {
+				resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+			} else {
+				const revoked = ctx.db.revokeShare(found.token, shareId, Date.now());
+				resp = Response.json({ ok: true, shareId, revoked }, { headers: noStoreHeaders, status: 200 });
+			}
+		}
+	} else if (op === 'admin_watcher_delete') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const watcherId = typeof data.watcherId === 'string' ? data.watcherId.trim() : '';
+			if (!watcherId || watcherId.length > 255) {
+				resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+			} else {
+				const existing = ctx.db.getWatcherModule(found.token, watcherId);
+				if (!existing) {
+					resp = Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+				} else {
+					let removedPatches = 0;
+					ctx.db.transaction(() => {
+						ctx.db.deleteWatcherModule(found.token, watcherId);
+						removedPatches = ctx.db.deletePendingPatchesForWatcher(found.token, watcherId);
+					});
+					resp = Response.json(
+						{ ok: true, watcherId, removedPatches },
+						{ headers: noStoreHeaders, status: 200 },
+					);
+				}
+			}
+		}
+	} else if (op === 'admin_push_clear') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const before = ctx.db.listPushSubscriptions(found.token).length;
+			ctx.db.deleteAllPushSubscriptions(found.token);
+			resp = Response.json({ ok: true, removed: before }, { headers: noStoreHeaders, status: 200 });
+		}
+	} else if (op === 'admin_server_status') {
+		const nowMs = Date.now();
+		const appFiles: Record<string, { rawBytes: number; brotliBytes: number }> = {};
+		for (const [name, file] of ctx.defaultAppFiles.entries()) {
+			appFiles[name] = { rawBytes: file.rawsize, brotliBytes: file.body.byteLength };
+		}
+		const vapidPublicKey = ctx.db.getServerConfig('vapid_public_key') ?? null;
+		resp = Response.json(
+			{
+				nowMs,
+				startedAt: ctx.startedAt,
+				uptimeMs: Math.max(0, nowMs - ctx.startedAt),
+				defaultAppVersion: ctx.defaultAppVersion,
+				defaultAppFiles: appFiles,
+				basepath: ctx.basepath,
+				corsOrigin: ctx.corsOrigin,
+				trustProxy: ctx.trustProxy,
+				maxBodyBytes: ctx.maxBodyBytes,
+				vapidConfigured: Boolean(vapidPublicKey),
+				vapidSubject: ctx.vapidSubject,
+				sse: {
+					totalConnections: ctx.sseBroker.totalConnections,
+					activeWikis: ctx.sseBroker.activeWikiCount,
+					maxTotal: ctx.sseBroker.maxTotal,
+					maxPerWiki: ctx.sseBroker.maxPerWiki,
+					heartbeatMs: ctx.sseBroker.heartbeatMs,
+				},
+				db: ctx.db.getDbDiagnostics(),
+				activeAdminSessions: webauthn.sessions.getActiveSessionCount(nowMs),
+			},
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	} else if (op === 'admin_run_maintenance') {
+		const nowMs = Date.now();
+		const daily = runDailyTombstoneMaintenance(ctx.db, nowMs);
+		const prunedPairingSessions = ctx.db.deleteExpiredPairingSessions(nowMs);
+		resp = Response.json(
+			{
+				ok: true,
+				ranAt: nowMs,
+				...daily,
+				prunedPairingSessions,
+			},
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	} else if (op === 'admin_db_verify') {
+		const result = ctx.db.runIntegrityVerify();
+		resp = Response.json(
+			{
+				checkedAt: Date.now(),
+				...result,
+			},
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	} else if (op === 'admin_db_gc') {
+		const dryRun = data.dryRun !== false;
+		const vacuum = data.vacuum === true && !dryRun;
+		if (!dryRun && !guard.tryAcquireDbOpLock()) {
+			resp = Response.json(
+				{ error: 'EBUSY' },
+				{ headers: { ...noStoreHeaders, 'retry-after': '2' }, status: 409 },
+			);
+		} else {
+			try {
+				const result = ctx.db.runOnlineGc({ dryRun, vacuum });
+				resp = Response.json(
+					{
+						ok: true,
+						ranAt: Date.now(),
+						...result,
+					},
+					{ headers: noStoreHeaders, status: 200 },
+				);
+			} finally {
+				if (!dryRun) guard.releaseDbOpLock();
+			}
 		}
 	} else if (op === 'delete') {
 		const found = lookupWiki(ctx, data, 'EEXIST');
@@ -332,7 +605,7 @@ export async function handleAdminRpc(
 		} else {
 			ctx.db.deleteWiki(found.token);
 			ctx.sseBroker.disconnectWiki(found.token);
-			resp = Response.json({}, { headers: ctx.corsHeaders(), status: 200 });
+			resp = Response.json({}, { headers: noStoreHeaders, status: 200 });
 		}
 	} else if (op === 'reauth') {
 		const found = lookupWiki(ctx, data, 'EEXIST');
@@ -355,15 +628,112 @@ export async function handleAdminRpc(
 			const { ticket, expiresAt } = ctx.mintPairingTicket(found.token);
 			resp = Response.json(
 				{ ticket, expiresAt },
-				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+				{ headers: noStoreHeaders, status: 200 },
 			);
 		}
 	} else {
-		resp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
 	}
 
 	if (resp.status !== 400 && resp.status !== 429) {
 		guard.recordAttempt(clientIp, false);
 	}
 	return resp;
+}
+
+export async function handleAdminBackup(
+	ctx: ServerContext,
+	guard: AdminAuthGuard,
+	webauthn: AdminWebAuthnManager,
+	req: Request,
+	info?: Deno.ServeHandlerInfo,
+): Promise<Response> {
+	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
+	if (req.method === 'OPTIONS') {
+		return ctx.preflightResp('POST, OPTIONS');
+	}
+	if (req.method !== 'POST') {
+		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
+	}
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const blocked = guard.checkRateLimit(ctx, clientIp);
+	if (blocked) return blocked;
+
+	const bearerToken = parseBearerToken(req.headers);
+	if (bearerToken) {
+		if (!webauthn.sessions.verifyAndTouch(bearerToken)) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
+		}
+	} else {
+		let parsed: unknown;
+		try {
+			parsed = await readJsonBounded(req, MAX_BACKUP_AUTH_BODY_BYTES);
+		} catch (e) {
+			if (e instanceof BodyTooLargeError) {
+				return Response.json({ error: 'ETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
+			}
+			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		}
+		const atoken = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>).atoken
+			: undefined;
+		if (typeof atoken !== 'string') {
+			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		}
+		if (ctx.isAdminVerifySaturated()) {
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 429 },
+			);
+		}
+		if (!(await ctx.adminPasswordCorrect(atoken))) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
+		}
+	}
+
+	guard.recordAttempt(clientIp, false);
+
+	if (!guard.tryAcquireDbOpLock()) {
+		return Response.json(
+			{ error: 'EBUSY' },
+			{ headers: { ...noStoreHeaders, 'retry-after': '2' }, status: 409 },
+		);
+	}
+	let tmpPath: string | null = null;
+	try {
+		tmpPath = await Deno.makeTempFile({ prefix: 'tiddlypwa-admin-backup-', suffix: '.db' });
+		await ctx.db.createOnlineBackupFile(tmpPath);
+		const bytes = await Deno.readFile(tmpPath);
+		const digest = await crypto.subtle.digest('SHA-256', bytes);
+		const sha256 = Array.from(new Uint8Array(digest))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+		const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z').replace('T', '-');
+		const filename = `tiddlypwa-backup-${stamp}.db`;
+		return new Response(bytes, {
+			status: 200,
+			headers: {
+				...noStoreHeaders,
+				'content-type': 'application/vnd.sqlite3',
+				'content-length': String(bytes.byteLength),
+				'content-disposition': `attachment; filename="${filename}"`,
+				'x-backup-sha256': sha256,
+				'access-control-expose-headers': 'x-server-time, x-backup-sha256, content-disposition',
+				'x-content-type-options': 'nosniff',
+			},
+		});
+	} finally {
+		guard.releaseDbOpLock();
+		if (tmpPath) {
+			for (const suffix of ['', '-wal', '-shm']) {
+				try {
+					await Deno.remove(`${tmpPath}${suffix}`);
+				} catch (_e) {
+					// ignore cleanup error
+				}
+			}
+		}
+	}
 }

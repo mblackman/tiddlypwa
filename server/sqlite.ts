@@ -1,8 +1,17 @@
-import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
+import { backup as sqliteBackup, DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
+	AdminDeviceInfo,
 	AdminPasskeyRow,
+	AdminPushSubInfo,
+	AdminScheduledNotifInfo,
+	AdminShareInfo,
+	AdminWatcherInfo,
 	ConsumeShareResult,
 	Datastore,
+	DbDiagnostics,
+	DbForeignKeyViolation,
+	DbGcResult,
+	DbVerifyResult,
 	LegacyWikiPluginsRow,
 	PairingSessionRow,
 	PendingWatcherPatchRow,
@@ -14,6 +23,8 @@ import {
 	UpdateKeyEnvelopeResult,
 	WatcherModuleRow,
 	Wiki,
+	WikiAdminDetail,
+	WikiAdminSummary,
 	WikiDeviceRow,
 	WikiSummary,
 } from './data.d.ts';
@@ -56,8 +67,59 @@ function computePrefixUpperBound(prefix: string): string | null {
 	return null;
 }
 
+const ADMIN_GC_CHILD_TABLES = [
+	'tiddlers',
+	'push_subscriptions',
+	'watcher_modules',
+	'pending_watcher_patches',
+	'scheduled_notifications',
+	'wiki_devices',
+	'shared_tiddlers',
+	'pairing_sessions',
+] as const;
+
+function parseEnvelopeMetadata(
+	keyEnvelope: string | null | undefined,
+	salt: string | null | undefined,
+): { encryptionVersion: 0 | 1 | 2; hasRecoveryKey: boolean; prfSlotCount: number } {
+	if (keyEnvelope) {
+		try {
+			const parsed = JSON.parse(keyEnvelope) as Record<string, unknown>;
+			if (parsed && typeof parsed === 'object' && parsed.version === 2) {
+				const hasRecoveryKey = parsed.recoverySlot !== null && parsed.recoverySlot !== undefined;
+				const prfSlotCount = Array.isArray(parsed.prfSlots) ? parsed.prfSlots.length : 0;
+				return { encryptionVersion: 2, hasRecoveryKey, prfSlotCount };
+			}
+		} catch (_e) {
+			// fall through
+		}
+	}
+	if (salt) {
+		return { encryptionVersion: 1, hasRecoveryKey: false, prfSlotCount: 0 };
+	}
+	return { encryptionVersion: 0, hasRecoveryKey: false, prfSlotCount: 0 };
+}
+
+function redactPushEndpointHost(endpoint: string): string {
+	try {
+		return new URL(endpoint).host || 'push-endpoint';
+	} catch (_e) {
+		return 'push-endpoint';
+	}
+}
+
+function statFileSize(path: string): number | null {
+	try {
+		const info = Deno.statSync(path);
+		return info.isFile ? info.size : null;
+	} catch (_e) {
+		return null;
+	}
+}
+
 export class SQLiteDatastore implements Datastore {
 	#db: DatabaseSync;
+	#dbPath: string;
 	#isFileBacked: boolean;
 	#changes = 0;
 	#txnDepth = 0;
@@ -83,6 +145,7 @@ export class SQLiteDatastore implements Datastore {
 	#updateRetainWithMtimeStmt: StatementSync;
 
 	constructor(path = ':memory:') {
+		this.#dbPath = path;
 		this.#isFileBacked = path !== ':memory:';
 		this.#db = new DatabaseSync(path);
 		if (this.#isFileBacked) {
@@ -779,8 +842,183 @@ export class SQLiteDatastore implements Datastore {
 		}));
 	}
 
+	listWikisRich(nowMs = Date.now()): Array<WikiAdminSummary> {
+		return this.#queryWikiAdminSummaries(nowMs);
+	}
+
+	#queryWikiAdminSummaries(nowMs: number, token?: string): Array<WikiAdminSummary> {
+		const whereClause = token ? 'WHERE w.token = :token' : '';
+		const rows = this.queryEntries<{
+			token: string;
+			hasAuthcode: number;
+			reauthRequired: number;
+			salt?: string | null;
+			note?: string | null;
+			watcher_pubkey?: string | null;
+			key_envelope?: string | null;
+			key_envelope_version: number;
+			hasVaultAdminKey: number;
+			last_mtime: number;
+			next_seq: number;
+			tidsize: number;
+			activeTiddlers: number;
+			tombstones: number;
+			separateBodyBlobs: number;
+			activeDeviceCount: number;
+			revokedDeviceCount: number;
+			pushSubCount: number;
+			watcherCount: number;
+			watcherErrorCount: number;
+			pendingPatchCount: number;
+			scheduledNotifCount: number;
+			activeShareCount: number;
+		}>(
+			sql`
+				SELECT
+					w.token,
+					(w.authcode IS NOT NULL) AS hasAuthcode,
+					(w.reauth_required != 0) AS reauthRequired,
+					w.salt,
+					w.note,
+					w.watcher_pubkey,
+					w.key_envelope,
+					COALESCE(w.key_envelope_version, 0) AS key_envelope_version,
+					(w.vault_admin_key IS NOT NULL) AS hasVaultAdminKey,
+					COALESCE(w.last_mtime, 0) AS last_mtime,
+					COALESCE(w.next_seq, 0) AS next_seq,
+					COALESCE((
+						SELECT SUM(length(thash) + COALESCE(length(iv), 0) + COALESCE(length(ct), 0) + COALESCE(length(sbiv), 0) + COALESCE(length(sbct), 0))
+						FROM tiddlers WHERE token = w.token
+					), 0) AS tidsize,
+					COALESCE((SELECT COUNT(*) FROM tiddlers WHERE token = w.token AND deleted = 0), 0) AS activeTiddlers,
+					COALESCE((SELECT COUNT(*) FROM tiddlers WHERE token = w.token AND deleted != 0), 0) AS tombstones,
+					COALESCE((SELECT COUNT(*) FROM tiddlers WHERE token = w.token AND sbct IS NOT NULL), 0) AS separateBodyBlobs,
+					COALESCE((SELECT COUNT(*) FROM wiki_devices WHERE token = w.token AND revoked_at IS NULL), 0) AS activeDeviceCount,
+					COALESCE((SELECT COUNT(*) FROM wiki_devices WHERE token = w.token AND revoked_at IS NOT NULL), 0) AS revokedDeviceCount,
+					COALESCE((SELECT COUNT(*) FROM push_subscriptions WHERE token = w.token), 0) AS pushSubCount,
+					COALESCE((SELECT COUNT(*) FROM watcher_modules WHERE token = w.token), 0) AS watcherCount,
+					COALESCE((SELECT COUNT(*) FROM watcher_modules WHERE token = w.token AND last_error IS NOT NULL AND last_error != ''), 0) AS watcherErrorCount,
+					COALESCE((SELECT COUNT(*) FROM pending_watcher_patches WHERE token = w.token), 0) AS pendingPatchCount,
+					COALESCE((SELECT COUNT(*) FROM scheduled_notifications WHERE token = w.token), 0) AS scheduledNotifCount,
+					COALESCE((SELECT COUNT(*) FROM shared_tiddlers WHERE token = w.token AND revoked_at IS NULL AND expires_at > :nowMs), 0) AS activeShareCount
+				FROM wikis w
+				${whereClause}
+				ORDER BY COALESCE(w.last_mtime, 0) DESC, w.token ASC
+			`,
+			token ? { nowMs, token } : { nowMs },
+		);
+
+		return rows.map((r) => {
+			const envMeta = parseEnvelopeMetadata(r.key_envelope, r.salt);
+			return {
+				token: r.token,
+				hasAuthcode: Boolean(r.hasAuthcode),
+				reauthRequired: Boolean(r.reauthRequired),
+				salt: r.salt ?? undefined,
+				note: r.note ?? undefined,
+				watcher_pubkey: r.watcher_pubkey ?? undefined,
+				tidsize: Number(r.tidsize ?? 0),
+				encryptionVersion: envMeta.encryptionVersion,
+				keyEnvelopeVersion: Number(r.key_envelope_version ?? 0),
+				hasRecoveryKey: envMeta.hasRecoveryKey,
+				prfSlotCount: envMeta.prfSlotCount,
+				hasVaultAdminKey: Boolean(r.hasVaultAdminKey),
+				hasWatcherPubKey: Boolean(r.watcher_pubkey),
+				activeTiddlers: Number(r.activeTiddlers ?? 0),
+				tombstones: Number(r.tombstones ?? 0),
+				separateBodyBlobs: Number(r.separateBodyBlobs ?? 0),
+				lastMtime: Number(r.last_mtime ?? 0),
+				nextSeq: Number(r.next_seq ?? 0),
+				activeDeviceCount: Number(r.activeDeviceCount ?? 0),
+				revokedDeviceCount: Number(r.revokedDeviceCount ?? 0),
+				pushSubCount: Number(r.pushSubCount ?? 0),
+				watcherCount: Number(r.watcherCount ?? 0),
+				watcherErrorCount: Number(r.watcherErrorCount ?? 0),
+				pendingPatchCount: Number(r.pendingPatchCount ?? 0),
+				scheduledNotifCount: Number(r.scheduledNotifCount ?? 0),
+				activeShareCount: Number(r.activeShareCount ?? 0),
+			};
+		});
+	}
+
+	getWikiAdminDetail(token: string, nowMs = Date.now()): WikiAdminDetail | undefined {
+		const summary = this.#queryWikiAdminSummaries(nowMs, token)[0];
+		if (!summary) return undefined;
+
+		const devices: AdminDeviceInfo[] = this.listWikiDevices(token).map((d) => ({
+			deviceId: d.device_id,
+			hasPush: Boolean(d.push_endpoint),
+			createdAt: Number(d.created_at),
+			lastSeenAt: Number(d.last_seen_at),
+			revokedAt: d.revoked_at ?? null,
+			wipeRequested: Boolean(d.wipe_requested),
+		}));
+
+		const shares: AdminShareInfo[] = this.listShares(token, nowMs).map((s) => ({
+			shareId: s.share_id,
+			createdAt: Number(s.created_at),
+			expiresAt: Number(s.expires_at),
+			maxViews: s.max_views ?? null,
+			viewsUsed: Number(s.views_used ?? 0),
+			sizeBytes: Number(s.size_bytes ?? 0),
+		}));
+
+		const patchCounts = new Map<string, number>();
+		const patchRows = this.queryEntries<{ watcher_id: string; cnt: number }>(
+			sql`SELECT watcher_id, COUNT(*) AS cnt FROM pending_watcher_patches WHERE token = :token GROUP BY watcher_id`,
+			{ token },
+		);
+		for (const pr of patchRows) {
+			patchCounts.set(pr.watcher_id, Number(pr.cnt ?? 0));
+		}
+
+		const watchers: AdminWatcherInfo[] = this.listWatcherModules(token).map((w) => ({
+			watcherId: w.watcher_id,
+			scheduleCron: w.schedule_cron,
+			timezone: w.timezone || 'UTC',
+			allowedHosts: w.allowed_hosts,
+			lastRunAt: Number(w.last_run_at ?? 0),
+			lastError: w.last_error || null,
+			pendingPatchCount: patchCounts.get(w.watcher_id) ?? 0,
+		}));
+
+		const pushSubscriptions: AdminPushSubInfo[] = this.listPushSubscriptions(token).map((p) => ({
+			endpointHost: redactPushEndpointHost(p.endpoint),
+			uaHint: p.ua_hint ?? null,
+			createdAt: Number(p.created_at),
+		}));
+
+		const scheduledNotifications: AdminScheduledNotifInfo[] = this.listScheduledNotifications(token).map((n) => ({
+			scheduleId: n.schedule_id,
+			triggerAt: Number(n.trigger_at),
+			createdAt: Number(n.created_at),
+		}));
+
+		const activePairingSessions = Number(
+			this.query<[number]>(
+				sql`SELECT COUNT(*) FROM pairing_sessions WHERE token = :token AND expires_at > :nowMs`,
+				{ token, nowMs },
+			)[0]?.[0] ?? 0,
+		);
+
+		return {
+			summary,
+			devices,
+			shares,
+			watchers,
+			pushSubscriptions,
+			scheduledNotifications,
+			activePairingSessions,
+		};
+	}
+
 	createWiki(token: string, note?: string) {
 		this.query(sql`INSERT INTO wikis (token, note) VALUES (:token, :note)`, { token, note });
+	}
+
+	updateWikiNote(token: string, note: string | null): boolean {
+		this.query(sql`UPDATE wikis SET note = :note WHERE token = :token`, { token, note });
+		return this.#changes > 0;
 	}
 
 	updateWikiAuthcode(token: string, authcode?: string | null) {
@@ -1358,6 +1596,14 @@ export class SQLiteDatastore implements Datastore {
 				});
 			}
 		});
+	}
+
+	deletePendingPatchesForWatcher(token: string, watcherId: string): number {
+		this.query(
+			sql`DELETE FROM pending_watcher_patches WHERE token = :token AND watcher_id = :watcherId`,
+			{ token, watcherId },
+		);
+		return this.#changes;
 	}
 
 	upsertScheduledNotification(row: ScheduledNotificationRow): void {
@@ -2024,6 +2270,14 @@ export class SQLiteDatastore implements Datastore {
 		return this.#changes > 0;
 	}
 
+	renameAdminPasskey(credId: string, label: string): boolean {
+		this.query(
+			sql`UPDATE admin_passkeys SET label = :label WHERE cred_id = :credId`,
+			{ credId, label },
+		);
+		return this.#changes > 0;
+	}
+
 	deleteAdminPasskey(credId: string): boolean {
 		this.query(sql`DELETE FROM admin_passkeys WHERE cred_id = :credId`, { credId });
 		return this.#changes > 0;
@@ -2031,6 +2285,123 @@ export class SQLiteDatastore implements Datastore {
 
 	countAdminPasskeys(): number {
 		return this.query<[number]>(sql`SELECT COUNT(*) FROM admin_passkeys`)[0]?.[0] ?? 0;
+	}
+
+	getDbDiagnostics(): DbDiagnostics {
+		const schemaVersion = Number(this.query<[number]>('PRAGMA user_version')[0]?.[0] ?? 0);
+		const pageCount = Number(this.query<[number]>('PRAGMA page_count')[0]?.[0] ?? 0);
+		const pageSize = Number(this.query<[number]>('PRAGMA page_size')[0]?.[0] ?? 0);
+		const freelistCount = Number(this.query<[number]>('PRAGMA freelist_count')[0]?.[0] ?? 0);
+		const tombstoneHorizon = this.getTombstoneHorizon();
+		const normalized = this.#dbPath.replaceAll('\\', '/');
+		const dbName = this.#isFileBacked
+			? (normalized.slice(normalized.lastIndexOf('/') + 1) || 'database.db')
+			: ':memory:';
+		const dbSizeBytes = this.#isFileBacked ? statFileSize(this.#dbPath) : pageCount * pageSize;
+		const walSizeBytes = this.#isFileBacked ? statFileSize(`${this.#dbPath}-wal`) : null;
+		return {
+			schemaVersion,
+			isFileBacked: this.#isFileBacked,
+			dbName,
+			dbSizeBytes,
+			walSizeBytes,
+			pageCount,
+			pageSize,
+			freelistCount,
+			tombstoneHorizon,
+		};
+	}
+
+	runIntegrityVerify(): DbVerifyResult {
+		const integrityRows = this.query<[string]>('PRAGMA integrity_check');
+		const integrityCheck = integrityRows.map((r) => String(r[0] ?? ''));
+		const fkRows = this.queryEntries<{
+			table: string;
+			rowid: number | null;
+			parent: string;
+			fkid: number;
+		}>('PRAGMA foreign_key_check');
+		const foreignKeyViolations: DbForeignKeyViolation[] = fkRows.map((r) => ({
+			table: String(r.table),
+			rowid: r.rowid === null || r.rowid === undefined ? null : Number(r.rowid),
+			parent: String(r.parent),
+			fkid: Number(r.fkid),
+		}));
+		const ok = integrityCheck.length === 1 &&
+			integrityCheck[0].toLowerCase() === 'ok' &&
+			foreignKeyViolations.length === 0;
+		return { ok, integrityCheck, foreignKeyViolations };
+	}
+
+	runOnlineGc(options?: { dryRun?: boolean; vacuum?: boolean }): DbGcResult {
+		const dryRun = Boolean(options?.dryRun);
+		const doVacuum = Boolean(options?.vacuum) && !dryRun;
+		const beforeDiag = this.getDbDiagnostics();
+		const tables = new Set(
+			this.query<[string]>(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r) => r[0]),
+		);
+		const orphanedChildRows: Record<string, number> = {};
+		let totalOrphanedChildRows = 0;
+
+		if (tables.has('wikis')) {
+			if (dryRun) {
+				for (const table of ADMIN_GC_CHILD_TABLES) {
+					if (!tables.has(table)) continue;
+					const count = Number(
+						this.query<[number]>(`SELECT COUNT(*) FROM ${table} WHERE token NOT IN (SELECT token FROM wikis)`)[0]
+							?.[0] ??
+							0,
+					);
+					orphanedChildRows[table] = count;
+					totalOrphanedChildRows += count;
+				}
+			} else {
+				this.transaction(() => {
+					for (const table of ADMIN_GC_CHILD_TABLES) {
+						if (!tables.has(table)) continue;
+						this.query(`DELETE FROM ${table} WHERE token NOT IN (SELECT token FROM wikis)`);
+						const count = this.#changes;
+						orphanedChildRows[table] = count;
+						totalOrphanedChildRows += count;
+					}
+				});
+				if (doVacuum) {
+					this.#db.exec('VACUUM;');
+					if (this.#isFileBacked) {
+						this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+					}
+				}
+			}
+		}
+
+		const afterDiag = this.getDbDiagnostics();
+		return {
+			dryRun,
+			vacuumed: doVacuum,
+			orphanedChildRows,
+			totalOrphanedChildRows,
+			sizeBeforeBytes: beforeDiag.dbSizeBytes,
+			sizeAfterBytes: afterDiag.dbSizeBytes,
+		};
+	}
+
+	async createOnlineBackupFile(tmpPath: string): Promise<void> {
+		await sqliteBackup(this.#db, tmpPath);
+		const snapDb = new DatabaseSync(tmpPath);
+		try {
+			snapDb.exec('PRAGMA busy_timeout = 10000; PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
+		} finally {
+			snapDb.close();
+		}
+		for (const suffix of ['-wal', '-shm']) {
+			try {
+				await Deno.remove(`${tmpPath}${suffix}`);
+			} catch (err) {
+				if (!(err instanceof Deno.errors.NotFound)) {
+					throw err;
+				}
+			}
+		}
 	}
 
 	#hasWikiPluginsTable(): boolean {

@@ -3,6 +3,8 @@ import { encodeBase64Url } from '@std/encoding/base64url';
 
 const MAX_APP_HTML_BR_BYTES = 750_000;
 const MAX_SW_JS_BR_BYTES = 13_200;
+const MAX_ADMIN_JS_BR_BYTES = 48_000;
+const MAX_ADMIN_CSS_BR_BYTES = 16_000;
 
 function extractCoreVersion(appHtml: string): string {
 	const match = appHtml.match(/"title"\s*:\s*"\$:\/core"[^}]*"version"\s*:\s*"([^"]+)"/) ||
@@ -22,6 +24,18 @@ const files = [
 		name: 'sw.js',
 		ctype: 'application/javascript; charset=utf-8',
 		maxBrBytes: MAX_SW_JS_BR_BYTES,
+	},
+	{
+		src: 'output/admin/admin.js',
+		name: 'admin.js',
+		ctype: 'application/javascript; charset=utf-8',
+		maxBrBytes: MAX_ADMIN_JS_BR_BYTES,
+	},
+	{
+		src: 'output/admin/admin.css',
+		name: 'admin.css',
+		ctype: 'text/css; charset=utf-8',
+		maxBrBytes: MAX_ADMIN_CSS_BR_BYTES,
 	},
 ];
 

@@ -11,6 +11,10 @@ const REQUIRED_ARTIFACTS = [
 	'server/default_app/app.html.meta.json',
 	'server/default_app/sw.js.br',
 	'server/default_app/sw.js.meta.json',
+	'server/default_app/admin.js.br',
+	'server/default_app/admin.js.meta.json',
+	'server/default_app/admin.css.br',
+	'server/default_app/admin.css.meta.json',
 ];
 
 const SOURCE_PATHS = [

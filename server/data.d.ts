@@ -29,6 +29,112 @@ export type WikiSummary = {
 	tidsize: number;
 };
 
+export type WikiAdminSummary = WikiSummary & {
+	encryptionVersion: 0 | 1 | 2;
+	keyEnvelopeVersion: number;
+	hasRecoveryKey: boolean;
+	prfSlotCount: number;
+	hasVaultAdminKey: boolean;
+	hasWatcherPubKey: boolean;
+	activeTiddlers: number;
+	tombstones: number;
+	separateBodyBlobs: number;
+	lastMtime: number;
+	nextSeq: number;
+	activeDeviceCount: number;
+	revokedDeviceCount: number;
+	pushSubCount: number;
+	watcherCount: number;
+	watcherErrorCount: number;
+	pendingPatchCount: number;
+	scheduledNotifCount: number;
+	activeShareCount: number;
+};
+
+export type AdminDeviceInfo = {
+	deviceId: string;
+	hasPush: boolean;
+	createdAt: number;
+	lastSeenAt: number;
+	revokedAt: number | null;
+	wipeRequested: boolean;
+};
+
+export type AdminShareInfo = {
+	shareId: string;
+	createdAt: number;
+	expiresAt: number;
+	maxViews: number | null;
+	viewsUsed: number;
+	sizeBytes: number;
+};
+
+export type AdminWatcherInfo = {
+	watcherId: string;
+	scheduleCron: string;
+	timezone: string;
+	allowedHosts: string;
+	lastRunAt: number;
+	lastError: string | null;
+	pendingPatchCount: number;
+};
+
+export type AdminPushSubInfo = {
+	endpointHost: string;
+	uaHint: string | null;
+	createdAt: number;
+};
+
+export type AdminScheduledNotifInfo = {
+	scheduleId: string;
+	triggerAt: number;
+	createdAt: number;
+};
+
+export type WikiAdminDetail = {
+	summary: WikiAdminSummary;
+	devices: AdminDeviceInfo[];
+	shares: AdminShareInfo[];
+	watchers: AdminWatcherInfo[];
+	pushSubscriptions: AdminPushSubInfo[];
+	scheduledNotifications: AdminScheduledNotifInfo[];
+	activePairingSessions: number;
+};
+
+export type DbDiagnostics = {
+	schemaVersion: number;
+	isFileBacked: boolean;
+	dbName: string;
+	dbSizeBytes: number | null;
+	walSizeBytes: number | null;
+	pageCount: number;
+	pageSize: number;
+	freelistCount: number;
+	tombstoneHorizon: number;
+};
+
+export type DbForeignKeyViolation = {
+	table: string;
+	rowid: number | null;
+	parent: string;
+	fkid: number;
+};
+
+export type DbVerifyResult = {
+	ok: boolean;
+	integrityCheck: string[];
+	foreignKeyViolations: DbForeignKeyViolation[];
+};
+
+export type DbGcResult = {
+	dryRun: boolean;
+	vacuumed: boolean;
+	orphanedChildRows: Record<string, number>;
+	totalOrphanedChildRows: number;
+	sizeBeforeBytes: number | null;
+	sizeAfterBytes: number | null;
+};
+
 export type Tiddler = {
 	thash: Uint8Array;
 	iv?: Uint8Array;
@@ -168,7 +274,10 @@ export interface Datastore {
 	getWiki(token: string): Wiki | undefined;
 	getWikiByPrefix(halftoken: string): Wiki | undefined;
 	listWikis(): Array<WikiSummary>;
+	listWikisRich(nowMs?: number): Array<WikiAdminSummary>;
+	getWikiAdminDetail(token: string, nowMs?: number): WikiAdminDetail | undefined;
 	createWiki(token: string, note?: string): void;
+	updateWikiNote(token: string, note: string | null): boolean;
 	updateWikiAuthcode(token: string, authcode?: string | null): void;
 	updateWikiSalt(token: string, salt: string): void;
 	updateWikiWatcherPubKey(token: string, pubkey?: string | null): void;
@@ -221,6 +330,7 @@ export interface Datastore {
 	upsertPendingPatch(patch: PendingWatcherPatchRow): void;
 	listPendingPatches(token: string): Array<PendingWatcherPatchRow>;
 	deletePendingPatches(token: string, patchIds: string[]): void;
+	deletePendingPatchesForWatcher(token: string, watcherId: string): number;
 	upsertScheduledNotification(row: ScheduledNotificationRow): void;
 	deleteScheduledNotifications(token: string, scheduleIds: string[]): void;
 	deleteScheduledNotificationIfUnchanged(token: string, scheduleId: string, createdAt: number): boolean;
@@ -284,8 +394,13 @@ export interface Datastore {
 	getAdminPasskey(credId: string): AdminPasskeyRow | undefined;
 	addAdminPasskey(row: AdminPasskeyRow, maxPasskeys?: number): { ok: boolean; reason?: 'limit' | 'duplicate' };
 	updateAdminPasskeyUsage(credId: string, signCount: number, lastUsedAt: number): boolean;
+	renameAdminPasskey(credId: string, label: string): boolean;
 	deleteAdminPasskey(credId: string): boolean;
 	countAdminPasskeys(): number;
+	getDbDiagnostics(): DbDiagnostics;
+	runIntegrityVerify(): DbVerifyResult;
+	runOnlineGc(options?: { dryRun?: boolean; vacuum?: boolean }): DbGcResult;
+	createOnlineBackupFile(tmpPath: string): Promise<void>;
 	getLegacyWikiPlugins(token: string): LegacyWikiPluginsRow | undefined;
 	deleteLegacyWikiPlugins(token: string): boolean;
 }

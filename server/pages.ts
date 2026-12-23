@@ -8,727 +8,426 @@ function html(strings: TemplateStringsArray, ...values: unknown[]): string {
 	return out;
 }
 
-export function renderHomePage(defaultVersion = '5.4.1'): string {
+const ADMIN_THEME_FOUC_SCRIPT =
+	`try{var t=localStorage.getItem('tiddlypwa-admin-theme');if(t==='light'||t==='dark'){var m=document.querySelector('meta[name="color-scheme"]');if(m)m.setAttribute('content',t);}}catch(_e){}`;
+
+const ADMIN_THEME_SCRIPT_HASH = createHash('sha256').update(ADMIN_THEME_FOUC_SCRIPT, 'utf8').digest('base64');
+
+export function buildAdminPageCsp(): string {
+	return [
+		"default-src 'none'",
+		`script-src 'self' 'sha256-${ADMIN_THEME_SCRIPT_HASH}'`,
+		"style-src 'self'",
+		"img-src 'self' data:",
+		"connect-src 'self'",
+		"font-src 'self'",
+		"base-uri 'self'",
+		"form-action 'self'",
+		"frame-ancestors 'self'",
+	].join('; ') + ';';
+}
+
+export function renderHomePage(defaultVersion = '5.4.1', basepath = ''): string {
 	const safeVersion = String(defaultVersion || '5.4.1').replace(/[^0-9A-Za-z._-]/g, '') || '5.4.1';
+	const cleanBase = String(basepath || '').trim().replace(/\/+$/, '');
+	const safeBase = cleanBase && cleanBase.startsWith('/') ? cleanBase : (cleanBase ? `/${cleanBase}` : '');
+	const attrVersion = escapeHtmlAttr(safeVersion);
+	const attrBase = escapeHtmlAttr(safeBase);
 	return html`
-		<!doctype html>
-		<html lang=en>
+		<!DOCTYPE html>
+		<html lang="en">
 			<head>
-				<meta charset=utf-8>
-				<meta name="viewport" content="width=device-width, initial-scale=1">
+				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1.0">
 				<meta name="color-scheme" content="light dark">
-				<title>TiddlyPWA Sync Server Control Panel</title>
-				<style>
-					* { box-sizing: border-box; }
-					html { background: #252525; color: #fbfbfb; -webkit-text-size-adjust: none; text-size-adjust: none; accent-color: limegreen; }
-					body { margin: 2rem auto; padding: 0 1rem; min-width: 300px; max-width: 120ch; line-height: 1.5; word-wrap: break-word; font-family: system-ui, sans-serif; }
-					a { color: limegreen; }
-					a:hover { color: lime; }
-					h1 { font: 1.25rem monospace; text-align: center; color: limegreen; margin-bottom: 2rem; }
-					h2 { font-size: 1.15rem; margin: 1rem 0; }
-					fieldset { border: none; text-align: center; }
-					thead { font-weight: bolder; background: rgba(0,240,0,.1); }
-					footer { text-align: center; margin-top: 2rem; }
-					table { border-collapse: collapse; margin: 1rem 0; width: 100%; }
-					.table-wrap { overflow-x: auto; }
-					th, td { padding: 0.25rem 0.6rem; text-align: left; }
-					tr:nth-child(even) { background: rgba(255,255,255,.08); }
-					#wikirows td:nth-of-type(2), #wikirows td:nth-of-type(3) { font-family: monospace; }
-					#createform, #passkeyform { margin: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-					#createform[hidden], #passkeyform[hidden], #passkeylogin[hidden], #ticketbox[hidden] { display: none; }
-					#passkeylogin { text-align: center; margin-bottom: 1rem; }
-					#passkeylogin button { padding: 0.45rem 1rem; font-weight: 600; cursor: pointer; }
-					#statusmsg { min-height: 1.4em; color: #ff8c7a; }
-					#statusmsg.ok { color: #8be28b; }
-					.toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
-					.muted { color: #b5b5b5; font-size: 0.9rem; }
-					.reauth-badge { display: inline-block; margin-left: 0.4rem; padding: 0.05rem 0.4rem; border-radius: 4px; background: rgba(255, 193, 7, 0.2); color: #ffd966; font-size: 0.78rem; font-weight: 600; }
-					#ticketbox { margin: 1rem 0; padding: 0.85rem 1rem; border: 1px solid #ffd966; border-radius: 6px; background: rgba(255, 217, 102, 0.08); }
-					#ticketbox h3 { margin: 0 0 0.4rem; font-size: 1rem; color: #ffd966; }
-					#ticketbox code { display: inline-block; padding: 0.15rem 0.35rem; background: rgba(0, 0, 0, 0.35); border-radius: 4px; word-break: break-all; }
-					#ticketbox .ticket-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.4rem 0; }
-				</style>
+				<script>${ADMIN_THEME_FOUC_SCRIPT}</script>
+				<title>TiddlyPWA Admin Console</title>
+				<link rel="stylesheet" href="${attrBase}/admin/app.css">
+				<script type="module" src="${attrBase}/admin/app.js"></script>
 			</head>
-			<body>
-				<h1>TiddlyPWA Sync Server Control Panel</h1>
-				<noscript>Enable JavaScript!</noscript>
-				<p id=statusmsg role=status aria-live=polite></p>
-				<div id=passkeylogin hidden>
-					<button id=passkeyloginbtn type=button>Sign in with Passkey</button>
-					<p class=muted>Or use your Admin Token below (also required when accessing via a raw IP address).</p>
+			<body data-default-version="${attrVersion}" data-basepath="${attrBase}">
+				<a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+				<div id="sr-announcer" class="visually-hidden" role="status" aria-live="polite"></div>
+				<noscript><p class="noscript-banner">JavaScript is required to use the TiddlyPWA Admin Console.</p></noscript>
+
+				<div id="login-shell" class="login-shell">
+					<main class="login-card" aria-labelledby="login-heading">
+						<div class="login-brand">
+							<div class="brand-mark" aria-hidden="true">
+								<svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+									<rect width="32" height="32" rx="8" fill="currentColor" opacity="0.14" />
+									<path d="M9 11h14M16 11v12" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" />
+								</svg>
+							</div>
+							<div>
+								<h1 id="login-heading">TiddlyPWA Admin</h1>
+								<p class="muted">Zero-knowledge sync server control panel - v${attrVersion}</p>
+							</div>
+							<button type="button" class="icon-btn theme-quick-btn" data-theme-toggle aria-label="Toggle color theme"
+								title="Toggle color theme">
+								<span class="theme-icon-sun" aria-hidden="true">&#9728;</span>
+								<span class="theme-icon-moon" aria-hidden="true">&#9790;</span>
+							</button>
+						</div>
+
+						<p id="statusmsg" class="status-banner" role="status" aria-live="polite"></p>
+
+						<div id="passkeylogin" class="passkey-login-box" hidden>
+							<button id="passkeyloginbtn" type="button" class="btn btn-primary btn-block">Sign in with Passkey</button>
+							<p class="muted hint-center">Or use your Admin Token below (required on raw IP addresses).</p>
+						</div>
+
+						<form id="login" class="login-form">
+							<fieldset class="login-fieldset">
+								<legend class="visually-hidden">Admin Token Sign-In</legend>
+								<div class="field">
+									<label for="atoken">Admin token</label>
+									<input type="password" id="atoken" autocomplete="current-password" required autofocus
+										placeholder="Enter server admin token">
+								</div>
+								<button type="submit" class="btn btn-primary btn-block">Sign in</button>
+							</fieldset>
+						</form>
+					</main>
 				</div>
-				<form id=login>
-					<fieldset>
-						<label for=atoken>Admin token:</label>
-						<input type=password id=atoken autocomplete=current-password required>
-						<button>Log in</button>
-					</fieldset>
-				</form>
-				<div id=loggedin hidden>
-					<div class=toolbar>
-						<span id=sessionbadge class=muted></span>
-						<button id=logout type=button>Log out</button>
-					</div>
-					<h2>Wikis on the server:</h2>
-					<div id=ticketbox hidden role=region aria-label="One-time re-enrollment ticket">
-						<h3 id=ticketboxtitle>One-time Re-enrollment Ticket</h3>
-						<p id=ticketboxmeta class=muted></p>
-						<div class=ticket-row>
-							<span>Ticket:</span>
-							<code id=ticketboxcode></code>
-							<button id=ticketcopybtn type=button>Copy Ticket</button>
-							<span id=ticketcopystatus class=muted role=status></span>
+
+				<div id="loggedin" class="app-shell" hidden>
+					<header class="topbar">
+						<div class="topbar-inner">
+							<div class="topbar-brand">
+								<span class="brand-mark brand-mark-sm" aria-hidden="true">
+									<svg viewBox="0 0 32 32" width="20" height="20" fill="none">
+										<rect width="32" height="32" rx="8" fill="currentColor" opacity="0.14" />
+										<path d="M9 11h14M16 11v12" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" />
+									</svg>
+								</span>
+								<span class="brand-title">TiddlyPWA</span>
+								<span class="badge badge-neutral">v${attrVersion}</span>
+							</div>
+
+							<nav class="primary-nav" aria-label="Primary">
+								<button type="button" class="nav-btn" data-nav="wikis" aria-current="page">Wikis</button>
+								<button type="button" class="nav-btn" data-nav="security">Security &amp; Passkeys</button>
+								<button type="button" class="nav-btn" data-nav="server">Server &amp; Maintenance</button>
+							</nav>
+
+							<div class="topbar-actions">
+								<span id="sessionbadge" class="session-pill"></span>
+								<button id="refresh" type="button" class="btn btn-ghost btn-sm" aria-label="Refresh data">Refresh</button>
+								<button type="button" class="icon-btn theme-quick-btn" data-theme-toggle aria-label="Toggle color theme"
+									title="Toggle color theme">
+									<span class="theme-icon-sun" aria-hidden="true">&#9728;</span>
+									<span class="theme-icon-moon" aria-hidden="true">&#9790;</span>
+								</button>
+								<button id="logout" type="button" class="btn btn-secondary btn-sm">Sign out</button>
+							</div>
 						</div>
-						<div class=ticket-row>
-							<span>Launch URL:</span>
-							<code id=ticketboxurl></code>
-							<button id=ticketlinkcopybtn type=button>Copy Link</button>
-							<a id=ticketopenlink target=_blank rel="noopener noreferrer">Open Link</a>
-							<span id=ticketlinkcopystatus class=muted role=status></span>
-						</div>
-						<div class=ticket-row>
-							<button id=ticketdismissbtn type=button>Dismiss</button>
-						</div>
-					</div>
-					<div class=table-wrap>
-						<table>
-							<thead>
-								<tr>
-									<th scope=col>Note</th>
-									<th scope=col>Token</th>
-									<th scope=col>Salt</th>
-									<th scope=col>Devices</th>
-									<th scope=col>Content Size</th>
-									<th scope=col>App Files Size</th>
-									<th scope=col>Actions</th>
-								</tr>
-							</thead>
-							<tbody id=wikirows></tbody>
-						</table>
-					</div>
-					<button id=refresh type=button>Refresh</button>
-					<button id=create type=button>Create new wiki</button>
-					<form id=createform hidden>
-						<label for=newnote>Wiki note (optional):</label>
-						<input id=newnote type=text autocomplete=off placeholder="e.g. Personal Notes">
-						<button type=submit>Create Wiki</button>
-						<button id=createcancel type=button>Cancel</button>
-					</form>
-					<h2>Admin Passkeys</h2>
-					<p class=muted id=passkeyipnote
-						hidden>Passkeys require a hostname (localhost or HTTPS domain). You are accessing via an IP address; use your Admin Token to log in here.</p>
-					<p
-						class=muted>Passkeys issue a 30-minute in-memory session token (no cookies). Your Admin Token always remains valid as a recovery and raw-IP fallback.</p>
-					<div class=table-wrap>
-						<table>
-							<thead>
-								<tr>
-									<th scope=col>Label</th>
-									<th scope=col>Created</th>
-									<th scope=col>Last Used</th>
-									<th scope=col>Actions</th>
-								</tr>
-							</thead>
-							<tbody id=passkeyrows></tbody>
-						</table>
-					</div>
-					<form id=passkeyform>
-						<label for=passkeylabel>New passkey label:</label>
-						<input id=passkeylabel type=text autocomplete=off maxlength=80 placeholder="e.g. MacBook Touch ID">
-						<button id=registerpasskey type=submit>Register Passkey</button>
-					</form>
-					<h2>Endpoint URL</h2>
-					<p>This is what should be pasted into the TiddlyPWA sync settings or the app uploader:<br><code id=endpoint></code></p>
-				</div>
-				<footer>
-					<a href=https://github.com/mblackman/tiddlypwa>TiddlyPWA</a> sync server - maintained by <a href=https://github.com/mblackman>Matt Blackman</a> (originally by <a href=https://val.packett.cool/>Val Packett</a>)
+					</header>
+
+					<main id="main-content" tabindex="-1" class="main-content">
+						<section id="view-wikis" class="view-section" aria-labelledby="main-heading">
+							<div class="view-header">
+								<div>
+									<h1 id="main-heading" tabindex="-1">Wikis</h1>
+									<p class="muted">Manage encrypted notebooks, paired devices, and one-time enrollment links.</p>
+								</div>
+								<div class="view-header-actions">
+									<button id="create" type="button" class="btn btn-primary">New Wiki</button>
+								</div>
+							</div>
+
+							<div id="kpi-strip" class="kpi-grid" aria-label="Fleet summary"></div>
+
+							<div class="toolbar-row">
+								<search class="search-box">
+									<label for="wiki-search" class="visually-hidden">Filter wikis by note or token</label>
+									<input id="wiki-search" type="search" placeholder="Filter by note or token prefix..." autocomplete="off">
+								</search>
+								<div id="wiki-filter-pills" class="filter-pills" role="group" aria-label="Status filter">
+									<button type="button" class="pill-btn" data-filter="all" aria-pressed="true">All</button>
+									<button type="button" class="pill-btn" data-filter="online" aria-pressed="false">Online</button>
+									<button type="button" class="pill-btn" data-filter="reauth" aria-pressed="false">Reauth needed</button>
+									<button type="button" class="pill-btn" data-filter="fresh" aria-pressed="false">Fresh</button>
+									<button type="button" class="pill-btn" data-filter="errors" aria-pressed="false">Watcher errors</button>
+								</div>
+							</div>
+
+							<div class="card table-card">
+								<div id="wiki-sort-status" class="visually-hidden" role="status" aria-live="polite"></div>
+								<div tabindex="0" role="region" aria-labelledby="wiki-table-caption" class="table-wrapper">
+									<table id="wiki-table" class="data-table">
+										<caption id="wiki-table-caption" class="visually-hidden">Managed TiddlyPWA wikis</caption>
+										<thead>
+											<tr>
+												<th scope="col" data-type="string" data-col="note">
+													<button type="button" class="sort-btn" commandfor="wiki-table" command="--sort"
+														aria-description="Sortable">Wiki</button>
+												</th>
+												<th scope="col" data-col="token">Token</th>
+												<th scope="col" data-type="number" data-col="devices">
+													<button type="button" class="sort-btn" commandfor="wiki-table" command="--sort"
+														aria-description="Sortable">Devices</button>
+												</th>
+												<th scope="col" data-type="number" data-col="tiddlers">
+													<button type="button" class="sort-btn" commandfor="wiki-table" command="--sort"
+														aria-description="Sortable">Content</button>
+												</th>
+												<th scope="col" data-type="number" data-col="activity" aria-sort="descending">
+													<button type="button" class="sort-btn" commandfor="wiki-table" command="--sort"
+														aria-description="Sortable">Last Activity</button>
+												</th>
+												<th scope="col" data-col="actions">Actions</th>
+											</tr>
+										</thead>
+										<tbody id="wikirows"></tbody>
+									</table>
+								</div>
+								<div id="wikis-empty" class="empty-state" hidden>
+									<p>No wikis match the current filter.</p>
+								</div>
+							</div>
+						</section>
+
+						<section id="view-security" class="view-section" aria-labelledby="security-heading" hidden>
+							<div class="view-header">
+								<div>
+									<h1 id="security-heading" tabindex="-1">Security &amp; Passkeys</h1>
+									<p class="muted">Manage passwordless WebAuthn admin credentials, active sessions, and sync endpoint.</p>
+								</div>
+							</div>
+
+							<div class="card-grid-2">
+								<section class="card" aria-labelledby="session-card-heading">
+									<h2 id="session-card-heading">Active Sessions</h2>
+									<p id="session-detail-text" class="muted"></p>
+									<div class="card-actions">
+										<button id="revoke-all-sessions" type="button"
+											class="btn btn-secondary">Revoke All Passkey Sessions</button>
+									</div>
+								</section>
+
+								<section class="card" aria-labelledby="endpoint-card-heading">
+									<h2 id="endpoint-card-heading">Sync Endpoint</h2>
+									<p class="muted">Paste this endpoint into TiddlyPWA sync settings if configuring a wiki manually.</p>
+									<div class="code-copy-row">
+										<code id="endpoint"></code>
+										<button id="copy-endpoint-btn" type="button" class="btn btn-secondary btn-sm">Copy</button>
+									</div>
+								</section>
+							</div>
+
+							<section class="card" aria-labelledby="passkeys-heading">
+								<div class="card-header-row">
+									<div>
+										<h2 id="passkeys-heading">Admin Passkeys</h2>
+										<p
+											class="muted">Passkeys issue a 30-minute idle in-memory Bearer session (no cookies). Your Admin Token always remains valid as a recovery fallback.</p>
+									</div>
+								</div>
+								<p class="callout callout-warn" id="passkeyipnote" hidden></p>
+
+								<div tabindex="0" role="region" aria-labelledby="passkeys-heading" class="table-wrapper">
+									<table class="data-table">
+										<caption class="visually-hidden">Registered admin passkeys</caption>
+										<thead>
+											<tr>
+												<th scope="col">Label</th>
+												<th scope="col">Transports</th>
+												<th scope="col">Sign Count</th>
+												<th scope="col">Created</th>
+												<th scope="col">Last Used</th>
+												<th scope="col">Actions</th>
+											</tr>
+										</thead>
+										<tbody id="passkeyrows"></tbody>
+									</table>
+								</div>
+
+								<form id="passkeyform" class="inline-form">
+									<label for="passkeylabel">New passkey label</label>
+									<input id="passkeylabel" type="text" autocomplete="off" maxlength="80"
+										placeholder="e.g. MacBook Touch ID">
+									<button id="registerpasskey" type="submit" class="btn btn-primary">Register Passkey</button>
+								</form>
+							</section>
+
+							<section class="card" aria-labelledby="prefs-heading">
+								<h2 id="prefs-heading">Appearance</h2>
+								<p class="muted">Choose how the admin console adapts to your operating system color scheme.</p>
+								<div class="segmented-control" role="group" aria-label="Color theme preference" id="theme-segmented">
+									<button type="button" class="seg-btn" data-theme-value="system" aria-pressed="true">System</button>
+									<button type="button" class="seg-btn" data-theme-value="light" aria-pressed="false">Light</button>
+									<button type="button" class="seg-btn" data-theme-value="dark" aria-pressed="false">Dark</button>
+								</div>
+							</section>
+						</section>
+
+						<section id="view-server" class="view-section" aria-labelledby="server-heading" hidden>
+							<div class="view-header">
+								<div>
+									<h1 id="server-heading" tabindex="-1">Server &amp; Maintenance</h1>
+									<p class="muted">Live runtime telemetry, SQLite health checks, garbage collection, and online backups.</p>
+								</div>
+								<div class="view-header-actions">
+									<button id="server-refresh-btn" type="button" class="btn btn-secondary">Refresh Telemetry</button>
+								</div>
+							</div>
+
+							<div id="server-telemetry-grid" class="card-grid-3"></div>
+
+							<section class="card" aria-labelledby="ops-heading">
+								<h2 id="ops-heading">Online SQLite Operations</h2>
+								<p
+									class="muted">Safe to run while wikis are actively syncing. Backups use the SQLite Online Backup API and produce a clean self-contained single-file database.</p>
+								<div class="ops-grid">
+									<div class="ops-item">
+										<h3>Online Database Backup</h3>
+										<p class="muted">Download a consistent snapshot of all encrypted wikis with SHA-256 verification.</p>
+										<button id="op-backup-btn" type="button" class="btn btn-primary">Download Backup (.db)</button>
+									</div>
+									<div class="ops-item">
+										<h3>Integrity &amp; Foreign Keys</h3>
+										<p class="muted">Run <code>PRAGMA integrity_check</code> and <code>PRAGMA foreign_key_check</code>.</p>
+										<button id="op-verify-btn" type="button" class="btn btn-secondary">Run Verify</button>
+									</div>
+									<div class="ops-item">
+										<h3>Daily Maintenance</h3>
+										<p
+											class="muted">Strip expired trash payloads (&gt;30d), prune old tombstones (&gt;90d), expired shares, and stale pairing sessions.</p>
+										<button id="op-maint-btn" type="button" class="btn btn-secondary">Run Maintenance</button>
+									</div>
+									<div class="ops-item">
+										<h3>Garbage Collect &amp; Vacuum</h3>
+										<p
+											class="muted">Scan for orphaned child rows or reclaim SQLite freelist space with <code>VACUUM</code>.</p>
+										<div class="btn-row">
+											<button id="op-gc-dry-btn" type="button" class="btn btn-secondary">Preview GC</button>
+											<button id="op-gc-vacuum-btn" type="button" class="btn btn-secondary">Run GC + Vacuum</button>
+										</div>
+									</div>
+								</div>
+								<div id="ops-output" class="ops-output" role="region" aria-label="Operation result" hidden></div>
+							</section>
+						</section>
+					</main>
+
+					<footer class="app-footer">
+					<a href="https://github.com/mblackman/tiddlypwa" target="_blank" rel="noopener noreferrer">TiddlyPWA</a> sync server - maintained by <a href="https://github.com/mblackman" target="_blank" rel="noopener noreferrer">Matt Blackman</a> (originally by <a href="https://val.packett.cool/" target="_blank" rel="noopener noreferrer">Val Packett</a>)
 				</footer>
-				<script>
-					const defaultAppLabel = 'v${safeVersion} (default)';
-					const knownErrors = {
-						EAUTH: 'Wrong token or expired admin session',
-						ERATELIMIT: 'Too many failed attempts, please wait and try again',
-						EWEBAUTHNIP: 'Passkeys require a hostname (localhost or HTTPS domain), not a raw IP address',
-						EWEBAUTHNINSECURE: 'Passkeys require HTTPS (or localhost). Configure TLS or TRUST_PROXY=true behind a reverse proxy.',
-						ECHALLENGEEXPIRED: 'Passkey challenge expired, please try again',
-						EWEBAUTHNVERIFY: 'Passkey verification failed',
-						ENOPASSKEYS: 'No admin passkeys are registered yet',
-						ELIMIT: 'Maximum number of admin passkeys reached (32). Remove an older passkey first.',
-						EEXIST: 'That passkey is already registered or no longer exists',
-					};
-					let adminBearerToken = null;
-					function setStatus(msg, kind) {
-						const el = document.getElementById('statusmsg');
-						if (!el) return;
-						el.textContent = msg || '';
-						el.className = kind === 'ok' ? 'ok' : '';
-					}
-					function isIpHost() {
-						const h = (location.hostname || '').trim();
-						return !h || h.includes(':') || /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(h);
-					}
-					function b64urlToBuf(str) {
-						const pad = '='.repeat((4 - (str.length % 4)) % 4);
-						const b64 = (str + pad).replace(/-/g, '+').replace(/_/g, '/');
-						const bin = atob(b64);
-						const out = new Uint8Array(bin.length);
-						for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-						return out;
-					}
-					function bufToB64url(buf) {
-						const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-						let bin = '';
-						for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-						return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
-					}
-					function formatBytes(bytes) {
-						if (!bytes) return '0 B';
-						const sizes = ['bytes', 'KiB', 'MiB', 'GiB', 'TiB'];
-						const i = parseInt(Math.floor(Math.log(bytes) / Math.log(1024)));
-						if (i >= sizes.length) return 'too much';
-						return (bytes / Math.pow(1024, i)).toFixed(1) + ' ' + sizes[i];
-					}
-					function formatDate(ts) {
-						if (!ts) return '-';
-						try { return new Date(ts).toLocaleString(); } catch (_e) { return String(ts); }
-					}
-					function wikiLaunchUrl(token) {
-						return new URL(token.slice(0, token.length / 2) + '/app.html#token=' + token, document.location).toString();
-					}
-					function hideTicketBox() {
-						const box = document.getElementById('ticketbox');
-						if (box) box.hidden = true;
-						const codeEl = document.getElementById('ticketboxcode');
-						if (codeEl) codeEl.textContent = '';
-						const urlEl = document.getElementById('ticketboxurl');
-						if (urlEl) urlEl.textContent = '';
-					}
-					function showReenrollmentTicket(token, ticket, expiresAt, heading) {
-						const url = wikiLaunchUrl(token) + '&ticket=' + encodeURIComponent(ticket);
-						const box = document.getElementById('ticketbox');
-						const titleEl = document.getElementById('ticketboxtitle');
-						const metaEl = document.getElementById('ticketboxmeta');
-						const codeEl = document.getElementById('ticketboxcode');
-						const urlEl = document.getElementById('ticketboxurl');
-						const copyTicketBtn = document.getElementById('ticketcopybtn');
-						const copyTicketStatus = document.getElementById('ticketcopystatus');
-						const copyLinkBtn = document.getElementById('ticketlinkcopybtn');
-						const copyLinkStatus = document.getElementById('ticketlinkcopystatus');
-						const openLink = document.getElementById('ticketopenlink');
-						const dismissBtn = document.getElementById('ticketdismissbtn');
-						if (titleEl) titleEl.textContent = heading || 'One-time Re-enrollment Ticket';
-						if (metaEl) {
-							metaEl.textContent = 'Single-use link for wiki ' + token.slice(0, 12) + '... - expires ' + formatDate(expiresAt) + '. Paste or open this link in your new browser to pair and sign in.';
-						}
-						if (codeEl) codeEl.textContent = ticket;
-						if (urlEl) urlEl.textContent = url;
-						if (openLink) openLink.href = url;
-						if (copyTicketStatus) copyTicketStatus.textContent = '';
-						if (copyLinkStatus) copyLinkStatus.textContent = '';
-						if (copyTicketBtn) {
-							copyTicketBtn.onclick = async () => {
-								try {
-									await navigator.clipboard.writeText(ticket);
-									if (copyTicketStatus) copyTicketStatus.textContent = 'Copied';
-									setStatus('Pairing ticket copied to clipboard.', 'ok');
-								} catch (_e) {
-									if (copyTicketStatus) copyTicketStatus.textContent = 'Copy failed';
-								}
-							};
-						}
-						if (copyLinkBtn) {
-							copyLinkBtn.onclick = async () => {
-								try {
-									await navigator.clipboard.writeText(url);
-									if (copyLinkStatus) copyLinkStatus.textContent = 'Copied';
-									setStatus('Pairing link copied to clipboard.', 'ok');
-								} catch (_e) {
-									if (copyLinkStatus) copyLinkStatus.textContent = 'Copy failed';
-								}
-							};
-						}
-						if (dismissBtn) {
-							dismissBtn.onclick = () => hideTicketBox();
-						}
-						if (box) box.hidden = false;
-						navigator.clipboard.writeText(url).catch(() => {});
-						setStatus((heading || 'Re-enrollment ticket ready') + ' (valid 5 min, single use): ' + url, 'ok');
-					}
-					function showLoggedOut(msg, kind) {
-						adminBearerToken = null;
-						hideTicketBox();
-						const atokenEl = document.getElementById('atoken');
-						if (atokenEl) atokenEl.value = '';
-						document.getElementById('loggedin').hidden = true;
-						const loginForm = document.getElementById('login');
-						loginForm.hidden = false;
-						loginForm.querySelector('fieldset').disabled = false;
-						if (msg) setStatus(msg, kind);
-						checkPasskeyAvailability().finally(() => {
-							const pkBox = document.getElementById('passkeylogin');
-							const pkBtn = document.getElementById('passkeyloginbtn');
-							if (pkBox && !pkBox.hidden && pkBtn) {
-								pkBtn.focus();
-							} else if (atokenEl) {
-								atokenEl.focus();
-							}
-						});
-					}
-					async function publicReq(data) {
-						const resp = await fetch('tid.dly', {
-							method: 'POST',
-							headers: { 'Content-Type': 'application/json' },
-							body: JSON.stringify({ tiddlypwa: 1, ...data }),
-						});
-						return resp;
-					}
-					async function serverReq(data) {
-						setStatus('');
-						const headers = { 'Content-Type': 'application/json' };
-						const payload = { tiddlypwa: 1, ...data };
-						if (adminBearerToken) {
-							headers['Authorization'] = 'Bearer ' + adminBearerToken;
-						} else {
-							payload.atoken = document.getElementById('atoken').value;
-						}
-						let resp;
-						try {
-							resp = await fetch('tid.dly', {
-								method: 'POST',
-								headers,
-								body: JSON.stringify(payload),
-							});
-						} catch (_e) {
-							setStatus('Network error contacting sync server.');
-							return false;
-						}
-						if (!resp.ok) {
-							const errCode = await resp.json().then((j) => j && j.error).catch(() => null);
-							const msg = (errCode && knownErrors[errCode]) || errCode || ('Server returned error ' + resp.status);
-							if (resp.status === 401 && adminBearerToken) {
-								showLoggedOut('Admin session expired - sign in again.');
-								return false;
-							}
-							setStatus(msg);
-							return false;
-						}
-						return resp;
-					}
-					async function refreshPasskeys() {
-						const resp = await serverReq({ op: 'admin_passkey_list' });
-						if (!resp) return;
-						const { passkeys } = await resp.json();
-						const rows = document.getElementById('passkeyrows');
-						rows.replaceChildren();
-						if (!passkeys || passkeys.length === 0) {
-							const tr = document.createElement('tr');
-							const td = document.createElement('td');
-							td.colSpan = 4;
-							td.className = 'muted';
-							td.innerText = 'No admin passkeys registered yet.';
-							tr.appendChild(td);
-							rows.appendChild(tr);
-							return;
-						}
-						for (const pk of passkeys) {
-							const tr = document.createElement('tr');
-							const label = pk.label || 'Admin Passkey';
-							const labelTd = document.createElement('td');
-							labelTd.innerText = label;
-							tr.appendChild(labelTd);
-							const createdTd = document.createElement('td');
-							createdTd.innerText = formatDate(pk.createdAt);
-							tr.appendChild(createdTd);
-							const usedTd = document.createElement('td');
-							usedTd.innerText = formatDate(pk.lastUsedAt);
-							tr.appendChild(usedTd);
-							const actTd = document.createElement('td');
-							const delBtn = document.createElement('button');
-							delBtn.type = 'button';
-							delBtn.innerText = 'Remove';
-							delBtn.setAttribute('aria-label', 'Remove passkey ' + label);
-							delBtn.onclick = async () => {
-								if (!confirm('Remove passkey "' + label + '"?')) return;
-								delBtn.disabled = true;
-								try {
-									const r = await serverReq({ op: 'admin_passkey_delete', credId: pk.credId });
-									if (r) {
-										await refreshPasskeys();
-										setStatus('Passkey removed.', 'ok');
-									}
-								} finally {
-									delBtn.disabled = false;
-								}
-							};
-							actTd.appendChild(delBtn);
-							tr.appendChild(actTd);
-							rows.appendChild(tr);
-						}
-					}
-					async function registerAdminPasskey(label) {
-						if (!window.isSecureContext) {
-							setStatus('Passkeys require HTTPS (or localhost).');
-							return false;
-						}
-						if (!window.PublicKeyCredential || !navigator.credentials) {
-							setStatus('WebAuthn Passkeys are not supported in this browser.');
-							return false;
-						}
-						const regBtn = document.getElementById('registerpasskey');
-						if (regBtn) regBtn.disabled = true;
-						try {
-							const optResp = await serverReq({ op: 'admin_passkey_register_options' });
-							if (!optResp) return false;
-							const { challengeId, options } = await optResp.json();
-							const publicKey = {
-								...options,
-								challenge: b64urlToBuf(options.challenge),
-								user: { ...options.user, id: b64urlToBuf(options.user.id) },
-								excludeCredentials: (options.excludeCredentials || []).map((c) => ({
-									...c,
-									id: b64urlToBuf(c.id),
-								})),
-							};
-							let cred;
-							try {
-								cred = await navigator.credentials.create({ publicKey });
-							} catch (e) {
-								setStatus(e && e.name === 'NotAllowedError' ? 'Passkey registration cancelled.' : ('Passkey error: ' + (e.message || e)));
-								return false;
-							}
-							if (!cred) return false;
-							const regResponse = {
-								id: cred.id,
-								rawId: bufToB64url(cred.rawId),
-								type: cred.type,
-								authenticatorAttachment: cred.authenticatorAttachment || undefined,
-								clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-								response: {
-									clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-									attestationObject: bufToB64url(cred.response.attestationObject),
-									transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
-								},
-							};
-							const verResp = await serverReq({
-								op: 'admin_passkey_register_verify',
-								challengeId,
-								label,
-								response: regResponse,
-							});
-							if (verResp) {
-								await refreshPasskeys();
-								setStatus('Passkey registered.', 'ok');
-								return true;
-							}
-							return false;
-						} catch (e) {
-							setStatus('Passkey registration error: ' + (e && e.message ? e.message : e));
-							return false;
-						} finally {
-							if (regBtn) regBtn.disabled = false;
-						}
-					}
-					async function signInWithPasskey() {
-						setStatus('');
-						if (!window.isSecureContext) {
-							setStatus('Passkeys require HTTPS (or localhost).');
-							return;
-						}
-						if (!window.PublicKeyCredential || !navigator.credentials) {
-							setStatus('WebAuthn Passkeys are not supported in this browser.');
-							return;
-						}
-						const pkLoginBtn = document.getElementById('passkeyloginbtn');
-						if (pkLoginBtn) pkLoginBtn.disabled = true;
-						try {
-							const optResp = await publicReq({ op: 'admin_passkey_auth_options' });
-							if (!optResp.ok) {
-								const errCode = await optResp.json().then((j) => j && j.error).catch(() => null);
-								setStatus((errCode && knownErrors[errCode]) || errCode || 'Could not start passkey sign-in');
-								return;
-							}
-							const { challengeId, options } = await optResp.json();
-							const publicKey = {
-								...options,
-								challenge: b64urlToBuf(options.challenge),
-								allowCredentials: (options.allowCredentials || []).map((c) => ({
-									...c,
-									id: b64urlToBuf(c.id),
-								})),
-							};
-							let cred;
-							try {
-								cred = await navigator.credentials.get({ publicKey });
-							} catch (e) {
-								setStatus(e && e.name === 'NotAllowedError' ? 'Passkey sign-in cancelled.' : ('Passkey error: ' + (e.message || e)));
-								return;
-							}
-							if (!cred) return;
-							const authResponse = {
-								id: cred.id,
-								rawId: bufToB64url(cred.rawId),
-								type: cred.type,
-								authenticatorAttachment: cred.authenticatorAttachment || undefined,
-								clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-								response: {
-									clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-									authenticatorData: bufToB64url(cred.response.authenticatorData),
-									signature: bufToB64url(cred.response.signature),
-									userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : undefined,
-								},
-							};
-							const verResp = await publicReq({
-								op: 'admin_passkey_auth_verify',
-								challengeId,
-								response: authResponse,
-							});
-							if (!verResp.ok) {
-								const errCode = await verResp.json().then((j) => j && j.error).catch(() => null);
-								setStatus((errCode && knownErrors[errCode]) || errCode || 'Passkey sign-in failed');
-								return;
-							}
-							const { bearerToken, label } = await verResp.json();
-							adminBearerToken = bearerToken;
-							const ok = await refreshTokens();
-							if (ok) {
-								document.getElementById('endpoint').textContent = new URL('tid.dly', document.location).toString();
-								document.getElementById('sessionbadge').textContent = 'Signed in via Passkey (' + (label || 'Admin Passkey') + ') - 30m idle session';
-								document.getElementById('loggedin').hidden = false;
-								document.getElementById('login').hidden = true;
-								document.getElementById('passkeylogin').hidden = true;
-								refreshPasskeys();
-							}
-						} catch (_e) {
-							setStatus('Network or browser error during passkey sign-in.');
-						} finally {
-							if (pkLoginBtn) pkLoginBtn.disabled = false;
-						}
-					}
-					async function checkPasskeyAvailability() {
-						const pkBox = document.getElementById('passkeylogin');
-						const ipNote = document.getElementById('passkeyipnote');
-						const pkForm = document.getElementById('passkeyform');
-						const rawIp = isIpHost();
-						const insecure = !window.isSecureContext;
-						const unsupported = !window.PublicKeyCredential || !navigator.credentials;
-						const blocked = rawIp || insecure || unsupported;
-						if (ipNote) {
-							if (rawIp) {
-								ipNote.textContent = 'Passkeys require a hostname (localhost or HTTPS domain). You are accessing via an IP address; use your Admin Token to log in here.';
-							} else if (insecure) {
-								ipNote.textContent = 'Passkeys require HTTPS (or localhost). Access this Control Panel over HTTPS to register or sign in with a Passkey.';
-							} else if (unsupported) {
-								ipNote.textContent = 'WebAuthn Passkeys are not supported in this browser; use your Admin Token instead.';
-							}
-							ipNote.hidden = !blocked;
-						}
-						if (pkForm) pkForm.hidden = blocked;
-						if (blocked) {
-							if (pkBox) pkBox.hidden = true;
-							return;
-						}
-						try {
-							const resp = await publicReq({ op: 'admin_passkey_status' });
-							if (resp.ok) {
-								const { passkeyCount } = await resp.json();
-								if (pkBox) pkBox.hidden = !(passkeyCount > 0);
-							}
-						} catch (_e) {
-							if (pkBox) pkBox.hidden = true;
-						}
-					}
-					async function refreshTokens() {
-						const resp = await serverReq({ op: 'list' });
-						if (!resp) return false;
-						const { wikis } = await resp.json();
-						const wikirows = document.getElementById('wikirows');
-						wikirows.replaceChildren();
-						for (const { token, note, salt, tidsize, reauthRequired, activeDeviceCount } of wikis) {
-							const tr = document.createElement('tr');
-							const noteTd = document.createElement('td');
-							noteTd.textContent = note ?? '-';
-							if (reauthRequired) {
-								const badge = document.createElement('span');
-								badge.className = 'reauth-badge';
-								badge.textContent = 'Re-enrollment required';
-								noteTd.appendChild(badge);
-							}
-							tr.appendChild(noteTd);
-							const tokenTd = document.createElement('td');
-							tokenTd.innerText = token;
-							tokenTd.style.cursor = 'pointer';
-							tokenTd.title = 'Click to copy token';
-							tokenTd.onclick = () => {
-								navigator.clipboard.writeText(token);
-								const orig = tokenTd.innerText;
-								tokenTd.innerText = 'Copied!';
-								setTimeout(() => tokenTd.innerText = orig, 1200);
-							};
-							tr.appendChild(tokenTd);
-							const saltTd = document.createElement('td');
-							saltTd.innerText = salt ?? '-';
-							tr.appendChild(saltTd);
-							const devCount = Number(activeDeviceCount) || 0;
-							const devTd = document.createElement('td');
-							devTd.innerText = devCount === 1 ? '1 paired' : (devCount + ' paired');
-							tr.appendChild(devTd);
-							const tidsizeTd = document.createElement('td');
-							tidsizeTd.innerText = tidsize > 0 ? formatBytes(tidsize) : '-';
-							tr.appendChild(tidsizeTd);
-							const appsizeTd = document.createElement('td');
-							const appsizeA = document.createElement('a');
-							appsizeA.href = wikiLaunchUrl(token);
-							appsizeA.target = '_blank';
-							appsizeA.rel = 'noopener noreferrer';
-							appsizeA.innerText = defaultAppLabel;
-							appsizeTd.appendChild(appsizeA);
-							tr.appendChild(appsizeTd);
-							const btnsTd = document.createElement('td');
-							const btnOpen = document.createElement('button');
-							btnOpen.type = 'button';
-							btnOpen.innerText = 'Open App';
-							if (devCount > 0) {
-								btnOpen.title = 'Open wiki on an already-paired browser. Use Pair New Browser for a new browser or device.';
-							}
-							btnOpen.onclick = () => {
-								window.open(wikiLaunchUrl(token), '_blank', 'noopener,noreferrer');
-							};
-							btnsTd.appendChild(btnOpen);
-							const btnReauth = document.createElement('button');
-							btnReauth.type = 'button';
-							btnReauth.innerText = 'Clear Auth';
-							btnReauth.onclick = async () => {
-								if (!confirm('Do you really want to clear authentication checks and disconnect all devices for the wiki with token ' + token + '?')) return;
-								const rResp = await serverReq({ op: 'reauth', token });
-								if (!rResp) return;
-								const data = await rResp.json();
-								await refreshTokens();
-								if (data && data.ticket) {
-									showReenrollmentTicket(token, data.ticket, data.expiresAt, 'Auth cleared - one-time re-enrollment ticket');
-								}
-							};
-							btnsTd.appendChild(btnReauth);
-							if (reauthRequired) {
-								const btnMint = document.createElement('button');
-								btnMint.type = 'button';
-								btnMint.innerText = 'Mint Re-enrollment Ticket';
-								btnMint.onclick = async () => {
-									const mResp = await serverReq({ op: 'admin_pairing_ticket', token });
-									if (!mResp) return;
-									const data = await mResp.json();
-									if (data && data.ticket) {
-										showReenrollmentTicket(token, data.ticket, data.expiresAt, 'New re-enrollment ticket minted');
-									}
-								};
-								btnsTd.appendChild(btnMint);
-							}
-							const btnDel = document.createElement('button');
-							btnDel.type = 'button';
-							btnDel.innerText = 'Delete';
-							btnDel.onclick = () => {
-								if (!confirm('Do you really want to delete the wiki with token ' + token + '?')) return;
-								serverReq({ op: 'delete', token }).then(() => document.getElementById('refresh').click());
-							};
-							btnsTd.appendChild(btnDel);
-							const btnPair = document.createElement('button');
-							btnPair.type = 'button';
-							btnPair.innerText = 'Pair New Browser';
-							btnPair.title = 'Generate a one-time pairing link to sign in on another browser or device';
-							btnPair.onclick = async () => {
-								const pResp = await serverReq({ op: 'admin_pairing_ticket', token });
-								if (!pResp) return;
-								const { ticket, expiresAt } = await pResp.json();
-								if (!ticket) return;
-								showReenrollmentTicket(token, ticket, expiresAt, 'One-time pairing link ready');
-							};
-							btnsTd.appendChild(btnPair);
-							tr.appendChild(btnsTd);
-							wikirows.appendChild(tr);
-						}
-						return true;
-					}
-					window.addEventListener('DOMContentLoaded', (_) => {
-						checkPasskeyAvailability();
-						const pkLoginBtn = document.getElementById('passkeyloginbtn');
-						if (pkLoginBtn) pkLoginBtn.onclick = () => signInWithPasskey();
-						const loginForm = document.getElementById('login');
-						loginForm.onsubmit = (e) => {
-							e.preventDefault();
-							adminBearerToken = null;
-							loginForm.querySelector('fieldset').disabled = true;
-							refreshTokens().then((suc) => {
-								document.getElementById('endpoint').textContent = new URL('tid.dly', document.location).toString();
-								document.getElementById('sessionbadge').textContent = 'Signed in via Admin Token';
-								document.getElementById('loggedin').hidden = !suc;
-								loginForm.hidden = suc;
-								if (suc) document.getElementById('passkeylogin').hidden = true;
-								loginForm.querySelector('fieldset').disabled = suc;
-								if (suc) refreshPasskeys();
-							}).catch((e) => {
-								console.error(e);
-								setStatus('Unexpected error!');
-								loginForm.querySelector('fieldset').disabled = false;
-							});
-						};
-						const logoutBtn = document.getElementById('logout');
-						if (logoutBtn) {
-							logoutBtn.onclick = async () => {
-								if (adminBearerToken) {
-									await serverReq({ op: 'admin_logout' }).catch(() => {});
-								}
-								showLoggedOut('Signed out.', 'ok');
-							};
-						}
-						const pkForm = document.getElementById('passkeyform');
-						if (pkForm) {
-							pkForm.onsubmit = async (e) => {
-								e.preventDefault();
-								const input = document.getElementById('passkeylabel');
-								const label = input ? input.value : '';
-								const ok = await registerAdminPasskey(label);
-								if (ok && input) input.value = '';
-							};
-						}
-						const refreshBtn = document.getElementById('refresh');
-						const createBtn = document.getElementById('create');
-						const createForm = document.getElementById('createform');
-						const newNoteInput = document.getElementById('newnote');
-						const createCancel = document.getElementById('createcancel');
-						refreshBtn.onclick = () => {
-							refreshBtn.disabled = createBtn.disabled = true;
-							refreshTokens().then(() => {
-								refreshBtn.disabled = createBtn.disabled = false;
-							}).catch((e) => {
-								console.error(e);
-								setStatus('Unexpected error!');
-								refreshBtn.disabled = createBtn.disabled = false;
-							});
-						};
-						createBtn.onclick = () => {
-							createForm.hidden = false;
-							newNoteInput.focus();
-						};
-						createCancel.onclick = () => {
-							newNoteInput.value = '';
-							createForm.hidden = true;
-						};
-						createForm.onsubmit = (e) => {
-							e.preventDefault();
-							const note = newNoteInput.value;
-							newNoteInput.value = '';
-							createForm.hidden = true;
-							serverReq({ op: 'create', note }).then(async (resp) => {
-								if (resp) {
-									refreshBtn.click();
-									const data = await resp.json();
-									if (data && data.token) {
-										window.open(wikiLaunchUrl(data.token), '_blank', 'noopener,noreferrer');
-									}
-								}
-							});
-						};
-					});
-				</script>
+				</div>
+
+				<dialog id="create-dialog" class="modal-dialog" closedby="any" aria-labelledby="create-dialog-title">
+					<div class="modal-header">
+						<h1 id="create-dialog-title">Create New Wiki</h1>
+						<button type="button" class="icon-btn" data-dialog-close aria-label="Close dialog">&times;</button>
+					</div>
+					<form id="createform" class="modal-body">
+						<p class="status-banner modal-status" role="status" aria-live="polite" hidden></p>
+						<div class="field">
+							<label for="newnote">Wiki note (optional)</label>
+							<span id="newnote-hint" class="field-hint">A human-readable label visible only in this admin panel.</span>
+							<input id="newnote" type="text" autocomplete="off" maxlength="1024" aria-describedby="newnote-hint"
+								placeholder="e.g. Personal Notes" autofocus>
+						</div>
+						<label class="checkbox-row">
+							<input id="create-open-tab" type="checkbox" checked>
+							<span>Open new wiki in a browser tab after creation</span>
+						</label>
+						<div class="modal-footer">
+							<button id="createcancel" type="button" class="btn btn-secondary" data-dialog-close>Cancel</button>
+							<button type="submit" class="btn btn-primary">Create Wiki</button>
+						</div>
+					</form>
+				</dialog>
+
+				<dialog id="ticketbox" class="modal-dialog modal-wide" closedby="any" aria-labelledby="ticketboxtitle">
+					<div class="modal-header">
+						<h1 id="ticketboxtitle">One-time Re-enrollment Ticket</h1>
+						<button id="ticketdismissbtn" type="button" class="icon-btn" data-dialog-close
+							aria-label="Close dialog">&times;</button>
+					</div>
+					<div class="modal-body">
+						<p id="ticketboxmeta" class="muted"></p>
+						<div class="ticket-layout">
+							<div id="ticket-qr-wrap" class="qr-panel" aria-label="Scannable pairing QR code"></div>
+							<div class="ticket-fields">
+								<div class="field">
+									<span class="field-label">Single-use Ticket</span>
+									<div class="code-copy-row">
+										<code id="ticketboxcode"></code>
+										<button id="ticketcopybtn" type="button" class="btn btn-secondary btn-sm">Copy Ticket</button>
+									</div>
+									<span id="ticketcopystatus" class="muted" role="status"></span>
+								</div>
+								<div class="field">
+									<span class="field-label">Pairing Launch URL</span>
+									<div class="code-copy-row">
+										<code id="ticketboxurl"></code>
+										<button id="ticketlinkcopybtn" type="button" class="btn btn-secondary btn-sm">Copy Link</button>
+									</div>
+									<span id="ticketlinkcopystatus" class="muted" role="status"></span>
+								</div>
+								<div class="btn-row">
+									<a id="ticketopenlink" class="btn btn-primary btn-sm" target="_blank"
+										rel="noopener noreferrer">Open Pairing Link</a>
+								</div>
+							</div>
+						</div>
+						<div class="modal-footer">
+							<button type="button" class="btn btn-secondary" data-dialog-close>Done</button>
+						</div>
+					</div>
+				</dialog>
+
+				<dialog id="confirm-dialog" class="modal-dialog" aria-labelledby="confirm-dialog-title">
+					<div class="modal-header">
+						<h1 id="confirm-dialog-title">Confirm Action</h1>
+						<button type="button" class="icon-btn" data-dialog-close aria-label="Close dialog">&times;</button>
+					</div>
+					<form method="dialog" class="modal-body" id="confirm-dialog-form">
+						<p id="confirm-dialog-msg"></p>
+						<label id="confirm-checkbox-wrap" class="checkbox-row" hidden>
+							<input id="confirm-checkbox" type="checkbox">
+							<span id="confirm-checkbox-label"></span>
+						</label>
+						<div class="modal-footer">
+							<button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+							<button id="confirm-submit-btn" type="submit" value="confirm" class="btn btn-danger">Confirm</button>
+						</div>
+					</form>
+				</dialog>
+
+				<dialog id="inspector-dialog" class="drawer-dialog" closedby="any" aria-labelledby="inspector-title">
+					<div class="drawer-header">
+						<div class="drawer-title-group">
+							<h1 id="inspector-title">Wiki Inspector</h1>
+							<div id="inspector-badges" class="badge-row"></div>
+						</div>
+						<button type="button" class="icon-btn" data-dialog-close aria-label="Close inspector">&times;</button>
+					</div>
+					<div id="inspector-quickbar" class="drawer-quickbar"></div>
+					<p id="inspector-status" class="status-banner modal-status drawer-status" role="status" aria-live="polite"
+						hidden></p>
+					<div id="inspector-tabs" class="tabs-shell">
+						<div class="tablist" role="tablist" aria-label="Wiki details">
+							<button type="button" role="tab" id="tab-overview" aria-selected="true" tabindex="0">Overview</button>
+							<button type="button" role="tab" id="tab-devices" aria-selected="false" tabindex="-1">Devices</button>
+							<button type="button" role="tab" id="tab-shares" aria-selected="false" tabindex="-1">Shares</button>
+							<button type="button" role="tab" id="tab-watchers" aria-selected="false"
+								tabindex="-1">Watchers &amp; Push</button>
+							<button type="button" role="tab" id="tab-danger" aria-selected="false" tabindex="-1">Danger Zone</button>
+						</div>
+						<div class="tabpanels">
+							<div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"></div>
+							<div role="tabpanel" id="panel-devices" aria-labelledby="tab-devices" hidden="until-found"></div>
+							<div role="tabpanel" id="panel-shares" aria-labelledby="tab-shares" hidden="until-found"></div>
+							<div role="tabpanel" id="panel-watchers" aria-labelledby="tab-watchers" hidden="until-found"></div>
+							<div role="tabpanel" id="panel-danger" aria-labelledby="tab-danger" hidden="until-found"></div>
+						</div>
+					</div>
+				</dialog>
+
+				<div id="toast-region" class="toast-region" popover="manual" role="region" aria-label="Notifications"></div>
 			</body>
 		</html>
 	`;

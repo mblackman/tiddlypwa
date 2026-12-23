@@ -39,6 +39,7 @@ export interface DefaultAppFile {
 
 export interface ServerContext {
 	readonly db: Datastore;
+	readonly startedAt: number;
 	readonly adminpwsalt: Uint8Array;
 	readonly adminpwhash: Uint8Array;
 	readonly basepath: string;

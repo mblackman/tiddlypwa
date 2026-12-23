@@ -1,0 +1,168 @@
+export interface AdminWikiSummary {
+	token: string;
+	hasAuthcode: boolean;
+	reauthRequired: boolean;
+	salt?: string;
+	note?: string;
+	watcher_pubkey?: string;
+	tidsize: number;
+	encryptionVersion: 0 | 1 | 2;
+	keyEnvelopeVersion: number;
+	hasRecoveryKey: boolean;
+	prfSlotCount: number;
+	hasVaultAdminKey: boolean;
+	hasWatcherPubKey: boolean;
+	activeTiddlers: number;
+	tombstones: number;
+	separateBodyBlobs: number;
+	lastMtime: number;
+	nextSeq: number;
+	activeDeviceCount: number;
+	revokedDeviceCount: number;
+	pushSubCount: number;
+	watcherCount: number;
+	watcherErrorCount: number;
+	pendingPatchCount: number;
+	scheduledNotifCount: number;
+	activeShareCount: number;
+	sseConnectionCount: number;
+	onlineDeviceCount: number;
+}
+
+export interface AdminDeviceItem {
+	deviceId: string;
+	hasPush: boolean;
+	createdAt: number;
+	lastSeenAt: number;
+	revokedAt: number | null;
+	wipeRequested: boolean;
+	isOnline: boolean;
+}
+
+export interface AdminShareItem {
+	shareId: string;
+	createdAt: number;
+	expiresAt: number;
+	maxViews: number | null;
+	viewsUsed: number;
+	sizeBytes: number;
+}
+
+export interface AdminWatcherItem {
+	watcherId: string;
+	scheduleCron: string;
+	timezone: string;
+	allowedHosts: string;
+	lastRunAt: number;
+	lastError: string | null;
+	pendingPatchCount: number;
+}
+
+export interface AdminPushSubItem {
+	endpointHost: string;
+	uaHint: string | null;
+	createdAt: number;
+}
+
+export interface AdminScheduledNotifItem {
+	scheduleId: string;
+	triggerAt: number;
+	createdAt: number;
+}
+
+export interface AdminWikiDetail {
+	summary: AdminWikiSummary;
+	devices: AdminDeviceItem[];
+	shares: AdminShareItem[];
+	watchers: AdminWatcherItem[];
+	pushSubscriptions: AdminPushSubItem[];
+	scheduledNotifications: AdminScheduledNotifItem[];
+	activePairingSessions: number;
+}
+
+export interface AdminPasskeyItem {
+	credId: string;
+	label: string;
+	signCount: number;
+	createdAt: number;
+	lastUsedAt: number;
+	transports: string[];
+}
+
+export interface AdminPasskeyListResponse {
+	passkeys: AdminPasskeyItem[];
+	rpId: string | null;
+	userId: string;
+	activeSessionCount: number;
+	currentSessionExpiresAt: number | null;
+}
+
+export interface AdminServerStatus {
+	nowMs: number;
+	startedAt: number;
+	uptimeMs: number;
+	defaultAppVersion: string;
+	defaultAppFiles: Record<string, { rawBytes: number; brotliBytes: number }>;
+	basepath: string;
+	corsOrigin: string;
+	trustProxy: boolean;
+	maxBodyBytes: number;
+	vapidConfigured: boolean;
+	vapidSubject: string;
+	sse: {
+		totalConnections: number;
+		activeWikis: number;
+		maxTotal: number;
+		maxPerWiki: number;
+		heartbeatMs: number;
+	};
+	db: {
+		schemaVersion: number;
+		isFileBacked: boolean;
+		dbName: string;
+		dbSizeBytes: number | null;
+		walSizeBytes: number | null;
+		pageCount: number;
+		pageSize: number;
+		freelistCount: number;
+		tombstoneHorizon: number;
+	};
+	activeAdminSessions: number;
+}
+
+export interface AdminMaintenanceResult {
+	ok: boolean;
+	ranAt: number;
+	strippedTrash: number;
+	prunedTombstones: number;
+	prunedShares: number;
+	prunedPatches: number;
+	prunedPairingSessions: number;
+}
+
+export interface AdminDbVerifyResult {
+	checkedAt: number;
+	ok: boolean;
+	integrityCheck: string[];
+	foreignKeyViolations: Array<{
+		table: string;
+		rowid: number | null;
+		parent: string;
+		fkid: number;
+	}>;
+}
+
+export interface AdminDbGcResult {
+	ok: boolean;
+	ranAt: number;
+	dryRun: boolean;
+	vacuumed: boolean;
+	orphanedChildRows: Record<string, number>;
+	totalOrphanedChildRows: number;
+	sizeBeforeBytes: number | null;
+	sizeAfterBytes: number | null;
+}
+
+export type WikiFilterMode = 'all' | 'online' | 'reauth' | 'fresh' | 'errors';
+export type AdminNavView = 'wikis' | 'security' | 'server';
+export type ThemePreference = 'system' | 'light' | 'dark';

@@ -584,14 +584,27 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 	await deleteWiki(tok);
 });
 
-Deno.test('Piece 3: admin homePage includes viewport meta, #token links, no ?token= links, and dynamic version', async () => {
+Deno.test('Piece 3: admin homePage includes viewport meta, strict CSP, static assets, #token links, and no ?token= links', async () => {
 	const resp = await app.handle(new Request('http://example.com/'));
 	assertEquals(resp.status, 200);
+	const csp = resp.headers.get('content-security-policy') || '';
+	assertEquals(csp.includes("'unsafe-inline'"), false);
+	assertEquals(csp.includes("style-src 'self'"), true);
 	const html = await resp.text();
 	assertEquals(html.includes('<meta name="viewport"'), true);
-	assertEquals(html.includes('#token='), true);
-	assertEquals(html.includes('?token='), false);
-	assertEquals(html.includes("if (!bytes) return '0 B'"), true);
+	assertEquals(html.includes('/admin/app.css'), true);
+	assertEquals(html.includes('/admin/app.js'), true);
+
+	const jsResp = await app.handle(new Request('http://example.com/admin/app.js'));
+	assertEquals(jsResp.status, 200);
+	const jsText = await jsResp.text();
+	assertEquals(jsText.includes('#token='), true);
+	assertEquals(jsText.includes('?token='), false);
+
+	const cssResp = await app.handle(new Request('http://example.com/admin/app.css'));
+	assertEquals(cssResp.status, 200);
+	const cssText = await cssResp.text();
+	assertEquals(cssText.includes('color-scheme'), true);
 });
 
 Deno.test('P1-6: admin authentication rate-limits repeated failed attempts per IP with 429 ERATELIMIT', async () => {
@@ -654,13 +667,16 @@ Deno.test('Batch 1 security: retired uploadapp/uploadplugins return EPROTO, COOP
 		assertEquals(await resp.json(), { error: 'EPROTO' });
 	}
 
-	// Security headers on admin homepage and bootstrap.json
+	// Security headers on admin homepage, admin bundle, and bootstrap.json
 	const homeResp = await defaultApp.handle(new Request('http://example.com/'));
 	assertEquals(homeResp.headers.get('cross-origin-opener-policy'), 'same-origin');
 	assertEquals(homeResp.headers.get('referrer-policy'), 'no-referrer');
 	const homeHtml = await homeResp.text();
-	assertEquals(homeHtml.includes("'noopener,noreferrer'"), true);
 	assertEquals(homeHtml.includes('noopener noreferrer'), true);
+	const adminJsResp = await defaultApp.handle(new Request('http://example.com/admin/app.js'));
+	assertEquals(adminJsResp.status, 200);
+	const adminJs = await adminJsResp.text();
+	assertEquals(adminJs.includes('noopener,noreferrer'), true);
 
 	const half = tok1.slice(0, Math.floor(tok1.length / 2));
 	const bootResp = await defaultApp.handle(new Request(`http://example.com/${half}/bootstrap.json`));
@@ -1140,4 +1156,158 @@ Deno.test('Batch 6 ops: healthz, strict basepath, x-accel-buffering, CORS, and e
 	const healthFail = await appWithBase.handle(new Request('http://example.com/mywiki/healthz'));
 	assertEquals(healthFail.status, 503);
 	assertEquals(await healthFail.json(), { ok: false });
+});
+
+Deno.test('Admin Console RPCs: note edit, wiki detail ZK redaction, device/share/watcher/push actions, server ops, and online backup', async () => {
+	const db = new SQLiteDatastore();
+	const adminApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+
+	const rpc = (body: Record<string, unknown>) =>
+		adminApp.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, atoken: 'test', ...body }),
+			}),
+		);
+
+	try {
+		// Create wiki and update its note
+		const { token } = await (await rpc({ op: 'create', note: 'Initial Note' })).json();
+		const updResp = await rpc({ op: 'admin_update_note', token, note: 'Renamed Ops Wiki' });
+		assertEquals(updResp.status, 200);
+		assertEquals(await updResp.json(), { ok: true, note: 'Renamed Ops Wiki' });
+
+		// Seed device, push subscription, watcher + pending patch, and ZK share
+		const now = Date.now();
+		db.upsertWikiDevice({
+			token,
+			device_id: 'dev_admin_ops_01',
+			public_key: 'test-pub-key',
+			push_endpoint: 'https://push.example.org/secret-capability-token-xyz',
+			created_at: now - 10_000,
+			last_seen_at: now,
+		});
+		db.upsertPushSubscription({
+			token,
+			endpoint: 'https://push.example.org/secret-capability-token-xyz',
+			p256dh: 'secret-p256dh',
+			auth: 'secret-auth',
+			ua_hint: 'Firefox Desktop',
+			created_at: now,
+		});
+		db.upsertWatcherModule({
+			token,
+			watcher_id: 'watcher-daily-digest',
+			code_hash: 'abc123',
+			code_source: 'export default () => {};',
+			allowed_hosts: 'api.example.org',
+			schedule_cron: '0 9 * * *',
+			timezone: 'UTC',
+			watched_items: '[]',
+			signature: 'sig',
+		});
+		db.updateWatcherRunState(token, 'watcher-daily-digest', '{}', now, 'Timeout fetching host');
+		db.upsertPendingPatch({
+			patch_id: 'patch-1',
+			token,
+			watcher_id: 'watcher-daily-digest',
+			patch_json: '{}',
+			created_at: now,
+		});
+		db.createShare({
+			share_id: 'share_admin_ops_123456',
+			token,
+			iv: new Uint8Array(12),
+			ct: new Uint8Array([1, 2, 3, 4]),
+			created_at: now,
+			expires_at: now + 3600_000,
+			max_views: 5,
+		});
+
+		// Rich list includes enriched stats
+		const listData = await (await rpc({ op: 'list' })).json();
+		const wikiSummary = listData.wikis.find((w: { token: string }) => w.token === token);
+		assertEquals(wikiSummary.note, 'Renamed Ops Wiki');
+		assertEquals(wikiSummary.activeDeviceCount, 1);
+		assertEquals(wikiSummary.watcherCount, 1);
+		assertEquals(wikiSummary.watcherErrorCount, 1);
+		assertEquals(wikiSummary.activeShareCount, 1);
+		assertEquals(wikiSummary.pushSubCount, 1);
+
+		// Wiki detail redacts push capability URL to hostname only
+		const detailResp = await rpc({ op: 'admin_wiki_detail', token });
+		assertEquals(detailResp.status, 200);
+		const detail = await detailResp.json();
+		assertEquals(detail.devices.length, 1);
+		assertEquals(detail.shares.length, 1);
+		assertEquals(detail.watchers.length, 1);
+		assertEquals(detail.watchers[0].pendingPatchCount, 1);
+		assertEquals(detail.pushSubscriptions.length, 1);
+		assertEquals(detail.pushSubscriptions[0].endpointHost, 'push.example.org');
+		assertEquals(JSON.stringify(detail).includes('secret-capability-token-xyz'), false);
+		assertEquals(JSON.stringify(detail).includes('secret-p256dh'), false);
+
+		// Revoke share, delete watcher, clear push, revoke device
+		assertEquals(
+			(await (await rpc({ op: 'admin_share_revoke', token, shareId: 'share_admin_ops_123456' })).json()).revoked,
+			true,
+		);
+		const delWatch = await (await rpc({ op: 'admin_watcher_delete', token, watcherId: 'watcher-daily-digest' })).json();
+		assertEquals(delWatch.ok, true);
+		assertEquals(delWatch.removedPatches, 1);
+		assertEquals((await (await rpc({ op: 'admin_push_clear', token })).json()).removed, 1);
+		const revDev =
+			await (await rpc({ op: 'admin_device_revoke', token, deviceId: 'dev_admin_ops_01', wipeRequested: true })).json();
+		assertEquals(revDev.ok, true);
+		assertEquals(revDev.wipeRequested, true);
+
+		// Server status, verify, maintenance, GC
+		const status = await (await rpc({ op: 'admin_server_status' })).json();
+		assertEquals(typeof status.uptimeMs, 'number');
+		assertEquals(status.db.schemaVersion, 13);
+
+		const verify = await (await rpc({ op: 'admin_db_verify' })).json();
+		assertEquals(verify.ok, true);
+		assertEquals(verify.foreignKeyViolations.length, 0);
+
+		const maint = await (await rpc({ op: 'admin_run_maintenance' })).json();
+		assertEquals(maint.ok, true);
+
+		const gcDry = await (await rpc({ op: 'admin_db_gc', dryRun: true })).json();
+		assertEquals(gcDry.ok, true);
+		assertEquals(gcDry.dryRun, true);
+		assertEquals(gcDry.totalOrphanedChildRows, 0);
+
+		// Online SQLite backup endpoint enforces auth and streams valid SQLite file with SHA-256
+		const badBackup = await adminApp.handle(
+			new Request('http://example.com/api/admin/backup', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ atoken: 'wrong' }),
+			}),
+		);
+		assertEquals(badBackup.status, 401);
+
+		const okBackup = await adminApp.handle(
+			new Request('http://example.com/api/admin/backup', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ atoken: 'test' }),
+			}),
+		);
+		assertEquals(okBackup.status, 200);
+		assertEquals(okBackup.headers.get('content-type'), 'application/vnd.sqlite3');
+		const shaHeader = okBackup.headers.get('x-backup-sha256') || '';
+		assertEquals(shaHeader.length, 64);
+		const buf = new Uint8Array(await okBackup.arrayBuffer());
+		assertEquals(new TextDecoder().decode(buf.slice(0, 15)), 'SQLite format 3');
+	} finally {
+		adminApp.shutdown();
+		db.checkpointAndClose();
+	}
 });

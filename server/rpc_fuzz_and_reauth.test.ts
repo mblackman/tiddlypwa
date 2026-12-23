@@ -801,7 +801,9 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 		assertEquals(homeResp.headers.get('x-frame-options'), 'SAMEORIGIN');
 		assertEquals(homeResp.headers.get('referrer-policy'), 'no-referrer');
 		assertEquals(homeResp.headers.get('cross-origin-opener-policy'), 'same-origin');
-		assert(homeResp.headers.get('content-security-policy')?.includes("default-src 'self'"));
+		const homeCsp = homeResp.headers.get('content-security-policy') || '';
+		assert(homeCsp.includes("default-src 'none'") || homeCsp.includes("default-src 'self'"));
+		assertEquals(homeCsp.includes("'unsafe-inline'"), false);
 
 		// 2. GET /:ht/app.html (normal and safe=1)
 		const appHtmlResp = await app.handle(new Request(`http://localhost/${halftoken}/app.html`));

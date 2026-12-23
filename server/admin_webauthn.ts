@@ -183,6 +183,31 @@ export class AdminSessionStore {
 		return count;
 	}
 
+	getActiveSessionCount(nowMs = Date.now()): number {
+		this.#prune(nowMs);
+		return this.#sessions.size;
+	}
+
+	getSessionExpiry(token: string, nowMs = Date.now()): { expiresAt: number; absoluteExpiresAt: number } | null {
+		const entry = this.#sessions.get(token);
+		if (!entry) return null;
+		if (entry.expiresAt <= nowMs || entry.absoluteExpiresAt <= nowMs) {
+			this.#sessions.delete(token);
+			return null;
+		}
+		return { expiresAt: entry.expiresAt, absoluteExpiresAt: entry.absoluteExpiresAt };
+	}
+
+	revokeAllSessions(exceptToken?: string | null): number {
+		let count = 0;
+		for (const token of [...this.#sessions.keys()]) {
+			if (exceptToken && token === exceptToken) continue;
+			this.#sessions.delete(token);
+			count++;
+		}
+		return count;
+	}
+
 	clear(): void {
 		this.#sessions.clear();
 	}
@@ -233,6 +258,10 @@ export class AdminWebAuthnManager {
 		map.delete(challengeId);
 		if (entry.kind !== expectedKind || entry.expiresAt <= nowMs) return null;
 		return entry;
+	}
+
+	getAdminUserIdB64Url(db: Datastore): string {
+		return encodeBase64Url(this.#getOrCreateAdminUserId(db));
 	}
 
 	#getOrCreateAdminUserId(db: Datastore): Uint8Array<ArrayBuffer> {

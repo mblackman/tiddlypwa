@@ -3,6 +3,7 @@ import * as esbuild from 'esbuild';
 const SRC_PLUGINS_ROOT = 'plugins';
 const OUT_PLUGINS_ROOT = 'output/plugins';
 const OUT_PLUGIN_DIR = `${OUT_PLUGINS_ROOT}/tiddlypwa`;
+const OUT_ADMIN_DIR = 'output/admin';
 const BUILD_WIKI_DIR = 'output/build-wiki';
 
 interface BundleSpec {
@@ -101,34 +102,54 @@ export async function buildClient(): Promise<void> {
 		// ignore if absent
 	}
 	await copyDirRecursive(SRC_PLUGINS_ROOT, OUT_PLUGINS_ROOT);
+	await Deno.mkdir(OUT_ADMIN_DIR, { recursive: true });
 	try {
-		await Promise.all(BUNDLES.map(async (spec) => {
-			const footer = spec.globalName
-				? {
-					js:
-						`if (typeof globalThis !== 'undefined' && typeof module !== 'undefined' && module.exports) { globalThis.${spec.globalName} = module.exports; }`,
+		await Promise.all([
+			...BUNDLES.map(async (spec) => {
+				const footer = spec.globalName
+					? {
+						js:
+							`if (typeof globalThis !== 'undefined' && typeof module !== 'undefined' && module.exports) { globalThis.${spec.globalName} = module.exports; }`,
+					}
+					: undefined;
+				await esbuild.build({
+					entryPoints: [spec.entry],
+					outfile: spec.outFile,
+					bundle: true,
+					format: spec.format,
+					target: ['es2022'],
+					platform: 'browser',
+					legalComments: 'none',
+					banner: { js: makeTwHeader(spec.title, spec.moduleType) },
+					...(spec.external ? { external: spec.external } : {}),
+					...(footer ? { footer } : {}),
+					...(spec.outFile.endsWith('/preboot.js') ? { charset: 'utf8' } : {}),
+				});
+				if (spec.outFile.endsWith('/preboot.js')) {
+					const raw = await Deno.readTextFile(spec.outFile);
+					if (raw.includes('</script>')) {
+						await Deno.writeTextFile(spec.outFile, raw.replace(/<\/script>/gi, '<\\/script>'));
+					}
 				}
-				: undefined;
-			await esbuild.build({
-				entryPoints: [spec.entry],
-				outfile: spec.outFile,
+			}),
+			esbuild.build({
+				entryPoints: ['src/admin/main.ts'],
+				outfile: `${OUT_ADMIN_DIR}/admin.js`,
 				bundle: true,
-				format: spec.format,
+				format: 'esm',
 				target: ['es2022'],
 				platform: 'browser',
+				minify: true,
 				legalComments: 'none',
-				banner: { js: makeTwHeader(spec.title, spec.moduleType) },
-				...(spec.external ? { external: spec.external } : {}),
-				...(footer ? { footer } : {}),
-				...(spec.outFile.endsWith('/preboot.js') ? { charset: 'utf8' } : {}),
-			});
-			if (spec.outFile.endsWith('/preboot.js')) {
-				const raw = await Deno.readTextFile(spec.outFile);
-				if (raw.includes('</script>')) {
-					await Deno.writeTextFile(spec.outFile, raw.replace(/<\/script>/gi, '<\\/script>'));
-				}
-			}
-		}));
+			}),
+			esbuild.build({
+				entryPoints: ['src/admin/styles.css'],
+				outfile: `${OUT_ADMIN_DIR}/admin.css`,
+				bundle: true,
+				minify: true,
+				legalComments: 'none',
+			}),
+		]);
 	} finally {
 		await esbuild.stop();
 	}

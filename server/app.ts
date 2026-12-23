@@ -26,12 +26,13 @@ import {
 } from './routes/context.ts';
 import {
 	getGenericFallbackManifest,
+	handleAdminAsset,
 	handleAppFile,
 	handleAppScopeRedirect,
 	handleHealthz,
 	handleHomePage,
 } from './routes/app_files.ts';
-import { ADMIN_OPS, AdminAuthGuard, handleAdminRpc } from './routes/admin.ts';
+import { ADMIN_OPS, AdminAuthGuard, handleAdminBackup, handleAdminRpc } from './routes/admin.ts';
 import {
 	handleClearLegacyPlugins,
 	handleGetKeyEnvelope,
@@ -74,6 +75,8 @@ const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 't
 
 const PAT_HEALTHZ = new URLPattern({ pathname: '/healthz' });
 const PAT_EVENTS = new URLPattern({ pathname: '/api/events' });
+const PAT_ADMIN_BACKUP = new URLPattern({ pathname: '/api/admin/backup' });
+const PAT_ADMIN_ASSET = new URLPattern({ pathname: '/admin/:asset' });
 const PAT_APP_SCOPE = new URLPattern({ pathname: '/:halftoken/' });
 const PAT_APP_FILE = new URLPattern({ pathname: '/:halftoken/:filename' });
 const PAT_API = new URLPattern({ pathname: '{/:halftoken}?/tid.dly' });
@@ -118,6 +121,7 @@ const RPC_HANDLERS: Record<string, RpcHandler> = {
 
 export class TiddlyPWASyncApp implements ServerContext {
 	db: Datastore;
+	readonly startedAt = Date.now();
 	adminpwsalt: Uint8Array;
 	adminpwhash: Uint8Array;
 	basepath: string;
@@ -222,7 +226,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 	async loadDefaultApp(dir = 'server/default_app'): Promise<void> {
 		this.defaultAppFiles.clear();
-		for (const name of ['app.html', 'sw.js']) {
+		for (const name of ['app.html', 'sw.js', 'admin.js', 'admin.css']) {
 			try {
 				const meta = JSON.parse(await Deno.readTextFile(`${dir}/${name}.meta.json`));
 				const body = await Deno.readFile(`${dir}/${name}.br`);
@@ -231,7 +235,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 					this.defaultAppVersion = meta.version;
 				}
 			} catch (e) {
-				console.error('Failed to load default app file:', name, e);
+				if (name === 'app.html' || name === 'sw.js') {
+					console.error('Failed to load default app file:', name, e);
+				}
 			}
 		}
 	}
@@ -501,6 +507,18 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 			if (PAT_EVENTS.test(effectiveReq.url)) {
 				return await this.#handleEvents(effectiveReq);
+			}
+
+			if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
+				return await handleAdminBackup(this, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+			}
+
+			const adminAssetMatch = PAT_ADMIN_ASSET.exec(effectiveReq.url);
+			if (adminAssetMatch) {
+				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
+					return this.#methodNotAllowed('GET, HEAD');
+				}
+				return await handleAdminAsset(this, effectiveReq, adminAssetMatch.pathname.groups.asset || '');
 			}
 
 			const scopeMatch = PAT_APP_SCOPE.exec(effectiveReq.url);

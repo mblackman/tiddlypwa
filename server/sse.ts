@@ -62,6 +62,10 @@ export class SseBroker {
 		return this.#totalConnections;
 	}
 
+	get activeWikiCount(): number {
+		return this.#subscribers.size;
+	}
+
 	wikiConnectionCount(wikiId: string): number {
 		return this.#subscribers.get(wikiId)?.size ?? 0;
 	}
