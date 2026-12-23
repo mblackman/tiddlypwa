@@ -261,54 +261,52 @@ export async function refreshUnsyncedCount(
 	let unsyncedCount = 0;
 	let dirtyRecords: Array<Record<string, unknown>> | undefined;
 	if (serverCount > 0) {
-		const hasHydratedStore = Boolean(host.store && host.store.db === host.db && host.store.countersHydrated);
-		const hadOversizedUi = host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0';
-		if (hasHydratedStore && host.store!.oversizedCount === 0 && !hadOversizedUi) {
-			unsyncedCount = Math.max(0, host.store!.dirtyCount);
+		const hasStore = Boolean(host.store && host.store.db === host.db);
+		let rawDirtyCount = 0;
+		if (hasStore) {
+			try {
+				rawDirtyCount = await host.store!.countDirtyFromIndex();
+			} catch (_e) {
+				rawDirtyCount = host.store!.dirtyCount;
+			}
 		} else {
-			let rawDirtyCount = 0;
-			if (host.store && host.store.db === host.db) {
-				try {
-					rawDirtyCount = await host.store.countDirtyFromIndex();
-				} catch (_e) {
-					rawDirtyCount = host.store.dirtyCount;
-				}
-			} else {
+			dirtyRecords = await readDirtyRecords(host);
+			rawDirtyCount = dirtyRecords.filter(
+				(tid) =>
+					!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
+			).length;
+		}
+		const hadOversizedUi = host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0';
+		if (hasStore && host.store!.countersHydrated && host.store!.oversizedCount === 0 && !hadOversizedUi) {
+			unsyncedCount = Math.max(0, rawDirtyCount);
+		} else if (rawDirtyCount > 0) {
+			if (!dirtyRecords) {
 				dirtyRecords = await readDirtyRecords(host);
-				rawDirtyCount = dirtyRecords.filter(
+			}
+			const oversizedRes = await refreshOversizedStatus(host, dirtyRecords);
+			if (hasStore) {
+				host.store!.oversizedCount = oversizedRes.count;
+			}
+			unsyncedCount = Math.max(
+				0,
+				dirtyRecords.filter(
 					(tid) =>
+						tid.oversizedError !== true &&
 						!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
-				).length;
+				).length,
+			);
+			if (oversizedRes.count === 0 && rawDirtyCount > 0 && unsyncedCount === 0) {
+				unsyncedCount = rawDirtyCount;
 			}
-			if (rawDirtyCount > 0) {
-				if (!dirtyRecords) {
-					dirtyRecords = await readDirtyRecords(host);
-				}
-				const oversizedRes = await refreshOversizedStatus(host, dirtyRecords);
-				if (host.store && host.store.db === host.db) {
-					host.store.oversizedCount = oversizedRes.count;
-				}
-				unsyncedCount = Math.max(
-					0,
-					dirtyRecords.filter(
-						(tid) =>
-							tid.oversizedError !== true &&
-							!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
-					).length,
-				);
-				if (oversizedRes.count === 0 && rawDirtyCount > 0 && unsyncedCount === 0) {
-					unsyncedCount = rawDirtyCount;
-				}
-			} else {
-				if (host.store && host.store.db === host.db) {
-					host.store.oversizedCount = 0;
-				}
-				if (hadOversizedUi) {
-					host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
-					host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
-				}
-				unsyncedCount = 0;
+		} else {
+			if (hasStore) {
+				host.store!.oversizedCount = 0;
 			}
+			if (hadOversizedUi) {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+			}
+			unsyncedCount = 0;
 		}
 	}
 	return updateSyncUiStatus(host, {

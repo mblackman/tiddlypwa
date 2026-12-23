@@ -46,6 +46,7 @@ export interface E2eTwSyncAdaptor {
 	isReady?: () => boolean;
 	isSyncing?: boolean;
 	syncTimer?: unknown;
+	unsyncedRefreshTimer?: unknown;
 	_pendingIdbWrites?: Set<unknown>;
 	keyEnvelopeVersion?: number;
 	flushLocalWrites?: () => Promise<void>;
@@ -332,6 +333,7 @@ export async function waitForSyncIdle(
 			if (!tw?.wiki || !adaptor?.isReady?.()) return null;
 			if (adaptor.isSyncing) return null;
 			if (adaptor.syncTimer) return null;
+			if (adaptor.unsyncedRefreshTimer) return null;
 			if (tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncing') === 'yes') return null;
 			const syncer = tw.syncer;
 			if (syncer) {

@@ -17,15 +17,19 @@ RUN deno task build:all
 # Stage 2: Production image
 FROM denoland/deno:2.9.9
 
+# Apply Debian security updates to base image packages
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 ENV DENO_DIR=/deno-dir
 
-# Cache dependencies before dropping root privileges
-COPY deno.json deno.lock ./
+# Cache runtime-only dependencies (excluding build-only esbuild/tiddlywiki) before dropping root privileges
+COPY deno.json ./
+RUN deno eval 'const cfg = JSON.parse(Deno.readTextFileSync("deno.json")); delete cfg.imports.esbuild; delete cfg.imports.tiddlywiki; cfg.lock = false; Deno.writeTextFileSync("deno.json", JSON.stringify(cfg, null, "\t") + "\n");'
 COPY server/ ./server/
 COPY --from=builder /build/server/default_app/ ./server/default_app/
-RUN deno cache --frozen server/run.ts server/argon_worker.ts server/hash-admin-password.ts
+RUN deno cache --no-lock server/run.ts server/argon_worker.ts server/hash-admin-password.ts
 
 # Prepare writable SQLite data directory and permissions for non-root deno user
 RUN mkdir -p /data /deno-dir && chown -R root:root /app /deno-dir && chmod -R a+rX /app /deno-dir && chown -R deno:deno /data

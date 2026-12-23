@@ -61,7 +61,9 @@ const SERVER_STDERR_ERROR_RULES: ReadonlyArray<{ name: string; pattern: RegExp }
 ];
 
 const SSE_ABORT_FAILURE_PATTERN =
-	/(?:net::ERR_ABORTED|NS_BINDING_ABORTED|NS_ERROR_ABORT|^cancelled$|Load request cancelled|^Aborted$)/i;
+	/(?:net::ERR_ABORTED|NS_BINDING_ABORTED|NS_ERROR_ABORT|^cancelled$|Load request cancelled|^Aborted$|Connection terminated unexpectedly)/i;
+
+const WEBKIT_SSE_TEARDOWN_CONSOLE_PATTERN = /^Failed to load resource:\s*Connection terminated unexpectedly$/i;
 
 const UNDEFINED_PATH_PATTERN = /(?:^|\/)undefined(?:[/?#]|$)/;
 
@@ -374,9 +376,25 @@ export class DiagnosticsCollector {
 	}
 
 	getUnexpectedConsoleErrors(): ConsoleRecord[] {
-		return this.consoleErrors.filter(
-			(rec) => !matchesAny(rec.text, this.allowedConsoleErrorPatterns),
+		const hasIgnoredWebKitSseTeardown = this.requestFailed.some(
+			(req) =>
+				req.ignoredReason === 'sse-teardown-abort' &&
+				/Connection terminated unexpectedly/i.test(req.failureText),
 		);
+		const hasUnignoredConnectionTerminated = this.requestFailed.some(
+			(req) => !req.ignoredReason && /Connection terminated unexpectedly/i.test(req.failureText),
+		);
+		return this.consoleErrors.filter((rec) => {
+			if (matchesAny(rec.text, this.allowedConsoleErrorPatterns)) return false;
+			if (
+				WEBKIT_SSE_TEARDOWN_CONSOLE_PATTERN.test(rec.text) &&
+				hasIgnoredWebKitSseTeardown &&
+				!hasUnignoredConnectionTerminated
+			) {
+				return false;
+			}
+			return true;
+		});
 	}
 
 	getUnexpectedRequestFailed(): RequestFailedRecord[] {
