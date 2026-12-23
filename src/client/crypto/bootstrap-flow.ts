@@ -224,6 +224,7 @@ export async function runGetStatus(
 			if (lastSession.mode === 'biometric_prf') {
 				host.biometricSession = lastSession as unknown as BiometricSessionRecord;
 				host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'yes' });
 			} else if (lastSession.enckeys && lastSession.mackey) {
 				hasTrustedSession = true;
 				if (!host.enckeys && !manualLockRequired) {
@@ -253,6 +254,7 @@ export async function runGetStatus(
 		}
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: hasTrustedSession ? 'yes' : 'no' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: hasTrustedSession ? 'yes' : 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: host.biometricSession ? 'yes' : 'no' });
 	}
 
 	if (pairSessionParam && !host.enckeys) {
@@ -702,6 +704,7 @@ export async function runGetStatus(
 						host.mackey = undefined;
 						host.basebits = undefined;
 						host.biometricSession = null;
+						host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'no' });
 						try {
 							await host.clearSessionRecord();
 						} catch (_e) {

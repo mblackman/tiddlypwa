@@ -160,7 +160,7 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 	const ds = new SQLiteDatastore(dbPath);
 	try {
 		const ver = ds.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(ver, 11);
+		assertEquals(ver, 12);
 
 		// Existing wiki preserved with require_device_auth = 1 default
 		const wiki = ds.getWiki(token);

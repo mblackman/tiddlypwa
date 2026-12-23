@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
+	AdminPasskeyRow,
 	ConsumeShareResult,
 	Datastore,
 	PairingSessionRow,
@@ -687,6 +688,26 @@ export class SQLiteDatastore implements Datastore {
 				CREATE INDEX IF NOT EXISTS idx_pairing_sessions_code
 					ON pairing_sessions (token, short_code);
 				PRAGMA user_version = 11;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
+
+		const verAfterV11 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV11 < 12) {
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				CREATE TABLE IF NOT EXISTS admin_passkeys (
+					cred_id TEXT PRIMARY KEY NOT NULL,
+					public_key BLOB NOT NULL,
+					sign_count INTEGER NOT NULL DEFAULT 0,
+					transports TEXT,
+					label TEXT NOT NULL DEFAULT '',
+					created_at INTEGER NOT NULL,
+					last_used_at INTEGER NOT NULL
+				) STRICT;
+				PRAGMA user_version = 12;
 				COMMIT;
 			`);
 			this.#stmtCache.clear();
@@ -1899,5 +1920,92 @@ export class SQLiteDatastore implements Datastore {
 			{ nowMs },
 		);
 		return this.#changes;
+	}
+
+	listAdminPasskeys(): Array<AdminPasskeyRow> {
+		return this.queryEntries<AdminPasskeyRow>(
+			sql`
+				SELECT cred_id, public_key, sign_count, transports, label, created_at, last_used_at
+				FROM admin_passkeys
+				ORDER BY created_at DESC
+			`,
+		).map((r) => ({
+			...r,
+			public_key: r.public_key instanceof Uint8Array ? r.public_key : new Uint8Array(r.public_key),
+		}));
+	}
+
+	getAdminPasskey(credId: string): AdminPasskeyRow | undefined {
+		const rows = this.queryEntries<AdminPasskeyRow>(
+			sql`
+				SELECT cred_id, public_key, sign_count, transports, label, created_at, last_used_at
+				FROM admin_passkeys
+				WHERE cred_id = :credId
+			`,
+			{ credId },
+		);
+		const r = rows[0];
+		if (!r) return undefined;
+		return {
+			...r,
+			public_key: r.public_key instanceof Uint8Array ? r.public_key : new Uint8Array(r.public_key),
+		};
+	}
+
+	addAdminPasskey(row: AdminPasskeyRow, maxPasskeys = 32): { ok: boolean; reason?: 'limit' | 'duplicate' } {
+		let result: { ok: boolean; reason?: 'limit' | 'duplicate' } = { ok: false, reason: 'duplicate' };
+		this.transaction(() => {
+			const existing = this.query<[string]>(
+				sql`SELECT cred_id FROM admin_passkeys WHERE cred_id = :credId`,
+				{ credId: row.cred_id },
+			);
+			if (existing.length > 0) {
+				result = { ok: false, reason: 'duplicate' };
+				return;
+			}
+			const count = this.query<[number]>(sql`SELECT COUNT(*) FROM admin_passkeys`)[0]?.[0] ?? 0;
+			if (count >= maxPasskeys) {
+				result = { ok: false, reason: 'limit' };
+				return;
+			}
+			this.query(
+				sql`
+					INSERT INTO admin_passkeys (cred_id, public_key, sign_count, transports, label, created_at, last_used_at)
+					VALUES (:cred_id, :public_key, :sign_count, :transports, :label, :created_at, :last_used_at)
+				`,
+				{
+					cred_id: row.cred_id,
+					public_key: row.public_key,
+					sign_count: row.sign_count,
+					transports: row.transports ?? null,
+					label: row.label,
+					created_at: row.created_at,
+					last_used_at: row.last_used_at,
+				},
+			);
+			result = { ok: true };
+		});
+		return result;
+	}
+
+	updateAdminPasskeyUsage(credId: string, signCount: number, lastUsedAt: number): boolean {
+		this.query(
+			sql`
+				UPDATE admin_passkeys
+				SET sign_count = :signCount, last_used_at = :lastUsedAt
+				WHERE cred_id = :credId
+			`,
+			{ credId, signCount, lastUsedAt },
+		);
+		return this.#changes > 0;
+	}
+
+	deleteAdminPasskey(credId: string): boolean {
+		this.query(sql`DELETE FROM admin_passkeys WHERE cred_id = :credId`, { credId });
+		return this.#changes > 0;
+	}
+
+	countAdminPasskeys(): number {
+		return this.query<[number]>(sql`SELECT COUNT(*) FROM admin_passkeys`)[0]?.[0] ?? 0;
 	}
 }

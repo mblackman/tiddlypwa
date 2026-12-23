@@ -29,6 +29,21 @@ You are currently offline. Showing the last cached device list; reconnect to ren
 <span class="tiddlypwa-kv-label">Device ID:</span>
 <code data-testid="current-device-id">{{$:/status/TiddlyPWADeviceId}}</code>
 </div>
+<div class="tiddlypwa-kv-row">
+<span class="tiddlypwa-kv-label">Unlock Mode:</span>
+<$reveal type="match" state="$:/status/TiddlyPWALocalBiometric" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok" data-testid="device-trust-mode-badge">Biometric Lock</span>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWALocalBiometric" text="yes">
+<$reveal type="match" state="$:/status/TiddlyPWARemembered" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-info" data-testid="device-trust-mode-badge">Instant Open</span>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWARemembered" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted" data-testid="device-trust-mode-badge">Temporary / Shared Browser</span>
+</$reveal>
+</$reveal>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-ok" data-testid="device-pop-badge">ECDSA P-256 PoP</span>
+</div>
 <div class="tiddlypwa-inline-form">
 <label class="tiddlypwa-field">
 <span class="tiddlypwa-field-label">Rename this device</span>
@@ -67,7 +82,7 @@ You are currently offline. Showing the last cached device list; reconnect to ren
 <span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted" data-testid="device-offline-badge">Offline</span>
 </$reveal>
 <$reveal type="match" state="!!device-stale" text="yes">
-<span class="tiddlypwa-status-pill tiddlypwa-status-pill-warning" data-testid="device-stale-badge">Inactive &gt;90d</span>
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-warn" data-testid="device-stale-badge">Inactive &gt;90d</span>
 </$reveal>
 </$reveal>
 </div>

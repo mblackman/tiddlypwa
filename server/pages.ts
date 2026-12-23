@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 
-const html = String.raw; // For tools/editors
+function html(strings: TemplateStringsArray, ...values: unknown[]): string {
+	let out = strings[0];
+	for (let i = 0; i < values.length; i++) {
+		out += String(values[i]) + strings[i + 1];
+	}
+	return out;
+}
 
 export function renderHomePage(defaultVersion = '5.4.1'): string {
 	const safeVersion = String(defaultVersion || '5.4.1').replace(/[^0-9A-Za-z._-]/g, '') || '5.4.1';
@@ -24,18 +30,28 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 					thead { font-weight: bolder; background: rgba(0,240,0,.1); }
 					footer { text-align: center; margin-top: 2rem; }
 					table { border-collapse: collapse; margin: 1rem 0; width: 100%; }
-					td { padding: 0.25rem 0.6rem; }
+					.table-wrap { overflow-x: auto; }
+					th, td { padding: 0.25rem 0.6rem; text-align: left; }
 					tr:nth-child(even) { background: rgba(255,255,255,.08); }
 					#wikirows td:nth-of-type(2), #wikirows td:nth-of-type(3) { font-family: monospace; }
-					#createform { margin: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-					#createform[hidden] { display: none; }
+					#createform, #passkeyform { margin: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+					#createform[hidden], #passkeyform[hidden], #passkeylogin[hidden] { display: none; }
+					#passkeylogin { text-align: center; margin-bottom: 1rem; }
+					#passkeylogin button { padding: 0.45rem 1rem; font-weight: 600; cursor: pointer; }
 					#statusmsg { min-height: 1.4em; color: #ff8c7a; }
+					#statusmsg.ok { color: #8be28b; }
+					.toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
+					.muted { color: #b5b5b5; font-size: 0.9rem; }
 				</style>
 			</head>
 			<body>
 				<h1>TiddlyPWA Sync Server Control Panel</h1>
 				<noscript>Enable JavaScript!</noscript>
 				<p id=statusmsg role=status aria-live=polite></p>
+				<div id=passkeylogin hidden>
+					<button id=passkeyloginbtn type=button>Sign in with Passkey</button>
+					<p class=muted>Or use your Admin Token below (also required when accessing via a raw IP address).</p>
+				</div>
 				<form id=login>
 					<fieldset>
 						<label for=atoken>Admin token:</label>
@@ -44,20 +60,26 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 					</fieldset>
 				</form>
 				<div id=loggedin hidden>
+					<div class=toolbar>
+						<span id=sessionbadge class=muted></span>
+						<button id=logout type=button>Log out</button>
+					</div>
 					<h2>Wikis on the server:</h2>
-					<table>
-						<thead>
-							<tr>
-								<td>Note</td>
-								<td>Token</td>
-								<td>Salt</td>
-								<td>Content Size</td>
-								<td>App Files Size</td>
-								<td></td>
-							</tr>
-						</thead>
-						<tbody id=wikirows></tbody>
-					</table>
+					<div class=table-wrap>
+						<table>
+							<thead>
+								<tr>
+									<th scope=col>Note</th>
+									<th scope=col>Token</th>
+									<th scope=col>Salt</th>
+									<th scope=col>Content Size</th>
+									<th scope=col>App Files Size</th>
+									<th scope=col>Actions</th>
+								</tr>
+							</thead>
+							<tbody id=wikirows></tbody>
+						</table>
+					</div>
 					<button id=refresh type=button>Refresh</button>
 					<button id=create type=button>Create new wiki</button>
 					<form id=createform hidden>
@@ -65,6 +87,29 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						<input id=newnote type=text autocomplete=off placeholder="e.g. Personal Notes">
 						<button type=submit>Create Wiki</button>
 						<button id=createcancel type=button>Cancel</button>
+					</form>
+					<h2>Admin Passkeys</h2>
+					<p class=muted id=passkeyipnote
+						hidden>Passkeys require a hostname (localhost or HTTPS domain). You are accessing via an IP address; use your Admin Token to log in here.</p>
+					<p
+						class=muted>Passkeys issue a 30-minute in-memory session token (no cookies). Your Admin Token always remains valid as a recovery and raw-IP fallback.</p>
+					<div class=table-wrap>
+						<table>
+							<thead>
+								<tr>
+									<th scope=col>Label</th>
+									<th scope=col>Created</th>
+									<th scope=col>Last Used</th>
+									<th scope=col>Actions</th>
+								</tr>
+							</thead>
+							<tbody id=passkeyrows></tbody>
+						</table>
+					</div>
+					<form id=passkeyform>
+						<label for=passkeylabel>New passkey label:</label>
+						<input id=passkeylabel type=text autocomplete=off maxlength=80 placeholder="e.g. MacBook Touch ID">
+						<button id=registerpasskey type=submit>Register Passkey</button>
 					</form>
 					<h2>Endpoint URL</h2>
 					<p>This is what should be pasted into the TiddlyPWA sync settings or the app uploader:<br><code id=endpoint></code></p>
@@ -75,12 +120,40 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 				<script>
 					const defaultAppLabel = 'v${safeVersion} (default)';
 					const knownErrors = {
-						EAUTH: 'Wrong token',
+						EAUTH: 'Wrong token or expired admin session',
 						ERATELIMIT: 'Too many failed attempts, please wait and try again',
+						EWEBAUTHNIP: 'Passkeys require a hostname (localhost or HTTPS domain), not a raw IP address',
+						EWEBAUTHNINSECURE: 'Passkeys require HTTPS (or localhost). Configure TLS or TRUST_PROXY=true behind a reverse proxy.',
+						ECHALLENGEEXPIRED: 'Passkey challenge expired, please try again',
+						EWEBAUTHNVERIFY: 'Passkey verification failed',
+						ENOPASSKEYS: 'No admin passkeys are registered yet',
+						ELIMIT: 'Maximum number of admin passkeys reached (32). Remove an older passkey first.',
+						EEXIST: 'That passkey is already registered or no longer exists',
 					};
-					function setStatus(msg) {
+					let adminBearerToken = null;
+					function setStatus(msg, kind) {
 						const el = document.getElementById('statusmsg');
-						if (el) el.textContent = msg || '';
+						if (!el) return;
+						el.textContent = msg || '';
+						el.className = kind === 'ok' ? 'ok' : '';
+					}
+					function isIpHost() {
+						const h = (location.hostname || '').trim();
+						return !h || h.includes(':') || /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(h);
+					}
+					function b64urlToBuf(str) {
+						const pad = '='.repeat((4 - (str.length % 4)) % 4);
+						const b64 = (str + pad).replace(/-/g, '+').replace(/_/g, '/');
+						const bin = atob(b64);
+						const out = new Uint8Array(bin.length);
+						for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+						return out;
+					}
+					function bufToB64url(buf) {
+						const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+						let bin = '';
+						for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+						return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
 					}
 					function formatBytes(bytes) {
 						if (!bytes) return '0 B';
@@ -89,28 +162,294 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						if (i >= sizes.length) return 'too much';
 						return (bytes / Math.pow(1024, i)).toFixed(1) + ' ' + sizes[i];
 					}
+					function formatDate(ts) {
+						if (!ts) return '-';
+						try { return new Date(ts).toLocaleString(); } catch (_e) { return String(ts); }
+					}
 					function wikiLaunchUrl(token) {
 						return new URL(token.slice(0, token.length / 2) + '/app.html#token=' + token, document.location).toString();
 					}
-					async function serverReq(data) {
-						setStatus('');
+					function showLoggedOut(msg, kind) {
+						adminBearerToken = null;
+						const atokenEl = document.getElementById('atoken');
+						if (atokenEl) atokenEl.value = '';
+						document.getElementById('loggedin').hidden = true;
+						const loginForm = document.getElementById('login');
+						loginForm.hidden = false;
+						loginForm.querySelector('fieldset').disabled = false;
+						if (msg) setStatus(msg, kind);
+						checkPasskeyAvailability().finally(() => {
+							const pkBox = document.getElementById('passkeylogin');
+							const pkBtn = document.getElementById('passkeyloginbtn');
+							if (pkBox && !pkBox.hidden && pkBtn) {
+								pkBtn.focus();
+							} else if (atokenEl) {
+								atokenEl.focus();
+							}
+						});
+					}
+					async function publicReq(data) {
 						const resp = await fetch('tid.dly', {
 							method: 'POST',
 							headers: { 'Content-Type': 'application/json' },
-							body: JSON.stringify({
-								tiddlypwa: 1,
-								atoken: document.getElementById('atoken').value,
-								...data,
-							}),
+							body: JSON.stringify({ tiddlypwa: 1, ...data }),
 						});
+						return resp;
+					}
+					async function serverReq(data) {
+						setStatus('');
+						const headers = { 'Content-Type': 'application/json' };
+						const payload = { tiddlypwa: 1, ...data };
+						if (adminBearerToken) {
+							headers['Authorization'] = 'Bearer ' + adminBearerToken;
+						} else {
+							payload.atoken = document.getElementById('atoken').value;
+						}
+						let resp;
+						try {
+							resp = await fetch('tid.dly', {
+								method: 'POST',
+								headers,
+								body: JSON.stringify(payload),
+							});
+						} catch (_e) {
+							setStatus('Network error contacting sync server.');
+							return false;
+						}
 						if (!resp.ok) {
-							const msg = await resp.json().then(({ error }) => knownErrors[error] || error).catch((_e) =>
-								'Server returned error ' + resp.status
-							);
+							const errCode = await resp.json().then((j) => j && j.error).catch(() => null);
+							const msg = (errCode && knownErrors[errCode]) || errCode || ('Server returned error ' + resp.status);
+							if (resp.status === 401 && adminBearerToken) {
+								showLoggedOut('Admin session expired - sign in again.');
+								return false;
+							}
 							setStatus(msg);
 							return false;
 						}
 						return resp;
+					}
+					async function refreshPasskeys() {
+						const resp = await serverReq({ op: 'admin_passkey_list' });
+						if (!resp) return;
+						const { passkeys } = await resp.json();
+						const rows = document.getElementById('passkeyrows');
+						rows.replaceChildren();
+						if (!passkeys || passkeys.length === 0) {
+							const tr = document.createElement('tr');
+							const td = document.createElement('td');
+							td.colSpan = 4;
+							td.className = 'muted';
+							td.innerText = 'No admin passkeys registered yet.';
+							tr.appendChild(td);
+							rows.appendChild(tr);
+							return;
+						}
+						for (const pk of passkeys) {
+							const tr = document.createElement('tr');
+							const label = pk.label || 'Admin Passkey';
+							const labelTd = document.createElement('td');
+							labelTd.innerText = label;
+							tr.appendChild(labelTd);
+							const createdTd = document.createElement('td');
+							createdTd.innerText = formatDate(pk.createdAt);
+							tr.appendChild(createdTd);
+							const usedTd = document.createElement('td');
+							usedTd.innerText = formatDate(pk.lastUsedAt);
+							tr.appendChild(usedTd);
+							const actTd = document.createElement('td');
+							const delBtn = document.createElement('button');
+							delBtn.type = 'button';
+							delBtn.innerText = 'Remove';
+							delBtn.setAttribute('aria-label', 'Remove passkey ' + label);
+							delBtn.onclick = async () => {
+								if (!confirm('Remove passkey "' + label + '"?')) return;
+								delBtn.disabled = true;
+								try {
+									const r = await serverReq({ op: 'admin_passkey_delete', credId: pk.credId });
+									if (r) {
+										await refreshPasskeys();
+										setStatus('Passkey removed.', 'ok');
+									}
+								} finally {
+									delBtn.disabled = false;
+								}
+							};
+							actTd.appendChild(delBtn);
+							tr.appendChild(actTd);
+							rows.appendChild(tr);
+						}
+					}
+					async function registerAdminPasskey(label) {
+						if (!window.isSecureContext) {
+							setStatus('Passkeys require HTTPS (or localhost).');
+							return false;
+						}
+						if (!window.PublicKeyCredential || !navigator.credentials) {
+							setStatus('WebAuthn Passkeys are not supported in this browser.');
+							return false;
+						}
+						const regBtn = document.getElementById('registerpasskey');
+						if (regBtn) regBtn.disabled = true;
+						try {
+							const optResp = await serverReq({ op: 'admin_passkey_register_options' });
+							if (!optResp) return false;
+							const { challengeId, options } = await optResp.json();
+							const publicKey = {
+								...options,
+								challenge: b64urlToBuf(options.challenge),
+								user: { ...options.user, id: b64urlToBuf(options.user.id) },
+								excludeCredentials: (options.excludeCredentials || []).map((c) => ({
+									...c,
+									id: b64urlToBuf(c.id),
+								})),
+							};
+							let cred;
+							try {
+								cred = await navigator.credentials.create({ publicKey });
+							} catch (e) {
+								setStatus(e && e.name === 'NotAllowedError' ? 'Passkey registration cancelled.' : ('Passkey error: ' + (e.message || e)));
+								return false;
+							}
+							if (!cred) return false;
+							const regResponse = {
+								id: cred.id,
+								rawId: bufToB64url(cred.rawId),
+								type: cred.type,
+								authenticatorAttachment: cred.authenticatorAttachment || undefined,
+								clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+								response: {
+									clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+									attestationObject: bufToB64url(cred.response.attestationObject),
+									transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
+								},
+							};
+							const verResp = await serverReq({
+								op: 'admin_passkey_register_verify',
+								challengeId,
+								label,
+								response: regResponse,
+							});
+							if (verResp) {
+								await refreshPasskeys();
+								setStatus('Passkey registered.', 'ok');
+								return true;
+							}
+							return false;
+						} catch (e) {
+							setStatus('Passkey registration error: ' + (e && e.message ? e.message : e));
+							return false;
+						} finally {
+							if (regBtn) regBtn.disabled = false;
+						}
+					}
+					async function signInWithPasskey() {
+						setStatus('');
+						if (!window.isSecureContext) {
+							setStatus('Passkeys require HTTPS (or localhost).');
+							return;
+						}
+						if (!window.PublicKeyCredential || !navigator.credentials) {
+							setStatus('WebAuthn Passkeys are not supported in this browser.');
+							return;
+						}
+						const pkLoginBtn = document.getElementById('passkeyloginbtn');
+						if (pkLoginBtn) pkLoginBtn.disabled = true;
+						try {
+							const optResp = await publicReq({ op: 'admin_passkey_auth_options' });
+							if (!optResp.ok) {
+								const errCode = await optResp.json().then((j) => j && j.error).catch(() => null);
+								setStatus((errCode && knownErrors[errCode]) || errCode || 'Could not start passkey sign-in');
+								return;
+							}
+							const { challengeId, options } = await optResp.json();
+							const publicKey = {
+								...options,
+								challenge: b64urlToBuf(options.challenge),
+								allowCredentials: (options.allowCredentials || []).map((c) => ({
+									...c,
+									id: b64urlToBuf(c.id),
+								})),
+							};
+							let cred;
+							try {
+								cred = await navigator.credentials.get({ publicKey });
+							} catch (e) {
+								setStatus(e && e.name === 'NotAllowedError' ? 'Passkey sign-in cancelled.' : ('Passkey error: ' + (e.message || e)));
+								return;
+							}
+							if (!cred) return;
+							const authResponse = {
+								id: cred.id,
+								rawId: bufToB64url(cred.rawId),
+								type: cred.type,
+								authenticatorAttachment: cred.authenticatorAttachment || undefined,
+								clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+								response: {
+									clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+									authenticatorData: bufToB64url(cred.response.authenticatorData),
+									signature: bufToB64url(cred.response.signature),
+									userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : undefined,
+								},
+							};
+							const verResp = await publicReq({
+								op: 'admin_passkey_auth_verify',
+								challengeId,
+								response: authResponse,
+							});
+							if (!verResp.ok) {
+								const errCode = await verResp.json().then((j) => j && j.error).catch(() => null);
+								setStatus((errCode && knownErrors[errCode]) || errCode || 'Passkey sign-in failed');
+								return;
+							}
+							const { bearerToken, label } = await verResp.json();
+							adminBearerToken = bearerToken;
+							const ok = await refreshTokens();
+							if (ok) {
+								document.getElementById('endpoint').textContent = new URL('tid.dly', document.location).toString();
+								document.getElementById('sessionbadge').textContent = 'Signed in via Passkey (' + (label || 'Admin Passkey') + ') - 30m idle session';
+								document.getElementById('loggedin').hidden = false;
+								document.getElementById('login').hidden = true;
+								document.getElementById('passkeylogin').hidden = true;
+								refreshPasskeys();
+							}
+						} catch (_e) {
+							setStatus('Network or browser error during passkey sign-in.');
+						} finally {
+							if (pkLoginBtn) pkLoginBtn.disabled = false;
+						}
+					}
+					async function checkPasskeyAvailability() {
+						const pkBox = document.getElementById('passkeylogin');
+						const ipNote = document.getElementById('passkeyipnote');
+						const pkForm = document.getElementById('passkeyform');
+						const rawIp = isIpHost();
+						const insecure = !window.isSecureContext;
+						const unsupported = !window.PublicKeyCredential || !navigator.credentials;
+						const blocked = rawIp || insecure || unsupported;
+						if (ipNote) {
+							if (rawIp) {
+								ipNote.textContent = 'Passkeys require a hostname (localhost or HTTPS domain). You are accessing via an IP address; use your Admin Token to log in here.';
+							} else if (insecure) {
+								ipNote.textContent = 'Passkeys require HTTPS (or localhost). Access this Control Panel over HTTPS to register or sign in with a Passkey.';
+							} else if (unsupported) {
+								ipNote.textContent = 'WebAuthn Passkeys are not supported in this browser; use your Admin Token instead.';
+							}
+							ipNote.hidden = !blocked;
+						}
+						if (pkForm) pkForm.hidden = blocked;
+						if (blocked) {
+							if (pkBox) pkBox.hidden = true;
+							return;
+						}
+						try {
+							const resp = await publicReq({ op: 'admin_passkey_status' });
+							if (resp.ok) {
+								const { passkeyCount } = await resp.json();
+								if (pkBox) pkBox.hidden = !(passkeyCount > 0);
+							}
+						} catch (_e) {
+							if (pkBox) pkBox.hidden = true;
+						}
 					}
 					async function refreshTokens() {
 						const resp = await serverReq({ op: 'list' });
@@ -178,7 +517,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 								if (!ticket) return;
 								const url = wikiLaunchUrl(token) + '&ticket=' + encodeURIComponent(ticket);
 								await navigator.clipboard.writeText(url).catch(() => {});
-								setStatus('Pairing link copied (valid 5 min, single use): ' + url);
+								setStatus('Pairing link copied (valid 5 min, single use): ' + url, 'ok');
 							};
 							btnsTd.appendChild(btnPair);
 							tr.appendChild(btnsTd);
@@ -187,21 +526,47 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						return true;
 					}
 					window.addEventListener('DOMContentLoaded', (_) => {
+						checkPasskeyAvailability();
+						const pkLoginBtn = document.getElementById('passkeyloginbtn');
+						if (pkLoginBtn) pkLoginBtn.onclick = () => signInWithPasskey();
 						const loginForm = document.getElementById('login');
 						loginForm.onsubmit = (e) => {
 							e.preventDefault();
+							adminBearerToken = null;
 							loginForm.querySelector('fieldset').disabled = true;
 							refreshTokens().then((suc) => {
 								document.getElementById('endpoint').textContent = new URL('tid.dly', document.location).toString();
+								document.getElementById('sessionbadge').textContent = 'Signed in via Admin Token';
 								document.getElementById('loggedin').hidden = !suc;
 								loginForm.hidden = suc;
+								if (suc) document.getElementById('passkeylogin').hidden = true;
 								loginForm.querySelector('fieldset').disabled = suc;
+								if (suc) refreshPasskeys();
 							}).catch((e) => {
 								console.error(e);
 								setStatus('Unexpected error!');
 								loginForm.querySelector('fieldset').disabled = false;
 							});
 						};
+						const logoutBtn = document.getElementById('logout');
+						if (logoutBtn) {
+							logoutBtn.onclick = async () => {
+								if (adminBearerToken) {
+									await serverReq({ op: 'admin_logout' }).catch(() => {});
+								}
+								showLoggedOut('Signed out.', 'ok');
+							};
+						}
+						const pkForm = document.getElementById('passkeyform');
+						if (pkForm) {
+							pkForm.onsubmit = async (e) => {
+								e.preventDefault();
+								const input = document.getElementById('passkeylabel');
+								const label = input ? input.value : '';
+								const ok = await registerAdminPasskey(label);
+								if (ok && input) input.value = '';
+							};
+						}
 						const refreshBtn = document.getElementById('refresh');
 						const createBtn = document.getElementById('create');
 						const createForm = document.getElementById('createform');

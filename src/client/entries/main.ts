@@ -408,6 +408,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'no' });
 				this.biometricSession = null;
 				this.initVaultLock();
 				this.broadcastTabEvent({ type: 'session-updated', remembered: false, biometric: false });

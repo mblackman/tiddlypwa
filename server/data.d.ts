@@ -142,6 +142,16 @@ export type ConsumeShareResult =
 		reason: 'not_found' | 'expired' | 'revoked' | 'exhausted';
 	};
 
+export type AdminPasskeyRow = {
+	cred_id: string;
+	public_key: Uint8Array;
+	sign_count: number;
+	transports?: string | null;
+	label: string;
+	created_at: number;
+	last_used_at: number;
+};
+
 export interface Datastore {
 	transaction(f: () => void): void;
 	getServerConfig(key: string): string | undefined;
@@ -260,4 +270,10 @@ export interface Datastore {
 	listShares(token: string, nowMs?: number): Array<SharedTiddlerMeta>;
 	revokeShare(token: string, shareId: string, nowMs?: number): boolean;
 	pruneExpiredShares(nowMs?: number): number;
+	listAdminPasskeys(): Array<AdminPasskeyRow>;
+	getAdminPasskey(credId: string): AdminPasskeyRow | undefined;
+	addAdminPasskey(row: AdminPasskeyRow, maxPasskeys?: number): { ok: boolean; reason?: 'limit' | 'duplicate' };
+	updateAdminPasskeyUsage(credId: string, signCount: number, lastUsedAt: number): boolean;
+	deleteAdminPasskey(credId: string): boolean;
+	countAdminPasskeys(): number;
 }

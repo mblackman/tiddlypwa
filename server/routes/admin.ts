@@ -1,17 +1,35 @@
+import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { encodeBase64Url } from '@std/encoding/base64url';
+import { type AdminWebAuthnManager, parseBearerToken, parseTransports } from '../admin_webauthn.ts';
 import { createZeroPermissionWorker } from '../worker_sandbox.ts';
 import { lookupWiki, type ServerContext, utfenc } from './context.ts';
 
 const ADMIN_RATE_LIMIT_MAX = 5;
 const ADMIN_GLOBAL_RATE_LIMIT_MAX = 30;
+const ADMIN_PASSKEY_OPT_RATE_LIMIT_MAX = 15;
 const ADMIN_RATE_LIMIT_WINDOW_MS = 60_000;
 const ADMIN_FAILURES_MAX_KEYS = 4096;
 const ADMIN_VERIFY_MAX_INFLIGHT = 4;
 
-export const ADMIN_OPS = new Set(['list', 'create', 'delete', 'reauth', 'admin_pairing_ticket']);
+export const ADMIN_OPS = new Set([
+	'list',
+	'create',
+	'delete',
+	'reauth',
+	'admin_pairing_ticket',
+	'admin_passkey_status',
+	'admin_passkey_auth_options',
+	'admin_passkey_auth_verify',
+	'admin_passkey_register_options',
+	'admin_passkey_register_verify',
+	'admin_passkey_list',
+	'admin_passkey_delete',
+	'admin_logout',
+]);
 
 export class AdminAuthGuard {
 	#failures: Map<string, { count: number; resetAt: number }> = new Map();
+	#passkeyOptHits: Map<string, { count: number; resetAt: number }> = new Map();
 	#globalFailures: { count: number; resetAt: number } = { count: 0, resetAt: 0 };
 	#verifyInFlight = 0;
 
@@ -135,11 +153,39 @@ export class AdminAuthGuard {
 			prev.count++;
 		}
 	}
+
+	checkPasskeyOptionsRateLimit(ctx: ServerContext, clientIp: string): Response | null {
+		const now = Date.now();
+		if (!this.#passkeyOptHits.has(clientIp) && this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
+			for (const [k, v] of this.#passkeyOptHits) {
+				if (v.resetAt <= now) this.#passkeyOptHits.delete(k);
+			}
+			if (this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
+				const oldest = this.#passkeyOptHits.keys().next().value;
+				if (oldest !== undefined) this.#passkeyOptHits.delete(oldest);
+			}
+		}
+		const prev = this.#passkeyOptHits.get(clientIp);
+		if (!prev || prev.resetAt <= now) {
+			this.#passkeyOptHits.set(clientIp, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
+			return null;
+		}
+		if (prev.count >= ADMIN_PASSKEY_OPT_RATE_LIMIT_MAX) {
+			const retryAfter = String(Math.max(1, Math.ceil((prev.resetAt - now) / 1000)));
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store', 'retry-after': retryAfter }, status: 429 },
+			);
+		}
+		prev.count++;
+		return null;
+	}
 }
 
 export async function handleAdminRpc(
 	ctx: ServerContext,
 	guard: AdminAuthGuard,
+	webauthn: AdminWebAuthnManager,
 	op: string,
 	data: Record<string, unknown>,
 	req: Request,
@@ -149,22 +195,122 @@ export async function handleAdminRpc(
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 
-	if (typeof data.atoken !== 'string') {
-		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
-	}
-	if (ctx.isAdminVerifySaturated()) {
+	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
+
+	if (op === 'admin_passkey_status') {
 		return Response.json(
-			{ error: 'ERATELIMIT' },
-			{ headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 429 },
+			{ passkeyCount: ctx.db.countAdminPasskeys() },
+			{ headers: noStoreHeaders, status: 200 },
 		);
 	}
-	if (!(await ctx.adminPasswordCorrect(data.atoken))) {
-		guard.recordAttempt(clientIp, true);
-		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+
+	if (op === 'admin_passkey_auth_options') {
+		const optBlocked = guard.checkPasskeyOptionsRateLimit(ctx, clientIp);
+		if (optBlocked) return optBlocked;
+		const res = await webauthn.createAuthenticationOptions(ctx.db, req, ctx.trustProxy);
+		if (!res.ok) {
+			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+		}
+		return Response.json(
+			{ challengeId: res.challengeId, options: res.options },
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	}
+
+	if (op === 'admin_passkey_auth_verify') {
+		const challengeId = typeof data.challengeId === 'string' ? data.challengeId : '';
+		const response = data.response as AuthenticationResponseJSON | undefined;
+		if (!challengeId || !response || typeof response !== 'object') {
+			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		}
+		const res = await webauthn.verifyAuthentication(ctx.db, challengeId, response);
+		if (!res.ok) {
+			if (res.status === 401) guard.recordAttempt(clientIp, true);
+			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+		}
+		guard.recordAttempt(clientIp, false);
+		return Response.json(
+			{ bearerToken: res.bearerToken, expiresAt: res.expiresAt, label: res.label },
+			{ headers: noStoreHeaders, status: 200 },
+		);
+	}
+
+	const bearerToken = parseBearerToken(req.headers);
+	if (bearerToken) {
+		if (!webauthn.sessions.verifyAndTouch(bearerToken)) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
+		}
+	} else {
+		if (typeof data.atoken !== 'string') {
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
+		if (ctx.isAdminVerifySaturated()) {
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 429 },
+			);
+		}
+		if (!(await ctx.adminPasswordCorrect(data.atoken))) {
+			guard.recordAttempt(clientIp, true);
+			return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+		}
 	}
 
 	let resp: Response;
-	if (op === 'list') {
+	if (op === 'admin_logout') {
+		if (bearerToken) webauthn.sessions.revokeSession(bearerToken);
+		resp = Response.json({ ok: true }, { headers: noStoreHeaders, status: 200 });
+	} else if (op === 'admin_passkey_register_options') {
+		const res = await webauthn.createRegistrationOptions(ctx.db, req, ctx.trustProxy);
+		if (!res.ok) {
+			resp = Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+		} else {
+			resp = Response.json(
+				{ challengeId: res.challengeId, options: res.options },
+				{ headers: noStoreHeaders, status: 200 },
+			);
+		}
+	} else if (op === 'admin_passkey_register_verify') {
+		const challengeId = typeof data.challengeId === 'string' ? data.challengeId : '';
+		const response = data.response as RegistrationResponseJSON | undefined;
+		const label = typeof data.label === 'string' ? data.label : undefined;
+		if (!challengeId || !response || typeof response !== 'object') {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const res = await webauthn.verifyAndSaveRegistration(ctx.db, challengeId, response, label);
+			if (!res.ok) {
+				resp = Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+			} else {
+				resp = Response.json(
+					{ ok: true, credId: res.credId, label: res.label, createdAt: res.createdAt },
+					{ headers: noStoreHeaders, status: 201 },
+				);
+			}
+		}
+	} else if (op === 'admin_passkey_list') {
+		const passkeys = ctx.db.listAdminPasskeys().map((p) => ({
+			credId: p.cred_id,
+			label: p.label,
+			createdAt: p.created_at,
+			lastUsedAt: p.last_used_at,
+			transports: parseTransports(p.transports) ?? [],
+		}));
+		resp = Response.json({ passkeys }, { headers: noStoreHeaders, status: 200 });
+	} else if (op === 'admin_passkey_delete') {
+		const credId = typeof data.credId === 'string' ? data.credId.trim() : '';
+		if (!credId) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		} else {
+			const deleted = ctx.db.deleteAdminPasskey(credId);
+			if (deleted) {
+				webauthn.sessions.revokeByCredId(credId);
+			}
+			resp = deleted
+				? Response.json({ ok: true }, { headers: noStoreHeaders, status: 200 })
+				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
+		}
+	} else if (op === 'list') {
 		resp = Response.json({ wikis: ctx.db.listWikis() }, { headers: ctx.corsHeaders(), status: 200 });
 	} else if (op === 'create') {
 		const { note } = data;

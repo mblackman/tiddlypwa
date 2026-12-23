@@ -239,6 +239,10 @@ export async function reflectPrfSlots(host: PwaStorageHost): Promise<void> {
 		title: '$:/status/TiddlyPWABiometricConfigured',
 		text: (host.biometricSession || syncedSlots.length > 0) ? 'yes' : 'no',
 	});
+	host.wiki.addTiddler({
+		title: '$:/status/TiddlyPWALocalBiometric',
+		text: host.biometricSession ? 'yes' : 'no',
+	});
 }
 
 export async function unwrapBasebitsWithPassphrase(
@@ -666,6 +670,7 @@ export async function finishPrfEnrollment(
 	host.pendingBiometricStep2 = null;
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricPendingStep2', text: 'no' });
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'yes' });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'yes' });
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
 	host.initVaultLock();
@@ -1112,6 +1117,7 @@ export async function unlockWithSyncedPrfSlots(
 		};
 		await host.putSessionRecord(cachedRecord as unknown as Record<string, unknown>);
 		host.biometricSession = cachedRecord;
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'yes' });
 	} catch (_e) {
 		// Non-fatal if local cache write fails
 	}
@@ -1147,6 +1153,7 @@ export async function persistTrustedDeviceSession(
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'yes' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'yes' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'no' });
 		host.initVaultLock();
 		if (!silent) {
 			$tw?.notifier?.display?.('$:/plugins/mblackman/tiddlypwa/notif-remembered');

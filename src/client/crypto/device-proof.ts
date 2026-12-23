@@ -12,8 +12,8 @@ function b64urlDec(str: string): Uint8Array<ArrayBuffer> {
 	return b64dec(padded);
 }
 
-const utfenc = new TextEncoder();
-const utfdec = new TextDecoder();
+const utfenc = typeof TextEncoder !== 'undefined' ? new TextEncoder() : (null as unknown as TextEncoder);
+const utfdec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : (null as unknown as TextDecoder);
 
 export interface DeviceProofClaims {
 	v: 1;

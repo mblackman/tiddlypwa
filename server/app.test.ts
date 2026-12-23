@@ -232,9 +232,9 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 	// Run migration
 	ds.migrate();
 
-	// Verify user_version is now 11
+	// Verify user_version is now 12
 	const ver = ds.query('PRAGMA user_version')[0][0] as number;
-	assertEquals(ver, 11);
+	assertEquals(ver, 12);
 
 	// Verify migrated row exists
 	const rows = ds.tiddlersChangedSinceSeq('wiki1', 0, Number.MAX_SAFE_INTEGER, 100);

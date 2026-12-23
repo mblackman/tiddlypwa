@@ -1407,6 +1407,10 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 			text: evt.biometric ? 'yes' : 'no',
 		});
 		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWALocalBiometric',
+			text: evt.biometric ? 'yes' : 'no',
+		});
+		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWATrustedDevice',
 			text: evt.remembered && !evt.biometric ? 'yes' : 'no',
 		});
@@ -1448,6 +1452,7 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'no' });
 		host.biometricSession = null;
 		host.syncVaultLockConfig?.();
 	}

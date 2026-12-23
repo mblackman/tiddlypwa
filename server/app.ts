@@ -1,4 +1,5 @@
 import { decodeBase64Url } from '@std/encoding/base64url';
+import { AdminSessionStore, AdminWebAuthnManager } from './admin_webauthn.ts';
 import type { Datastore, Wiki } from './data.d.ts';
 import {
 	attachRequestProofMeta,
@@ -126,6 +127,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 	watcherTimeoutMs?: number;
 
 	#adminGuard = new AdminAuthGuard();
+	#adminWebAuthn: AdminWebAuthnManager;
 	#pairingTickets = new PairingTicketStore();
 	#jtiReplayCache = new JtiReplayCache();
 	#shutdownCtrl = new AbortController();
@@ -143,6 +145,8 @@ export class TiddlyPWASyncApp implements ServerContext {
 			maxSsePerWiki?: number;
 			maxSseTotal?: number;
 			sseHeartbeatMs?: number;
+			adminSessionIdleTtlMs?: number;
+			adminSessionMaxLifetimeMs?: number;
 		},
 	) {
 		this.db = db;
@@ -153,6 +157,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 		this.trustProxy = options?.trustProxy ?? false;
 		this.maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 		this.corsOrigin = options?.corsOrigin?.trim() || '*';
+		this.#adminWebAuthn = new AdminWebAuthnManager(
+			new AdminSessionStore(options?.adminSessionIdleTtlMs, options?.adminSessionMaxLifetimeMs),
+		);
 		this.sseBroker = new SseBroker({
 			maxPerWiki: options?.maxSsePerWiki,
 			maxTotal: options?.maxSseTotal,
@@ -434,7 +441,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			bodyHash,
 		});
 		if (ADMIN_OPS.has(data.op)) {
-			return await handleAdminRpc(this, this.#adminGuard, data.op, data, req, info);
+			return await handleAdminRpc(this, this.#adminGuard, this.#adminWebAuthn, data.op, data, req, info);
 		}
 		if (data.op === 'share_create' || data.op === 'share_list' || data.op === 'share_revoke') {
 			const auth = await requireWikiAndDeviceAuth(this, data, req.headers);

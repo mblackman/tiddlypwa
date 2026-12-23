@@ -6,6 +6,7 @@ import {
 	lockVault,
 	persistTrustedDeviceSession,
 	readAutoLockConfig,
+	reflectPrfSlots,
 	unwrapBasebitsWithPrfForStepUp,
 	verifyAuthWithServer,
 } from '../../src/client/crypto/session.ts';
@@ -35,6 +36,9 @@ function makeMockWiki() {
 		},
 		allTitles() {
 			return Array.from(store.keys());
+		},
+		getTiddlersWithTag() {
+			return [];
 		},
 		getTiddler(title: string) {
 			return store.has(title) ? { fields: { title, text: store.get(title)! } } : undefined;
@@ -464,4 +468,33 @@ Deno.test('Milestone 0: banner-upgrade.tid exposes 1-tap reload prompt for Tiddl
 	const text = await Deno.readTextFile('plugins/tiddlypwa/banner-upgrade.tid');
 	assert(text.includes('$:/status/TiddlyPWAAppUpdateRequired'));
 	assert(text.includes('tiddlypwa-reload-plugins'));
+});
+
+Deno.test('Milestone 3: reflectPrfSlots separates wiki-wide BiometricConfigured from device-local LocalBiometric', async () => {
+	const wiki = makeMockWiki();
+	const host = {
+		wiki,
+		biometricSession: null,
+		keyEnvelope: {
+			version: 2,
+			prfSlots: [{ slotId: 'slot-other-device', synced: true, createdAt: 1000 }],
+		},
+	} as unknown as PwaStorageHost;
+
+	await reflectPrfSlots(host);
+	assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWABiometricConfigured'), 'yes');
+	assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWALocalBiometric'), 'no');
+
+	host.biometricSession = {
+		mode: 'biometric_prf',
+		slotId: 'slot-this-device',
+		createdAt: 2000,
+	} as unknown as PwaStorageHost['biometricSession'];
+	await reflectPrfSlots(host);
+	assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWALocalBiometric'), 'yes');
+
+	const devicesTid = await Deno.readTextFile('plugins/tiddlypwa/config-devices.tid');
+	assert(devicesTid.includes('$:/status/TiddlyPWALocalBiometric'));
+	assert(!devicesTid.includes('tiddlypwa-status-pill-warning'));
+	assert(devicesTid.includes('tiddlypwa-status-pill-warn'));
 });
