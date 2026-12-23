@@ -381,9 +381,9 @@ $tw.hooks.addHook('th-pwa-notification-action', function (event) {
 });
 ```
 
-### 5.3 Actionable Notification Buttons & Service Worker Lifecycle (`plugins/tiddlypwa/push_actions.js`, `sw.js`)
+### 5.3 Actionable Notification Buttons & Service Worker Lifecycle (`src/client/shared/push_actions.ts`, `src/client/entries/sw.ts`)
 
-TiddlyPWA provides first-class actionable notification buttons (`open`, `snooze`, `dismiss`) backed by shared normalization helpers in `plugins/tiddlypwa/push_actions.js` and handled inside `plugins/tiddlypwa/sw.js`:
+TiddlyPWA provides first-class actionable notification buttons (`open`, `snooze`, `dismiss`) backed by shared normalization helpers in `src/client/shared/push_actions.ts` and handled inside `src/client/entries/sw.ts`:
 
 - **`buildNotificationOptions(payload)`**: Normalizes decrypted or plaintext Web Push payloads into `ServiceWorkerRegistration.showNotification` options with optional `actions` (`open`, `snooze`, `dismiss`) while preserving `navigateTo`, `tiddlerTitle`, `openUrl`, `clickAction`, `snoozeMinutes`, and `actionPatches`.
 - **`resolveNotificationClick({ action, data })`**: Maps a `notificationclick` event to a structured intent:

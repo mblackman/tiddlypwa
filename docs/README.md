@@ -41,14 +41,14 @@ If you are an LLM agent reviewing or modifying this codebase, use the following 
    - The server only inspects unencrypted metadata: `mtime` (millisecond epoch integer in SQLite, ISO 8601 on the wire) and `deleted` (boolean).
 2. **Deterministic Multi-Tenant Scoping**:
    - Every wiki is identified by a 32-byte URL-safe base64 `token`.
-   - SQLite tables `tiddlers`, `wikifiles`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, and `scheduled_notifications` enforce composite primary keys scoped by `token` with `FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE`.
+   - SQLite tables `tiddlers`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, `scheduled_notifications`, `wiki_devices`, and `shared_tiddlers` enforce composite primary keys scoped by `token` with `FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE`.
    - The server must never allow cross-tenant data leakage, even when two independent wikis store tiddlers with identical titles.
 3. **Cryptographic Wear-out Mitigation**:
    - Client derives 8 distinct AES-GCM-256 keys via HKDF (plus `mackey`, `pushKey`, and a deterministic Ed25519 watcher signing key).
    - The active key for a tiddler is determined by `enckeys[DataView(thash).getUint8(0) % 8]`.
    - Plaintexts are padded to 256-byte boundaries (`encodeData`) to prevent ciphertext length leakage.
 4. **Non-Destructive Conflict Preservation & 3-Way Auto-Merge**:
-   - Server enforces Optimistic Concurrency Control (OCC) via `baseMtime`. When a remote change collides with a local dirty change, content equality is verified first to suppress false conflicts.
+   - Server enforces Optimistic Concurrency Control (OCC) via monotonic `baseSeq` (with `baseMtime` fallback during first v2 migration). When a remote change collides with a local dirty change, content equality is verified first to suppress false conflicts.
    - When an encrypted common-ancestor snapshot (`baseEnc`) is available, `merge_engine.js` deterministically auto-merges disjoint fields, set-merges `tags`, and merges non-overlapping `text` hunks. Colliding fields, overlapping text, binary conflicts, and delete-vs-edit races are **always preserved** as a new tiddler tagged `$:/tags/TiddlyPWA/Conflict` with `tiddlypwa-conflict-of` referencing the original title.
 5. **Decoupled IndexedDB Transactions**:
    - WebCrypto operations (`crypto.subtle.decrypt` / `encrypt`) are asynchronous and must never be awaited within an open IndexedDB transaction callback (which causes premature transaction auto-commit).
@@ -58,20 +58,20 @@ If you are an LLM agent reviewing or modifying this codebase, use the following 
 
 | File Path                                   | Component           | Responsibility                                                                                                                          |
 | :------------------------------------------ | :------------------ | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| `plugins/tiddlypwa/main.js`                 | Client / Core       | Implements `PWAStorage` (`syncadaptor`), IndexedDB lifecycle, crypto/biometric unlock, pairing hash scrubbing, sync, and conflicts      |
+| `src/client/entries/main.ts`                | Client / Core       | Thin `PWAStorage` (`syncadaptor`) entrypoint composing typed storage, sync, crypto, conflict, plugin, and PWA modules                   |
 | `plugins/tiddlypwa/boot-gate.js`            | Client / Startup    | Startup gate deferring core story/render until `PWAStorage` finishes initial decrypt or presents interactive unlock UI (15s safety cap) |
 | `plugins/tiddlypwa/bootstrap.js`            | Client / UI         | First-boot splash and login modal, master password/biometric/recovery-key prompt, token/salt ingestion, and progress feedback           |
-| `plugins/tiddlypwa/crypto_envelope.js`      | Client / Crypto     | v2 DEK/KEK key-wrapping envelope, AAD binding, passphrase rotation, and Crockford Base32 Recovery Key encoding/derivation               |
-| `plugins/tiddlypwa/encoding.js`             | Client / Crypto     | Binary/text serialization, Gzip compression via `CompressionStream`, 128 MiB decompression guard, and 256-byte block padding            |
+| `src/client/shared/crypto_envelope.ts`      | Client / Crypto     | v2 DEK/KEK key-wrapping envelope, AAD binding, passphrase rotation, and Crockford Base32 Recovery Key encoding/derivation               |
+| `src/client/shared/encoding.ts`             | Client / Crypto     | Binary/text serialization, Gzip compression via `CompressionStream`, 128 MiB decompression guard, and 256-byte block padding            |
 | `plugins/tiddlypwa/argon2ian.js`            | Client / Crypto     | WebAssembly worker bridge for Argon2id key stretching (`m=131072, t=2`)                                                                 |
 | `plugins/tiddlypwa/merge_engine.js`         | Client / Sync       | Pure deterministic 3-way field-level tiddler auto-merge engine (`mergeTiddler`, `computeLineDiff`, `parseTitleList`)                    |
 | `plugins/tiddlypwa/diff_widget.js`          | Client / UI         | `<$tiddlypwa-conflict-resolver>` inline visual unified/side-by-side diff, field-picker, and delete/binary conflict resolver widget      |
-| `plugins/tiddlypwa/tab_coord.js`            | Client / Realtime   | `TabCoordinator` (`navigator.locks` leader election + sync mutex, sanitized `BroadcastChannel`) and `SseClient` (`/api/events`)         |
-| `plugins/tiddlypwa/blob_cache.js`           | Client / Perf       | Byte-budgeted `BlobLruCache` (32 MiB default), `isLazyBlobCandidate` (64 KiB threshold), and `processInChunks` async batching           |
+| `src/client/sync/tab-coord.ts`              | Client / Realtime   | `TabCoordinator` (`navigator.locks` leader election + sync mutex, sanitized `BroadcastChannel`) and `SseClient` (`/api/events`)         |
+| `src/client/shared/blob_cache.ts`           | Client / Perf       | Byte-budgeted `BlobLruCache` (32 MiB default), `isLazyBlobCandidate` (64 KiB threshold), and `processInChunks` async batching           |
 | `plugins/tiddlypwa/storage_stats_widget.js` | Client / UI         | `<$tiddlypwa-storage-stats>` live quota progress, >80% warning, Top 10 Largest Tiddlers, and LRU cache telemetry/purge controls         |
-| `plugins/tiddlypwa/push_actions.js`         | Client / Push       | Shared notification option builder and `open` / `snooze` / `dismiss` click intent resolver for `sw.js` and wiki runtime                 |
+| `src/client/shared/push_actions.ts`         | Client / Push       | Shared notification option builder and `open` / `snooze` / `dismiss` click intent resolver for `sw.ts` and wiki runtime                 |
 | `plugins/tiddlypwa/push_rule_widget.js`     | Client / UI         | `<$tiddlypwa-push-rules>` visual `$:/tags/NotificationRule` builder, live next-5 dry-run preview, and push diagnostics panel            |
-| `plugins/tiddlypwa/sw.js`                   | Client / PWA        | Scope-isolated (`tiddlypwa:v2:<scope>`) SWR service worker, RFC 8291 Web Push decrypt, and actionable Open/Snooze/Dismiss click handler |
+| `src/client/entries/sw.ts`                  | Client / PWA        | Scope-isolated (`tiddlypwa:v2:<scope>`) SWR service worker, RFC 8291 Web Push decrypt, and actionable Open/Snooze/Dismiss click handler |
 | `plugins/tiddlypwa/saver.js`                | Client / TiddlyWiki | High-priority TiddlyWiki saver (`PWASaver`) gated on `globalThis.isSecureContext` (with loopback fallback)                              |
 | `plugins/tiddlypwa/kill-put-saver.js`       | Client / TiddlyWiki | Neutralizes built-in `$:/core/modules/savers/put.js` network probing                                                                    |
 | `plugins/tiddlypwa/filters.js`              | Client / TiddlyWiki | Filter operator `[is[tiddlypwa]]` distinguishing stored vs file-baked tiddlers                                                          |
@@ -79,7 +79,7 @@ If you are an LLM agent reviewing or modifying this codebase, use the following 
 | `server/app.ts`                             | Server / HTTP       | Main `TiddlyPWASyncApp` handler, route dispatching, JSON-RPC, native `node:zlib` Brotli, rate limiting, `/healthz`, and `/api/events`   |
 | `server/sse.ts`                             | Server / Realtime   | `SseBroker` managing zero-knowledge per-wiki SSE subscribers, monotonic revisions, 25s keepalives, and per-wiki/global caps             |
 | `server/argon_worker.ts`                    | Server / Auth       | Zero-permission Deno Worker isolating CPU/memory-intensive Argon2 admin password verification from the main HTTP event loop             |
-| `server/sqlite.ts`                          | Server / DB         | `SQLiteDatastore` over `node:sqlite` (`DatabaseSync`), WAL mode, `BEGIN IMMEDIATE`, v1-v6 migrations, keyset pagination, OCC upserts    |
+| `server/sqlite.ts`                          | Server / DB         | `SQLiteDatastore` over `node:sqlite` (`DatabaseSync`), WAL mode, `BEGIN IMMEDIATE`, v1-v10 migrations, `server_seq` pagination, OCC     |
 | `server/cli_ops.ts`                         | Server / Ops        | Built-in SQLite operational CLI subcommands: `backup`, `verify`, `gc`, and `restore`                                                    |
 | `server/webpush.ts`                         | Server / Push       | Zero-dependency RFC 8292 VAPID JWT signing, RFC 8291 `aes128gcm` encryption + 4 KiB guard, SSRF validation, batched fan-out (`BATCH=8`) |
 | `server/watcher_runner.ts`                  | Server / Watchers   | Ed25519 signature verification, SSRF-guarded `host.fetch`, built-in HTML/JSON-LD/XML parsers, and zero-permission Deno Worker pool      |
@@ -98,15 +98,16 @@ If you are an LLM agent reviewing or modifying this codebase, use the following 
 
 ### Error Codes Catalog
 
-| Code         | HTTP Status                 | Description                                                                                                | Client Action                                    |
-| :----------- | :-------------------------- | :--------------------------------------------------------------------------------------------------------- | :----------------------------------------------- |
-| `EAUTH`      | `401 Unauthorized`          | Invalid admin token, incorrect sync token, mismatched `authcode`, or bad signature                         | Prompt user for credentials; prevent sync        |
-| `EPROTO`     | `400 Bad Request`           | Malformed JSON-RPC payload, missing/invalid fields, query-param SSE creds, or bad `op`                     | Log error; abort operation                       |
-| `ETIMESYNC`  | `400 Bad Request`           | Client `now` differs from server clock by more than 60,000 ms (60 seconds)                                 | Alert user to calibrate system clock             |
-| `EFORBIDDEN` | `403 Forbidden`             | Plugin/app upload attempted when disabled (`ALLOW_PLUGIN_UPLOAD=false` or `ALLOW_CUSTOM_APP_UPLOAD!=true`) | Inform user uploads are disabled on the server   |
-| `EEXIST`     | `404 Not Found`             | Requested wiki token, watcher ID, or app file does not exist                                               | Verify server URL and token                      |
-| `ECONFLICT`  | `409 Conflict`              | Stale `expectedVersion` during `op: "update_key_envelope"` concurrent rotation                             | Refresh `keyEnvelope` from response and retry    |
-| `ETOOLARGE`  | `413 Payload Too Large`     | Request body exceeds `MAX_BODY_BYTES` (default 64 MiB) or decoded sync > 50 MiB                            | Split changes into smaller batches               |
-| `ERATELIMIT` | `429 Too Many Requests`     | Admin auth per-IP/global failure cap, Argon2 worker limit, or SSE connection cap hit                       | Respect `Retry-After` header and back off        |
-| `EINTERNAL`  | `500 Internal Server Error` | Unexpected unhandled server error                                                                          | Log error; retry with backoff                    |
-| `EBUSY`      | `503 Service Unavailable`   | Transient SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`)                                         | Respect `Retry-After: 1` and retry automatically |
+| Code               | HTTP Status                 | Description                                                                               | Client Action                                        |
+| :----------------- | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+| `EAUTH`            | `401 Unauthorized`          | Invalid admin token, incorrect sync token, mismatched `authcode`, or bad signature        | Prompt user for credentials; prevent sync            |
+| `EPROTO`           | `400 Bad Request`           | Malformed JSON-RPC payload, missing/invalid fields, query-param SSE creds, or bad `op`    | Log error; abort operation                           |
+| `EDEVICEREVOKED`   | `403 Forbidden`             | Device credential missing, invalid, or revoked on the server                              | Lock/reset local device and re-pair                  |
+| `EPAIRINGREQUIRED` | `403 Forbidden`             | `device_register` attempted on an existing wiki without a valid single-use pairing ticket | Request a fresh pairing ticket from an active device |
+| `EFORBIDDEN`       | `403 Forbidden`             | Operation forbidden by server policy                                                      | Inform user operation is not permitted               |
+| `EEXIST`           | `404 Not Found`             | Requested wiki token, watcher ID, or app file does not exist                              | Verify server URL and token                          |
+| `ECONFLICT`        | `409 Conflict`              | Stale `expectedVersion` during `op: "update_key_envelope"` concurrent rotation            | Refresh `keyEnvelope` from response and retry        |
+| `ETOOLARGE`        | `413 Payload Too Large`     | Request body exceeds `MAX_BODY_BYTES` (default 64 MiB) or decoded sync > 50 MiB           | Split changes into smaller batches                   |
+| `ERATELIMIT`       | `429 Too Many Requests`     | Admin auth per-IP/global failure cap, Argon2 worker limit, or SSE connection cap hit      | Respect `Retry-After` header and back off            |
+| `EINTERNAL`        | `500 Internal Server Error` | Unexpected unhandled server error                                                         | Log error; retry with backoff                        |
+| `EBUSY`            | `503 Service Unavailable`   | Transient SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`)                        | Respect `Retry-After: 1` and retry automatically     |

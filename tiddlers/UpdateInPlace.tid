@@ -1,25 +1,21 @@
 title: UpdateInPlace
 tags: [[TiddlyPWA Docs]]
 
-To update TiddlyPWA, you can drag and drop these plugin tiddlers into a running TiddlyPWA instance:
+!! Updating TiddlyPWA & TiddlyWiki Core
 
-{{$:/plugins/mblackman/tiddlypwa||$:/core/ui/Components/plugin-info}}
-{{$:/plugins/mblackman/web-app-manifest||$:/core/ui/Components/plugin-info}}
+The TiddlyPWA sync server serves the pre-compressed default app shell (`app.html` and `sw.js`) containing TiddlyWiki core {{$:/core!!version}} and TiddlyPWA {{$:/plugins/mblackman/tiddlypwa!!version}}.
 
-Then confirm the import – and saving/uploading the app wiki will save it with updated TiddlyPWA. Basically, this is the same process as installing extra plugins.
+To upgrade TiddlyPWA or TiddlyWiki core:
 
-!! Updating TiddlyWiki core
+# Pull and restart the updated sync server container image (for example `docker compose pull && docker compose up -d`), or rebuild from source with `deno task build:all`.
+# Open your wiki in the browser. The Service Worker detects the new app shell ETag in the background and displays a reload banner when the update is ready.
 
-Just like with TiddlyPWA, you can drag & drop the TiddlyWiki core itself as a plugin:
+!! Installing & Updating User Plugins, Themes, and Languages
 
-{{$:/core||$:/core/ui/Components/plugin-info}}
+User-installed plugins, themes, languages, and custom JavaScript modules are stored ''encrypted'' in IndexedDB (`tiddlypwa-plugins:<scope>`) and synchronized end-to-end with your wiki like any other tiddler:
 
-However, you also need to make sure to update the bootstrap code tiddlers that aren't included in the plugin (just drag these links themselves):
+* ''Pure UI, theme, language, and WikiText plugins'' apply live without reloading.
+* ''JavaScript / boot plugins'' are decrypted and injected by the pre-boot loader on the next reload (supporting both passphrase and native WebAuthn PRF passkey unlock).
+* Manage installed plugins, view automatic pre-change snapshots, roll back, or open ''Safe Mode'' (`?safe=1`) from ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Plugins''.
 
-<<list-links "[prefix[$:/boot/]] [prefix[$:/library/]]">>
-
-…as sometimes they get changed in a TiddlyWiki update, and core code expects matching bootstrap code. For example, version 5.4.x introduced [[$:/library/sjcl.js]].
-
-Whenever a new TiddlyWiki release happens, you can drag these in from https://tiddlywiki.com itself instead of waiting for the TiddlyPWA docs to update core. You can find the plugin in the control panel and the bootstrap tiddlers in the sidebar (More → System).
-
-To make sure the update works, first download the app wiki with the applied updates using the "save it locally" button and try opening it from downloads! Once you've made sure that it doesn't crash on boot, go back to the save dialog and proceed with the upload.
+If you ever need a standalone local copy of the app shell HTML, open the {{$:/core/ui/Buttons/save-wiki}} menu and use ''Save locally'' under the "{{$:/plugins/mblackman/tiddlypwa/save-dialog-app!!caption}}" tab.

@@ -1,22 +1,18 @@
 title: Encryption
 tags: [[TiddlyPWA Docs]]
 
-TiddlyPWA uses client-side (or "end-to-end") encryption for all content tiddlers, i.e. everything that gets stored in the
-browser local storage and [[synchronized|Synchronization]] between browsers and sync servers.
+TiddlyPWA uses client-side (or "end-to-end") encryption for all content tiddlers, settings, and user-installed plugins/themes stored in
+browser local storage and [[synchronized|Synchronization]] with the sync server.
 
-Plugins/themes you install, as well as the most basic settings (title, subtitle, chosen theme, chosen palette, favicon)
-do get saved unencrypted when using the "Save App Wiki" functionality.
+The sync server only serves the generic default app shell (`app.html` and `sw.js`) and never sees your plaintext tiddlers, titles, or installed plugins.
 
 The encryption accomplishes the following goals:
 
 * unless you use the "remember password" functionality, it prevents unauthorized local access (think giving your phone to a friend for a moment: if you don't leave the wiki open, they would not be able to read your secret notes without knowing your password);
 * it prevents snooping on the sync server side (be it the friend who hosts your server if you don't do it yourself, or the hosting provider).
 
-The tiddlers are encrypted with keys derived from a wiki password.
-This does mean that ''you must not lose your password'' if you want to keep having access to the tiddlers.
-
-You cannot directly change the password, but you can export tiddlers (unencrypted!) using the "export all → JSON" functionality in the "Tools" menu of the sidebar
-and import them into a new wiki that uses a different password.
+The tiddlers are encrypted with a random 256-bit Data Encryption Key (DEK) wrapped inside a v2 `keyEnvelope` protected by your master passphrase (Argon2id), optional Recovery Key, and optional WebAuthn PRF passkeys.
+You can rotate your master passphrase in ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Security & Lock'' without re-encrypting your wiki.
 
 Disclaimer: don't quite go and replace your password manager's notes section with TiddlyPWA yet!
 TiddlyPWA is very much beta software that hasn't been audited independently or anything.

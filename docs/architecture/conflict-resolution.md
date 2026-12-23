@@ -113,10 +113,10 @@ Open drafts are also checked against incoming remote updates so remote edits arr
 
 ## 6. Tombstone Pruning, Reset & Bundled Plugin Safety
 
-1. **90-Day Tombstone Pruning & `tombstoneReset`**:
-   - During daily maintenance (`server/scheduler.ts`), the server prunes deleted tombstones older than 90 days and advances the wiki's `tombstone_horizon`.
-   - If a long-offline client reconnects with `lastSync < tombstone_horizon`, the server responds with `tombstoneReset: true` and streams all live tiddlers from `mtime = 0`.
-   - The client reconciles any clean local tiddler missing from the server's live set by converting it into a local tombstone (while preserving any dirty local edits not yet synced).
+1. **90-Day Tombstone Pruning & Race-Free `resetRequired`**:
+   - During daily maintenance (`server/scheduler.ts`), the server prunes deleted tombstones older than 90 days and advances the wiki's `min_retained_seq`.
+   - If a long-offline client reconnects with `sinceSeq > 0 && sinceSeq < min_retained_seq`, `sync_pull` responds with `resetRequired: true`, `snapshotSeq`, and an atomic `liveThashes` snapshot.
+   - The client pulls pages up to `snapshotSeq` and reconciles deletions only against `liveThashes` for clean rows untouched since `snapshotSeq` (preserving any dirty local edits and preventing false tombstones from concurrent writes).
 2. **Bundled Plugin Tombstone Replay Guard**:
    - On startup (`initialRead()`), TiddlyPWA replays IndexedDB deletion tombstones against file-baked tiddlers (`tiddlersInFile`) so deleted default tiddlers stay deleted.
    - To prevent stale or accidental tombstones from breaking the wiki runtime, replay explicitly skips bundled runtime tiddlers: `$:/core`, any tiddler carrying `plugin-type` or `module-type`, and any `$:/...` tiddler with `type: application/javascript`. For eligible deleted file tiddlers, `$tw.syncer.tiddlerInfo[fileTitle]` is cleared before `this.wiki.deleteTiddler(fileTitle)`.

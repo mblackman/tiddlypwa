@@ -8,12 +8,12 @@ TiddlyPWA enforces an **end-to-end, zero-knowledge encryption architecture**. Th
 
 ### Assumed Adversaries
 
-| Threat Actor                                                                        | Capabilities                                                                   | TiddlyPWA Defenses                                                                                                                                                                             |
-| :---------------------------------------------------------------------------------- | :----------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Passive Server Snooper** (Hosting provider, network sniffer, cloud operator)      | Full read access to server SQLite database, filesystem, and transport streams. | **Complete Protection**: Content is AES-GCM-256 encrypted before transmission. Titles are keyed HMAC digests. Payloads are padded to prevent length leakage.                                   |
-| **Active Server Attacker**                                                          | Can modify SQLite rows, tamper with network packets, or forge timestamps.      | **Tamper Detection**: AES-GCM authenticated tags reject modified ciphertexts. Timestamps are cross-checked (`ETIMESYNC` < 60s). Authcodes prevent cross-wiki tampering.                        |
-| **Local Device Unauthorized User** (Friend inspecting device, lost unlocked laptop) | Physical access to browser window when closed.                                 | **Protected by Default**: Unless "Remember Password" or WebAuthn biometrics is explicitly enabled, encryption keys reside purely in volatile JS memory and are destroyed when the tab closes.  |
-| **Malicious App Host (Active Server Update)**                                       | Attacker replaces `app.html` on the server with malicious JavaScript.          | **Architectural Isolation**: Custom app uploads are disabled by default (`ALLOW_CUSTOM_APP_UPLOAD=false`). Users can also host `app.html` independently while pointing sync to another server. |
+| Threat Actor                                                                        | Capabilities                                                                   | TiddlyPWA Defenses                                                                                                                                                                                                           |
+| :---------------------------------------------------------------------------------- | :----------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Passive Server Snooper** (Hosting provider, network sniffer, cloud operator)      | Full read access to server SQLite database, filesystem, and transport streams. | **Complete Protection**: Content is AES-GCM-256 encrypted before transmission. Titles are keyed HMAC digests. Payloads are padded to prevent length leakage.                                                                 |
+| **Active Server Attacker**                                                          | Can modify SQLite rows, tamper with network packets, or forge timestamps.      | **Tamper Detection**: AES-GCM authenticated tags reject modified ciphertexts. Monotonic `server_seq` + `baseSeq` OCC detects concurrent/stale writes without clock-skew sensitivity. Authcodes prevent cross-wiki tampering. |
+| **Local Device Unauthorized User** (Friend inspecting device, lost unlocked laptop) | Physical access to browser window when closed.                                 | **Protected by Default**: Unless "Remember Password" or WebAuthn biometrics is explicitly enabled, encryption keys reside purely in volatile JS memory and are destroyed when the tab closes.                                |
+| **Malicious App Host (Active Server Update)**                                       | Attacker replaces `app.html` on the server with malicious JavaScript.          | **Architectural Isolation**: Custom app/plugin uploads to the server are retired (`400 EPROTO`). Users can also host `app.html` independently while pointing sync to another server.                                         |
 
 ---
 
@@ -248,9 +248,9 @@ To prevent pairing secrets from leaking into browser history, DOM state, or Tidd
 
 ---
 
-## 7. Data Packing, Compression & Padding (`encoding.js`)
+## 7. Data Packing, Compression & Padding (`encoding.ts`)
 
-Before AES-GCM encryption, plaintext payloads undergo serialization, optional compression, and block padding in [`plugins/tiddlypwa/encoding.js`](../../plugins/tiddlypwa/encoding.js):
+Before AES-GCM encryption, plaintext payloads undergo serialization, optional compression, and block padding in [`src/client/shared/encoding.ts`](../../src/client/shared/encoding.ts):
 
 ### Binary Framing Structure
 

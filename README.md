@@ -55,7 +55,7 @@ ADMIN_PASSWORD_SALT=...
 
 ### 2. Configure and Run via Docker Compose
 
-A hardened [docker-compose.yml](docker-compose.yml) is included with commented references for every optional server environment variable (`PORT`, `HOST`, `SOCKET`, `BASE_PATH`, `VAPID_SUBJECT`, `CORS_ORIGIN`, `TRUST_PROXY`, `ALLOW_CUSTOM_APP_UPLOAD`, `MAX_BODY_BYTES`, `MAX_SSE_PER_WIKI`, `MAX_SSE_TOTAL`, `SCHEDULER_INTERVAL_MS`).
+A hardened [docker-compose.yml](docker-compose.yml) is included with commented references for every optional server environment variable (`PORT`, `HOST`, `SOCKET`, `BASE_PATH`, `VAPID_SUBJECT`, `CORS_ORIGIN`, `TRUST_PROXY`, `MAX_BODY_BYTES`, `MAX_SSE_PER_WIKI`, `MAX_SSE_TOTAL`, `SCHEDULER_INTERVAL_MS`).
 
 Store your generated hash and salt in a `.env` file next to `docker-compose.yml`:
 

@@ -4,14 +4,12 @@ tags: [[TiddlyPWA Docs]]
 !! What to Do Next
 
 Opening the `/` home page of the hosted sync server will let you access the admin console with the admin password.
-There, you can create "wikis", i.e. storage slots that can store synchronized tiddlers ''and'' an app wiki, i.e. the TiddlyWiki HTML file with plugins and themes in it.
+There, you can create "wikis", i.e. encrypted storage slots served with the server's built-in TiddlyPWA app shell.
 
-Hosting the app wiki on the sync server is not obligatory, but ''highly recommended'' because it simplifies setup on multiple devices and allows easy plugin/theme installation.
+Once you have created a storage slot, you get a token that you can use for syncing tiddlers, and the wiki is ''immediately accessible'' using the link in the admin table:
 
-Once you have created a storage slot, you get a token that you can use for syncing tiddlers, and the wiki is ''immediately accessible'' using the default app link in the admin table!
-
-* if you want to use the default app build, simply click the link in the admin table to open and set up your wiki;
-* if you want to upload a custom app wiki build or restore an existing one, you can use [[UploadApp]];
-* if you customize the wiki later (by installing plugins or themes), click the {{$:/core/images/save-button}} save button inside it, select the "{{$:/plugins/mblackman/tiddlypwa/save-dialog-app!!caption}}" tab, and click "upload the app wiki to sync servers". You can also reset back to the default build at any time using the "Reset App" button in the admin console.
+* Click the wiki link in the admin table to open and initialize your encrypted wiki with a master passphrase.
+* Drag and drop any plugins, themes, or languages directly into your running wiki; they are stored encrypted in browser storage and synced end-to-end across your devices automatically (see [[UpdateInPlace]]).
+* To add another device, open ''$:/ControlPanel'' -> ''Storage and Sync'' -> ''Devices'' and scan or copy the single-use pairing link.
 
 Enjoy!

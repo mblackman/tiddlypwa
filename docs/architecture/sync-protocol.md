@@ -1,6 +1,6 @@
 # Synchronization Protocol & Real-Time Engine
 
-TiddlyPWA uses an incremental, delta-based synchronization protocol over HTTP with Optimistic Concurrency Control (OCC), keyset-paginated JSON streaming, and real-time push notifications delivered via Server-Sent Events (SSE).
+TiddlyPWA uses Sync v2, an incremental, sequence-based synchronization protocol over HTTP with Optimistic Concurrency Control (`baseSeq`), bounded chunked pushes, resumable paged pulls (`server_seq`), and real-time push notifications delivered via Server-Sent Events (SSE).
 
 ---
 
@@ -8,27 +8,27 @@ TiddlyPWA uses an incremental, delta-based synchronization protocol over HTTP wi
 
 JSON-RPC API interactions flow through `/tid.dly` (or `/:halftoken/tid.dly`), while real-time Server-Sent Events (SSE) notifications stream over `/api/events` (prefixed by `BASE_PATH` when configured):
 
-| Route                   | Method                   | Purpose                                                                                                                                                                                                                           | Authentication                                                                                            |
-| :---------------------- | :----------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync`, `verify_auth`, `get_key_envelope`, `update_key_envelope`, `monitor_ticket`, `uploadapp`, `list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode`, or Admin Argon2 `atoken` (optional `X-Client-Id` header for echo tagging)        |
-| `/api/events`           | `GET`, `OPTIONS`         | Real-time Server-Sent Events (SSE) zero-knowledge push stream                                                                                                                                                                     | HTTP headers only: `X-TiddlyPWA-Token` or `X-TiddlyPWA-Halftoken` + `X-TiddlyPWA-Authcode`, `X-Client-Id` |
-| `/tid.dly?op=monitor`   | `GET`                    | Legacy compatibility SSE notification stream                                                                                                                                                                                      | Single-use `ticket`, `halftoken` + `authcode`, or `token`                                                 |
-| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves compiled wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                                                                   | Public / Token-prefix scoped                                                                              |
-| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                                                                     | Unauthenticated                                                                                           |
-| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                                                               | Admin password (submitted via `POST /tid.dly`)                                                            |
+| Route                   | Method                   | Purpose                                                                                                                                                                                                                                                                          | Authentication                                                                                            |
+| :---------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `/tid.dly`              | `POST`                   | JSON-RPC dispatcher (`sync_push`, `sync_pull`, `get_tiddlers`, `verify_auth`, `get_key_envelope`, `update_key_envelope`, `device_*`, `create_pairing_ticket`, `share_*`, `list`, `create`, `delete`, `reauth`, `admin_pairing_ticket`, `push_*`, `sync_schedules`, `*_watchers`) | Wiki token + `authcode` + Device headers, or Admin Argon2 `atoken` (optional `X-Client-Id` echo tag)      |
+| `/api/events`           | `GET`, `OPTIONS`         | Real-time Server-Sent Events (SSE) zero-knowledge push stream                                                                                                                                                                                                                    | HTTP headers only: `X-TiddlyPWA-Token` or `X-TiddlyPWA-Halftoken` + `X-TiddlyPWA-Authcode`, `X-Client-Id` |
+| `/:halftoken/:filename` | `GET`, `HEAD`, `OPTIONS` | Serves pre-compressed wiki HTML bundles (`app.html`), service workers (`sw.js`), and `bootstrap.json`                                                                                                                                                                            | Public / Token-prefix scoped                                                                              |
+| `/s/:shareId`           | `GET`                    | Standalone encrypted read-only share viewer HTML                                                                                                                                                                                                                                 | Fragment key `#k=...` (never sent to server)                                                              |
+| `/healthz`              | `GET`, `HEAD`            | Database liveness probe returning `{ "ok": true }` (HTTP 200) or `{ "ok": false }` (HTTP 503)                                                                                                                                                                                    | Unauthenticated                                                                                           |
+| `/`                     | `GET`, `HEAD`            | Self-hosted Web Admin Control Panel                                                                                                                                                                                                                                              | Admin password (submitted via `POST /tid.dly`)                                                            |
 
 ---
 
 ## 2. Complete Sync Transaction Sequence
 
-The following sequence illustrates a client updating tiddlers, transmitting deltas, receiving keyset-streamed remote updates, pushing a zero-knowledge SSE wake-up to peer devices, and propagating updates to sibling tabs via `BroadcastChannel`:
+The following sequence illustrates a client updating tiddlers, pushing bounded batches via `sync_push`, receiving paged updates via `sync_pull`, pushing a zero-knowledge SSE wake-up to peer devices, and propagating updates to sibling tabs via `BroadcastChannel`:
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Alice as Alice (Device A)
     participant AdaptorA as PWAStorage (Device A)
-    participant Server as Sync Server (app.ts)
+    participant Server as Sync Server (routes/sync.ts)
     participant DB as SQLiteDatastore (node:sqlite)
     participant SSE as SseBroker (/api/events)
     participant LeaderB as PWAStorage (Device B Leader)
@@ -36,37 +36,33 @@ sequenceDiagram
     actor Bob as Bob (Device B)
 
     Alice->>AdaptorA: Edits Tiddler "ProjectNotes"
-    AdaptorA->>AdaptorA: AES-GCM Encrypt & Write to IndexedDB
+    AdaptorA->>AdaptorA: AES-GCM Encrypt & Write to IDB (dirty = 1)
     Note over AdaptorA: Debounce backgroundSync (1000ms)
 
-    AdaptorA->>Server: POST /tid.dly (X-Client-Id: "clientA") { op: "sync", lastSync, clientChanges }
-    Server->>Server: Validate Clock Skew (abs(now - server_now) <= 60s)
-    Server->>Server: Constant-Time Verify authcode == wiki.authcode
+    AdaptorA->>Server: POST /tid.dly (X-Client-Id: "clientA") { op: "sync_push", changes }
+    Server->>Server: Constant-Time Verify authcode + Device Auth
 
     rect rgb(240, 248, 255)
         Note over Server,DB: BEGIN IMMEDIATE Atomic Transaction
-        Server->>DB: Record snapshotMaxMtime & tombstoneHorizon
-        Server->>DB: OCC Upsert clientChanges (WHERE mtime <= baseMtime)
-        Server->>DB: Collect conflicts, successes, preWriteRows & pendingPatches
+        Server->>DB: OCC Upsert changes (WHERE server_seq <= baseSeq)
+        Server->>DB: Increment wikis.next_seq & assign server_seq
+        Server->>DB: Collect committed[] & conflicts[]
     end
 
-    loop Keyset Streaming (PAGE_SIZE = 16, mtime <= snapshotMaxMtime)
-        Server->>DB: tiddlersChangedPage(token, cursorMtime, cursorThash, snapshotMaxMtime, 16)
-        DB-->>Server: Return page ordered by (mtime ASC, thash ASC)
-        Server-->>AdaptorA: Stream JSON chunk
-    end
-
-    Server-->>AdaptorA: Close Stream + x-server-time header (conflicts, successes, pendingPatches)
+    Server-->>AdaptorA: HTTP 200 { committed, conflicts, headSeq }
     Server->>SSE: sseBroker.notify(wikiToken, "clientA")
     SSE-->>LeaderB: event: sync / data: {"rev":N,"origin":"clientA"}
 
-    AdaptorA->>AdaptorA: Evaluate Conflicts & Update IDB
+    AdaptorA->>AdaptorA: Clear dirty = 0, advance syncedSeq, resolve conflicts
     AdaptorA->>Alice: Display Save Success
 
     Note over LeaderB: Ignore if origin === clientId; coalesce rapid ticks (250ms)
-    LeaderB->>Server: POST /tid.dly (X-Client-Id: "clientB") { op: "sync", lastSync, clientChanges: [] }
-    Server-->>LeaderB: HTTP 200 Stream {"serverChanges": [ encrypted "ProjectNotes" ]}
-    LeaderB->>LeaderB: Decrypt & Update IDB + Wiki Runtime
+    loop Resumable Paged Pull (until !hasMore)
+        LeaderB->>Server: POST /tid.dly (X-Client-Id: "clientB") { op: "sync_pull", sinceSeq }
+        Server->>DB: tiddlersChangedSinceSeq(token, sinceSeq, headSeq, limit)
+        Server-->>LeaderB: HTTP 200 { changes, nextSeq, hasMore, headSeq }
+        LeaderB->>LeaderB: Decrypt & Commit IDB Page + Persist lastSeq = nextSeq
+    end
     LeaderB->>FollowerB: BroadcastChannel("tiddlypwa:<wikiId>") { type: "tiddlers-updated", titles: ["ProjectNotes"] }
     FollowerB->>FollowerB: Reload from local IndexedDB (no network fetch)
     LeaderB->>Bob: Refresh Tiddler in View
@@ -82,83 +78,23 @@ Every POST request must supply:
 - Root discriminator: `tiddlypwa: 1`
 - Request body bounded by `MAX_BODY_BYTES` (default `64 MiB`; returns `413 ETOOLARGE` if exceeded).
 
-### 3.1 `op: "sync"` (Delta Synchronization)
+### 3.1 Sync v2 Protocol (`op: "sync_push"`, `op: "sync_pull"`, `op: "get_tiddlers"`)
 
-#### Request Payload Schema
+Sync v2 replaces legacy clock-skew-sensitive `op: "sync"` (retired with `400 EPROTO`) with three bounded, resumable JSON-RPC endpoints backed by monotonic per-wiki `server_seq` integers in SQLite v10:
 
-```typescript
-interface SyncRequest {
-	tiddlypwa: 1;
-	op: 'sync';
-	token: string; // 32-byte URL-safe Base64 wiki token
-	browserToken: string; // Ephemeral 12-byte CSPRNG string for echo suppression
-	authcode: string; // HMAC-SHA-256(token, mackey) encoded in Base64
-	salt?: string; // Client salt (stored atomically on first sync)
-	now: string; // ISO 8601 client timestamp (clock check)
-	lastSync: string; // ISO 8601 timestamp of last successful sync
-	ackPatches?: string[]; // Optional list (<= 500) of watcher patch IDs applied by client
-	clientChanges: Array<{
-		thash: string; // Base64 keyed HMAC title hash (1..64 decoded bytes, unique per batch)
-		iv?: string | null; // Base64 96-bit AES-GCM nonce for metadata
-		ct?: string | null; // Base64 AES-GCM ciphertext of metadata
-		sbiv?: string | null; // Base64 96-bit AES-GCM nonce for separate body
-		sbct?: string | null; // Base64 AES-GCM ciphertext of separate body
-		mtime: string; // ISO 8601 modification timestamp
-		baseMtime?: string | null; // Server mtime this edit was branched from (null = new tiddler)
-		deleted?: boolean; // True if tiddler was deleted
-	}>;
-}
-```
+1. **`op: "sync_push"`** (Chunked Outbound Push):
+   - Client slices dirty tiddlers from IndexedDB `by_dirty` index into sequential batches bounded by `<= 250` items and `<= 8 MiB` decoded payload (`src/client/sync/sync-engine.ts`).
+   - Each item carries `baseSeq` (`null` for newly created tiddlers, or the last synced `server_seq` integer) for clock-independent OCC inside `BEGIN IMMEDIATE`.
+   - Returns `{ committed: [{ thash, mtime, serverSeq }], conflicts: [{ thash, serverRow }], headSeq }`. Committed items immediately clear `dirty = 0` and advance `syncedSeq` in IDB.
+2. **`op: "sync_pull"`** (Bounded Paged Inbound Pull):
+   - Client sends `{ sinceSeq, limit (default 200), maxBytes (default 8 MiB), includeBlobs }`.
+   - Returns `{ appEtag, headSeq, nextSeq, hasMore, resetRequired, snapshotSeq?, liveThashes?, changes[], pendingPatches?, keyEnvelope?, keyEnvelopeVersion? }`.
+   - Each page advances and persists `syncserver.lastSeq` immediately in IDB so interrupted pulls resume cleanly without re-downloading prior pages.
+   - If `sinceSeq > 0 && sinceSeq < wiki.min_retained_seq`, the server returns `resetRequired: true` with `snapshotSeq` and `liveThashes` so the client reconciles pruned tombstones without racing concurrent writes.
+3. **`op: "get_tiddlers"`** (Targeted Binary Hydration):
+   - Fetches up to `50` specific `thashes` with full encrypted `sbiv`/`sbct` binary bodies on demand (used when hydrating evicted blobs or conflict snapshots).
 
-#### Protocol Validations & Bounds
-
-1. **Clock Skew Check**:
-   $$\left|\text{Date}(\text{now}) - \text{Date}(\text{server\_time})\right| \le 60,000\text{ ms}$$
-   If exceeded, the server returns `{ error: "ETIMESYNC" }` with HTTP status `400`.
-2. **Authcode Integrity Check**:
-   If the wiki record already has an `authcode` registered, the incoming `authcode` must match using constant-time comparison (`SHA-256` + `timingSafeEqual`). Mismatch returns `{ error: "EAUTH" }` with HTTP status `401`. On first sync, `authcode` and `salt` are bound atomically inside the `BEGIN IMMEDIATE` transaction.
-3. **Batch Bounds**:
-   - Maximum `5,000` items in `clientChanges` (`MAX_SYNC_CHANGES`), with duplicate `thash` entries rejected (`400 EPROTO`).
-   - Maximum `50 MiB` total decoded binary payload (`MAX_SYNC_DECODED_BYTES`; returns `413 ETOOLARGE`).
-4. **Session Filtering**:
-   Tiddlers matching `$:/StoryList` are omitted from `clientChanges` by the client, preventing multi-tab open story fighting.
-5. **Tombstone Horizon Reset**:
-   If `lastSync > 0` and `lastSync < wiki.tombstone_horizon` (meaning server tombstones older than 90 days have been pruned since this client last synced), the server sets `tombstoneReset: true` and streams from `mtime = 0` so the client can reconcile missing deletions cleanly.
-
-#### Keyset-Paginated Response Stream Format
-
-After committing the `BEGIN IMMEDIATE` write transaction, the server streams `serverChanges` in keyset-paginated batches of `16` rows (`tiddlersChangedPage`, ordered by `mtime ASC, thash ASC`, bounded by `snapshotMaxMtime`) using `streamsponse`. Keyset pagination avoids `OFFSET` scan degradation and prevents holding an entire wiki delta in RAM.
-
-The response includes `x-server-time` (ISO 8601, exposed via `Access-Control-Expose-Headers`) and streams:
-
-```json
-{
-	"appEtag": "\"W5v...-b\"",
-	"serverChanges": [
-		{
-			"thash": "dGVzdA==",
-			"iv": "...",
-			"ct": "...",
-			"sbiv": null,
-			"sbct": null,
-			"mtime": "2026-09-21T18:00:00.000Z",
-			"deleted": false
-		}
-	],
-	"tombstoneReset": false,
-	"conflicts": ["..."],
-	"successes": [{ "thash": "...", "mtime": "2026-09-21T18:00:01.000Z" }],
-	"pendingPatches": [{ "patchId": "...", "watcherId": "...", "patch": {}, "createdAt": 1760000000000 }],
-	"keyEnvelope": {
-		"version": 2,
-		"kdf": { "alg": "argon2id", "m": 131072, "t": 2, "p": 1 },
-		"passphraseSlot": { "...": "..." }
-	},
-	"keyEnvelopeVersion": 1
-}
-```
-
-(Optional trailer keys `tombstoneReset`, `conflicts`, `successes`, `pendingPatches`, and `keyEnvelope`/`keyEnvelopeVersion` are emitted only when non-empty/present.)
+_(Legacy `op: "sync"`, `op: "uploadplugins"`, `op: "uploadapp"`, `op: "monitor_ticket"`, and `GET /tid.dly?op=monitor` have been retired and return `400 EPROTO` or `410 Gone`.)_
 
 ---
 
@@ -175,65 +111,13 @@ The response includes `x-server-time` (ISO 8601, exposed via `Access-Control-Exp
 
 ---
 
-### 3.3 `op: "uploadplugins"` (Server-Side Plugin Composition)
+### 3.3 Retired Legacy App & Plugin Upload Endpoints (`uploadplugins` / `uploadapp`)
 
-Enabled by default (`ALLOW_PLUGIN_UPLOAD=true`; set `ALLOW_PLUGIN_UPLOAD=false` to lock down with `403 { "error": "EFORBIDDEN" }`). Allows an authenticated wiki device to upload user-installed TiddlyWiki plugins, themes, languages, JS modules, or parser rules without replacing the entire `app.html` / `sw.js` bundle:
-
-```typescript
-interface UploadPluginsRequest {
-	tiddlypwa: 1;
-	op: 'uploadplugins';
-	token: string;
-	authcode: string;
-	browserToken?: string;
-	plugins: Array<Record<string, string>>;
-}
-```
-
-- **Validation & Protection**: Requires valid `authcode` and active device credentials (`X-TiddlyPWA-Device-Id` / `X-TiddlyPWA-Device-Secret`). Rejects protected core/built-in titles (`$:/core`, `$:/plugins/mblackman/*`, `$:/plugins/valpackett/*`, `$:/library/sjcl.js`), drafts, `$:/temp/*`, malformed JSON plugins, >100 items, >10 MiB per plugin, or >25 MiB total. Unmodified stock tiddlers matching `server/default_app/app.html` are deduplicated so they keep receiving server updates.
-- **Storage & Composition**: Compresses canonical plugin JSON with Brotli in `wiki_plugins`, clears any legacy `wikifiles` override for the wiki, and dynamically injects the stored plugins into the latest `server/default_app/app.html` (cached in an in-memory LRU cache keyed by `(defaultAppEtag, pluginsSha1)`).
-- **Response**:
-  ```json
-  { "urlprefix": "a1b2c3d4e5f6g7h8i9j0k/", "etag": "\"...-b\"", "pluginCount": 1 }
-  ```
+Server-side `op: "uploadplugins"` and `op: "uploadapp"` have been retired (`400 EPROTO`). User plugins are stored encrypted client-side in `tiddlypwa-plugins:<scope>` and loaded at pre-boot by `src/client/entries/preboot.ts`, while `app.html` and `sw.js` are served from the pre-compressed `server/default_app/` bundle.
 
 ---
 
-### 3.4 `op: "uploadapp"` (Custom App HTML & Service Worker Upload)
-
-> [!IMPORTANT]
-> **Locked Down by Default**: `op: "uploadapp"` returns HTTP `403 { "error": "EFORBIDDEN" }` unless the server is started with `ALLOW_CUSTOM_APP_UPLOAD=true`. Most deployments should rely on the server's pre-compressed default build (`server/default_app/`).
-
-When explicitly enabled, allows a running wiki to upload an updated `app.html` and/or `sw.js`:
-
-```typescript
-interface UploadAppRequest {
-	tiddlypwa: 1;
-	op: 'uploadapp';
-	token: string;
-	authcode: string;
-	browserToken: string;
-	files: {
-		'app.html'?: { body: string; ctype: string };
-		'sw.js'?: { body: string; ctype: string };
-	};
-}
-```
-
-- **Allowlist & Size Limits**: Only `app.html` and `sw.js` are accepted (`ALLOWED_APP_FILENAMES`, server enforces canonical `Content-Type`). Each file is capped at `25 MiB` and total upload at `50 MiB`.
-- **Compression & Deduplication**:
-  - Computes the SHA-1 digest of each file body as its ETag.
-  - Compresses new files asynchronously using native `node:zlib` `brotliCompress` (quality `8`) and stores them in the deduplicated `files` table.
-  - Associates each file with the wiki in `wikifiles`.
-- **Response**:
-  ```json
-  { "urlprefix": "a1b2c3d4e5f6g7h8i9j0k/" }
-  ```
-  Returns the 21-character prefix (half the token length) where the application is accessible.
-
----
-
-### 3.5 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `resetapp`, `resetallapps`)
+### 3.4 Administrative Endpoints (`list`, `create`, `delete`, `reauth`, `admin_pairing_ticket`)
 
 Administrative operations require `atoken`, which is verified inside a zero-permission Deno Worker (`server/argon_worker.ts`) against `ADMIN_PASSWORD_HASH` and `ADMIN_PASSWORD_SALT`.
 
@@ -252,9 +136,9 @@ POST /tid.dly
 // List all hosted wikis (omits raw authcode; exposes hasAuthcode boolean)
 POST /tid.dly
 { "tiddlypwa": 1, "op": "list", "atoken": "..." }
-// Response: HTTP 200 { "wikis": [ { "token": "...", "hasAuthcode": true, "note": "...", "salt": "...", "tidsize": 1048576, "appsize": 2097152 } ] }
+// Response: HTTP 200 { "wikis": [ { "token": "...", "hasAuthcode": true, "note": "...", "salt": "...", "tidsize": 1048576 } ] }
 
-// Delete a wiki and cascade-delete all encrypted rows, subscriptions, watchers, and schedules
+// Delete a wiki and cascade-delete all encrypted rows, devices, shares, subscriptions, watchers, and schedules
 POST /tid.dly
 { "tiddlypwa": 1, "op": "delete", "atoken": "...", "token": "..." }
 
@@ -262,11 +146,9 @@ POST /tid.dly
 POST /tid.dly
 { "tiddlypwa": 1, "op": "reauth", "atoken": "...", "token": "..." }
 
-// Dissociate custom app files for one wiki (or all wikis) so they fall back to server/default_app/
+// Mint a single-use break-glass pairing ticket for enrolling a new device
 POST /tid.dly
-{ "tiddlypwa": 1, "op": "resetapp", "atoken": "...", "token": "..." }
-POST /tid.dly
-{ "tiddlypwa": 1, "op": "resetallapps", "atoken": "..." }
+{ "tiddlypwa": 1, "op": "admin_pairing_ticket", "atoken": "...", "token": "..." }
 ```
 
 ### 3.5 Push Notification & Watcher Endpoints
@@ -306,7 +188,7 @@ Clients initiate a persistent SSE stream via `GET <basePath>/api/events` (with `
    event: connected
    data: {"rev":42}
    ```
-2. **On Committed Write** (`handleSync` when writes occur, `handleUploadApp`, or `handleUpdateKeyEnvelope`):
+2. **On Committed Write** (`handleSyncPush` when writes occur, or `handleUpdateKeyEnvelope`):
    The server extracts `X-Client-Id` (falling back to `browserToken`) and calls `sseBroker.notify(wikiToken, origin)`, pushing:
    ```text
    event: sync
@@ -315,9 +197,6 @@ Clients initiate a persistent SSE stream via `GET <basePath>/api/events` (with `
 3. **Keepalive Heartbeats**: Every 25 seconds, the broker writes `: keepalive\n\n` SSE comments to keep idle connections alive through reverse proxies and NAT gateways.
 4. **Connection Caps**: Enforced per wiki (`MAX_SSE_PER_WIKI`, default `16`) and globally (`MAX_SSE_TOTAL`, default `512`). Exceeding either cap returns HTTP `429 { "error": "ERATELIMIT" }` with `Retry-After: 5`.
 5. **Cleanup & Graceful Shutdown**: Client disconnects (`req.signal` abort or stream `cancel()`) immediately remove the subscriber and clear its heartbeat timer. On `SIGTERM`/`SIGINT`, `app.shutdown()` invokes `sseBroker.closeAll()` to immediately close all active streams and clear all timers so the server drains cleanly.
-
-> [!NOTE]
-> The legacy `GET /tid.dly?op=monitor` endpoint remains available for backwards compatibility with older clients, but modern clients connect exclusively to `GET /api/events`.
 
 ---
 
@@ -328,7 +207,7 @@ Running multiple tabs of the same wiki concurrently presents two primary hazards
 1. **Network Thundering Herd**: Multiple tabs simultaneously hitting `/tid.dly` to sync identical changes.
 2. **Duplicate Real-Time Streams**: Multiple tabs maintaining redundant SSE connections.
 
-TiddlyPWA coordinates tabs using `TabCoordinator` and `SseClient` in [`plugins/tiddlypwa/tab_coord.js`](../../plugins/tiddlypwa/tab_coord.js), wired into [`plugins/tiddlypwa/main.js`](../../plugins/tiddlypwa/main.js).
+TiddlyPWA coordinates tabs using `TabCoordinator` and `SseClient` in [`src/client/sync/tab-coord.ts`](../../src/client/sync/tab-coord.ts), bundled into [`src/client/entries/main.ts`](../../src/client/entries/main.ts).
 
 ### 5.1 Web Locks API (`navigator.locks`)
 

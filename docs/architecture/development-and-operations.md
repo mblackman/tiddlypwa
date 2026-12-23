@@ -135,14 +135,22 @@ TiddlyPWA builds standalone HTML bundles via TiddlyWiki CLI as configured in [`t
 ### Build Commands & Outputs
 
 ```shell
-# 1. Build standalone HTML, SW, bootstrap.json, and plugin JSON exports into output/
+# 1. Compile strict TypeScript client modules (src/client/ -> output/plugins/tiddlypwa/) via esbuild
+deno task build:client
+
+# 2. Build standalone HTML, SW, bootstrap.json, and plugin JSON exports into output/
 deno task build
 
-# 2. Brotli-compress output/app/{app.html,sw.js} using native node:zlib into server/default_app/
+# 3. Brotli-compress output/app/{app.html,sw.js} using native node:zlib into server/default_app/
 deno task build:default-app
 
-# Or run both in sequence:
+# Or run all build stages in sequence:
 deno task build:all
+
+# Typecheck & test verification gates:
+deno task check && deno task check:client && deno task check:e2e
+deno task test
+deno task test:e2e:smoke   # Cross-browser Chromium + Firefox @smoke E2E suite
 ```
 
 Key outputs:
@@ -183,25 +191,23 @@ The container entrypoint multiplexes commands:
 
 ### 4.1 Environment Configuration Reference (`server/run.ts`)
 
-| Environment Variable      | CLI Flag Equivalent   | Default Value                                | Description                                                                                      |
-| :------------------------ | :-------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------- |
-| `ADMIN_PASSWORD_HASH`     | `--adminpwhash`       | _(Required)_                                 | Base64URL Argon2 admin password hash (32 or 64 decoded bytes)                                    |
-| `ADMIN_PASSWORD_SALT`     | `--adminpwsalt`       | _(Required)_                                 | Base64URL Argon2 admin salt (>= 16 decoded bytes)                                                |
-| `DB_PATH`                 | `--db`                | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Filesystem path to the `node:sqlite` WAL database                                                |
-| `HOST`                    | `--host`              | `0.0.0.0`                                    | Network interface to bind to                                                                     |
-| `PORT`                    | `--port`              | `8000`                                       | TCP port to listen on                                                                            |
-| `SOCKET`                  | `--socket`            | _(None)_                                     | Filesystem path for Unix Domain Socket binding                                                   |
-| `BASE_PATH`               | `--basepath`          | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                          |
-| `VAPID_SUBJECT`           | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
-| `SCHEDULER_INTERVAL_MS`   | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
-| `ALLOW_PLUGIN_UPLOAD`     | _(Env only)_          | `true`                                       | Set to `false` to disable `op: "uploadplugins"` (`403 EFORBIDDEN`)                               |
-| `ALLOW_CUSTOM_APP_UPLOAD` | _(Env only)_          | `false`                                      | Set to `true` to enable `op: "uploadapp"`; disabled by default (`403 EFORBIDDEN`)                |
-| `TRUST_PROXY`             | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
-| `MAX_BODY_BYTES`          | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
-| `MAX_SSE_PER_WIKI`        | _(Env only)_          | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)      |
-| `MAX_SSE_TOTAL`           | _(Env only)_          | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)      |
-| `CORS_ORIGIN`             | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
-| _(CLI only)_              | `--dotenv`            | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                            |
+| Environment Variable    | CLI Flag Equivalent   | Default Value                                | Description                                                                                      |
+| :---------------------- | :-------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------- |
+| `ADMIN_PASSWORD_HASH`   | `--adminpwhash`       | _(Required)_                                 | Base64URL Argon2 admin password hash (32 or 64 decoded bytes)                                    |
+| `ADMIN_PASSWORD_SALT`   | `--adminpwsalt`       | _(Required)_                                 | Base64URL Argon2 admin salt (>= 16 decoded bytes)                                                |
+| `DB_PATH`               | `--db`                | `.data/tiddly.db` (`/data/pwa.db` in Docker) | Filesystem path to the `node:sqlite` WAL database                                                |
+| `HOST`                  | `--host`              | `0.0.0.0`                                    | Network interface to bind to                                                                     |
+| `PORT`                  | `--port`              | `8000`                                       | TCP port to listen on                                                                            |
+| `SOCKET`                | `--socket`            | _(None)_                                     | Filesystem path for Unix Domain Socket binding                                                   |
+| `BASE_PATH`             | `--basepath`          | `""` (root)                                  | Path prefix when running behind a reverse proxy subpath                                          |
+| `VAPID_SUBJECT`         | `--vapidsubject`      | `mailto:noreply@example.com`                 | Contact `mailto:` or `https:` URI embedded in RFC 8292 VAPID JWTs                                |
+| `SCHEDULER_INTERVAL_MS` | `--schedulerinterval` | `30000`                                      | Interval (ms) for scheduled push dispatch, cron watcher ticks, and daily maintenance checks      |
+| `TRUST_PROXY`           | _(Env only)_          | `false`                                      | Set to `true` **only** behind a trusted reverse proxy so admin rate limiting reads proxy headers |
+| `MAX_BODY_BYTES`        | _(Env only)_          | `67108864` (64 MiB)                          | Maximum allowed JSON-RPC request body size in bytes                                              |
+| `MAX_SSE_PER_WIKI`      | _(Env only)_          | `16`                                         | Maximum concurrent `/api/events` SSE connections per wiki (excess returns `429 ERATELIMIT`)      |
+| `MAX_SSE_TOTAL`         | _(Env only)_          | `512`                                        | Maximum total concurrent `/api/events` SSE connections across the server (`429 ERATELIMIT`)      |
+| `CORS_ORIGIN`           | `--corsorigin`        | `*`                                          | `Access-Control-Allow-Origin` header value (sets `Vary: Origin` when not `*`)                    |
+| _(CLI only)_            | `--dotenv`            | `false`                                      | Load environment variables from a local `.env` file via `@std/dotenv`                            |
 
 ### 4.2 Graceful Shutdown & Maintenance
 
@@ -395,7 +401,7 @@ docker run --rm -v "$(pwd)/backups:/backups:ro" \
 
 #### Garbage Collection (`gc`)
 
-Prunes orphaned `files` rows (not referenced by `wikifiles`) and orphaned child rows whose `token` is no longer in `wikis`, while strictly preserving active tiddler tombstones required for multi-device delta sync.
+Prunes orphaned child rows (`tiddlers`, `push_subscriptions`, `watcher_modules`, `pending_watcher_patches`, `scheduled_notifications`, `wiki_devices`, `shared_tiddlers`) whose `token` is no longer in `wikis`, while strictly preserving active tiddler tombstones required for multi-device delta sync.
 
 ```shell
 # Preview what would be pruned (no writes performed)
@@ -505,15 +511,15 @@ TiddlyPWA v0.5.0 is fully backward-compatible with v0.4.x databases and v1 encry
    ```
    (For non-Docker deployments, run `deno run --allow-read --allow-write --allow-env server/run.ts backup --db .data/tiddly.db --out ./backups/pre-v0.5.0.db` followed by `verify`.)
 
-2. **Automatic SQLite Schema Migration (`v5 -> v6`)**:
-   On first startup, `SQLiteDatastore` automatically migrates `PRAGMA user_version` from `5` to `6` inside a transaction, adding nullable `wikis.key_envelope` and `wikis.key_envelope_version` (default `0`). Existing v1 wikis require no manual SQL steps and continue syncing without interruption.
+2. **Automatic SQLite Schema Migration (`v1 -> v10`)**:
+   On first startup, `SQLiteDatastore` automatically migrates `PRAGMA user_version` to `10` inside a transaction (adding `wikis.key_envelope`, `wiki_devices`, `shared_tiddlers`, `wikis.next_seq`, `wikis.min_retained_seq`, `tiddlers.server_seq`, `idx_tiddlers_token_seq`, and dropping retired `files`/`wikifiles`/`wiki_plugins` tables). Existing wikis require no manual SQL steps.
 
-3. **Custom App Wikis (Re-Upload or Reset to Default)**:
-   - Wikis that rely on the server's built-in `server/default_app/` receive the v0.5.0 client (3-way auto-merge, visual conflict diff, lazy binary hydration, SSE `/api/events`, v2 key wrapping, actionable push) automatically after the Service Worker revalidates.
-   - Wikis that previously uploaded a custom `app.html` / `sw.js` (`wikifiles` overrides) will keep serving their older bundle until you either revert them to the server default via the Admin UI (`resetapp` / `resetallapps`) or rebuild and re-upload a v0.5.0 bundle (requires `ALLOW_CUSTOM_APP_UPLOAD=true`).
+3. **Default App Shell & Encrypted Client Plugins**:
+   - All wikis serve the server's pre-compressed `server/default_app/` (`app.html` and `sw.js`), receiving client upgrades automatically once the Service Worker revalidates.
+   - User-installed plugins, themes, and modules remain encrypted in client IndexedDB (`tiddlypwa-plugins:<scope>`) and sync end-to-end across devices.
 
 4. **Reverse-Proxy SSE Timeouts & Buffering (`GET <basePath>/api/events`)**:
-   v0.5.0 clients connect to `GET <basePath>/api/events` for zero-knowledge real-time sync instead of `/tid.dly?op=monitor`. Update your reverse proxy (see [Section 5](#5-reverse-proxy-configuration-nginx-caddy--traefik)) so `/api/events`:
+   Clients connect exclusively to `GET <basePath>/api/events` for zero-knowledge real-time sync (legacy `/tid.dly?op=monitor` is retired). Update your reverse proxy (see [Section 5](#5-reverse-proxy-configuration-nginx-caddy--traefik)) so `/api/events`:
    - Disables response buffering and gzip/compression (`proxy_buffering off; proxy_cache off; gzip off;` in Nginx, `flush_interval -1` in Caddy, `responseForwarding.flushInterval: '-1'` in Traefik).
    - Allows long-lived connections (`proxy_read_timeout 86400s; proxy_send_timeout 86400s;` in Nginx) so idle streams stay open across 25-second keepalives.
    - Optionally tune `MAX_SSE_PER_WIKI` (default `16`) and `MAX_SSE_TOTAL` (default `512`) if hosting many concurrent devices.

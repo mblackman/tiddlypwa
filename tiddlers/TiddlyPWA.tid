@@ -27,10 +27,10 @@ with ''encrypted'' local persistent storage and efficient ''synchronization'' wi
 		<div class="tpwadoc-title">Host a Sync Server</div>
 		<div class="tpwadoc-subtitle">Set up a sync server on a free hosting platform in a couple of minutes</div>
 	</$link>
-	<$link overrideClass="tpwadoc-card tpwadoc-card-upload" to="UploadApp">
-		<div class="tpwadoc-icon">⬆️</div>
-		<div class="tpwadoc-title">Upload TiddlyPWA to Sync Server</div>
-		<div class="tpwadoc-subtitle">Initialize a wiki on the server with a fresh TiddlyPWA app install</div>
+	<$link overrideClass="tpwadoc-card tpwadoc-card-upload" to="UpdateInPlace">
+		<div class="tpwadoc-icon">🔄</div>
+		<div class="tpwadoc-title">Updating TiddlyPWA & Plugins</div>
+		<div class="tpwadoc-subtitle">Upgrade the server container and manage encrypted client-side plugins</div>
 	</$link>
 </div>
 

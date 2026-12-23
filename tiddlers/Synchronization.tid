@@ -1,60 +1,37 @@
 title: Synchronization
 tags: [[TiddlyPWA Docs]]
 
-TiddlyPWA uses IndexedDB to store [[encrypted|Encryption]] tiddlers in your web browser, and supports syncing them with a
-server you can easily [[self-host|ServerHosting]] for free. (Or with more than one server if you want extreme reliability.)
+TiddlyPWA uses IndexedDB (v2) to store [[encrypted|Encryption]] tiddlers in your web browser and synchronizes them with a primary
+server you can [[self-host|ServerHosting]].
 
-Real-time updates are used to trigger synchronization to happen when you have TiddlyPWA open on multiple devices
-and you make changes on one of them.
+Real-time Server-Sent Events (`GET /api/events`) trigger automatic synchronization whenever you have TiddlyPWA open on multiple devices or browser tabs and make changes on one of them.
 
-A sync server can also host the app wiki HTML, which is the suggested setup. While not the best in terms of security paranoia
-(see the [[Encryption]] article), it makes plugin/theme installation work seamlessly: the wiki just saves itself to the server
-with new plugins/themes included.
+The sync server serves the built-in app shell HTML (`app.html` and `sw.js`), while all user content, settings, and installed plugins/themes remain end-to-end encrypted in IndexedDB and synced as encrypted tiddlers.
 
 To sum up, this is the key to understanding TiddlyPWA:
 
-* there's always ''local storage in your browser'' and you're looking at tiddlers stored there
-** that storage is ''unique per URL'' (that's why the home page of the documentation offers a name field for having multiple wikis: we serve the same app from a URL that includes the name you pick)
-* the local storage can be ''synchronized'' with a server
-* the server can serve the wiki app too, which enables ''easy configuration'' for the synchronization as well as ''easy plugin/theme installation''
-* multiple of those local storages in multiple browsers can be synchronized together as long as they're all initialized to be "the same wiki", see below:
+* there is always ''local storage in your browser'' (`tiddlypwa:<scope>`), and you are looking at tiddlers stored there
+** that storage is ''unique per URL scope'', so multiple wikis on the same origin stay isolated
+* local storage synchronizes with a primary sync server using monotonic server sequence numbers
+* installed plugins and themes stay encrypted client-side and sync automatically across your devices
+* multiple browsers and devices stay in sync once paired with the same wiki token, salt, and passphrase (or synced WebAuthn passkey)
 
 !! What Even Is A Wiki
 
-As a sync server administrator, you get access to an admin interface with the ability to create and delete wikis on the server.
-When you create one, you will see that it is identified by a ''token''. A sync token is something in between
-a username and a password. It is a server-specific identifier for a particular wiki.
-A newly created "wiki" on the server is just a blank storage slot.
+As a sync server administrator, you get access to an admin interface to create and delete wiki storage slots on the server.
+Each wiki is identified by a ''token''. A newly created wiki on the server is a blank storage slot.
 
-When adding the server's URL and the particular sync token to a running TiddlyPWA wiki for the first time, the first sync will happen,
-associating that storage slot "with that particular wiki", which really means the following things getting stored:
+When you open and initialize a wiki for the first time, the client binds:
 
-* the "salt" value, which is a large random number used to strengthen the password security
-* the "authcode" value, which is like a digital signature used for checking that the client-side password matches (to prevent accidental mix-ups between wikis)
+* the ''salt'' and v2 ''keyEnvelope'' (enabling zero-re-encryption passphrase rotation, recovery keys, and synced WebAuthn PRF passkeys)
+* the ''authcode'' (an HMAC of the sync token used to verify the encryption key matches without revealing the key)
+* per-device credentials (additional devices enroll via short-lived single-use pairing tickets)
 
-The "salt" is, in a way, the real "identity" of a wiki.
+!! What's In a Sync (Sync v2)
 
-When loading TiddlyPWA from the sync server, the "salt" will be passed to the browser, so that the user experience is smooth: all you need to know
-is the token and the password, just enter them correctly and that local wiki is initialized correctly and the first sync pulls down
-all the tiddlers from the server and they are readable because the encryption key matches.
+Sync v2 uses monotonic per-wiki server sequence numbers (`server_seq`) rather than wall-clock timestamps, eliminating clock-skew failures:
 
-When *not* loading TiddlyPWA from the sync server, i.e. opening the same wiki in a second device/browser using TiddlyPWA hosted outside of the sync server,
-you must copy the salt value from the first device/browser (or the sync admin interface) and paste it when ''initializing'' the local wiki (and, of course,
-use the exact same password too) — otherwise the server will refuse the sync because the encryption key would not match.
-
-!! What's In a Sync
-
-The sync protocol uses wall clock time for determining the order of updates.
-To prevent problems, the server does check that your on-device time isn't too far away from the server's time.
-
-A sync happens in one request:
-
-* the client sends all tiddlers that have changed ''since the time of the last sync with the server''
-* the server replies with all tiddlers that have changed since that same time (as sent by the client)
-* the server applies the client changes, ''without'' checking that they're actually newer than the timestamp (there is a special emergency button on the client that would intentionally send everything)
-* the client applies the server changes, checking for each tiddler that it's actually newer than what the client already has (''for now'' in case a tidder has changed both on the server and the client, the newest version wins and the older one is thrown away; there are plans to add interactive conflict resolution)
-* the server notifies connected clients (except for the one requesting the sync) with a real-time update
-
-Currently, the request and response are not streaming and have to be transferred entirely to be processed.
-If you try to abuse the sync mechanism by building a photo gallery out of image tiddlers, you're probably gonna have a bad time.
-Please be reasonable with it :)
+* ''Chunked push (`sync_push`)'': dirty local tiddlers are sent in bounded batches (up to 250 items and 8 MiB per request) with optimistic concurrency control (`baseSeq`).
+* ''3-way conflict resolution'': if a tiddler changed concurrently on another device, the server returns the canonical row and the client automatically runs a 3-way merge (or creates a conflict tiddler for interactive review if edits overlap).
+* ''Paged pull (`sync_pull`)'': remote changes since the last `server_seq` cursor are fetched in resumable pages; large binary attachments are stored in a separate IndexedDB `blobs` store and hydrated lazily via `get_tiddlers`.
+* ''Real-time fanout'': after committing a push, the server notifies other connected devices over SSE (`GET /api/events`).
