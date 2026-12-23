@@ -15,12 +15,13 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	EAUTH: 'Wrong password, salt, and/or sync token',
 	EPROTO: 'Protocol incompatibility',
 	EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
-	EDEVICEUNREGISTERED: 'This device is not registered on the sync server (EDEVICEUNREGISTERED)',
+	EDEVICEUNREGISTERED: 'This browser needs approval from a signed-in device before it can sync (EDEVICEUNREGISTERED)',
 	ESTEPUPREQUIRED: 'Vault step-up verification is required for this action (ESTEPUPREQUIRED)',
 	ETIMESYNC: 'Device clock is out of sync with the server (ETIMESYNC)',
 	EREPLAY: 'Request replay detected (EREPLAY)',
 	EUPGRADEREQUIRED: 'App update required to sync with this server (EUPGRADEREQUIRED)',
-	EPAIRINGREQUIRED: 'A pairing ticket is required to register a new device on this wiki (EPAIRINGREQUIRED)',
+	EPAIRINGREQUIRED:
+		'This browser must be paired from a signed-in device or an Admin Pair Link before syncing (EPAIRINGREQUIRED)',
 	EFORBIDDEN: 'Operation forbidden on this server (EFORBIDDEN)',
 	ETOOLARGE: 'Upload rejected: payload exceeds the server size limit (ETOOLARGE)',
 };
@@ -41,8 +42,12 @@ export const TRASH_DAY_MS = 24 * 60 * 60 * 1000;
 export const PRESERVE_DRAFTS_SESSION_KEY = 'tiddlypwa:preserve-drafts';
 export const LOCKED_REASON_SESSION_KEY = 'tiddlypwa:locked-reason';
 export const MANUAL_LOCK_SESSION_KEY = 'tiddlypwa:manual-lock-required';
+export const DEVICE_REVOKED_STORAGE_KEY = 'tiddlypwa:device-revoked';
 export function getManualLockStorageKey(scopePath: string): string {
 	return `${MANUAL_LOCK_SESSION_KEY}:${scopePath || '/'}`;
+}
+export function getDeviceRevokedStorageKey(scopePath: string): string {
+	return `${DEVICE_REVOKED_STORAGE_KEY}:${scopePath || '/'}`;
 }
 export const KEEPALIVE_MAX_BYTES = 60 * 1024;
 export const WAKE_LOCK_BULK_SYNC_THRESHOLD = 20;
@@ -319,6 +324,9 @@ export interface BootstrapModalLike {
 	setTrustDeviceVisible?(visible: boolean): void;
 	isTrustDeviceChecked?(): boolean;
 	enablePairWithExistingDevice?(onClick: () => void): void;
+	showPairingPanel?(opts: Record<string, unknown>): void;
+	hidePairingPanel?(opts?: { showForm?: boolean }): void;
+	updateTokenValue?(value: string, locked?: boolean): void;
 	addTokenInput(
 		onChange: (evt: { target: { value: string } }) => void,
 		initial?: string | null,
@@ -650,7 +658,16 @@ export interface PwaStorageHost {
 	probeBiometricCapabilities(): Promise<'yes' | 'unknown' | 'no'>;
 	stripExpiredLocalTrashPayloads(): Promise<number>;
 	stageWebClipFromHashParam(rawValue: string, compressed: boolean): Promise<boolean>;
-	verifyAuthWithServer(url: string, token: string): Promise<{ ok: boolean; reason?: string; error?: unknown }>;
+	verifyAuthWithServer(
+		url: string,
+		token: string,
+	): Promise<{
+		ok: boolean;
+		reason?: string;
+		error?: unknown;
+		deviceRegistered?: boolean;
+		pairingRequired?: boolean;
+	}>;
 	unlockWithBiometrics(sessionRecord: BiometricSessionRecord): Promise<boolean>;
 	unlockWithSyncedPrfSlots(prfSlots: PrfKeySlot[]): Promise<boolean>;
 	missingFeaturesWarning(): [boolean, string];

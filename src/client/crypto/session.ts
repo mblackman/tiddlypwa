@@ -414,45 +414,49 @@ function promptStepUpForBasebits(
 		let settled = false;
 		let pendingGestureDek: Uint8Array<ArrayBuffer> | null = null;
 
-		const backdrop = document.createElement('div');
-		backdrop.className = 'tiddlypwa-modal-backdrop';
-		backdrop.setAttribute('data-testid', 'stepup-modal');
-		backdrop.style.cssText =
-			'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.55);display:flex;align-items:center;justify-content:center;padding:1rem;';
-
-		const dialog = document.createElement('div');
-		dialog.className = 'tiddlypwa-modal';
-		dialog.setAttribute('role', 'dialog');
-		dialog.setAttribute('aria-modal', 'true');
-		dialog.style.cssText =
-			'background:var(--tiddlypwa-surface,#fff);color:var(--tiddlypwa-text,#111);border-radius:12px;max-width:420px;width:100%;padding:1.25rem;box-shadow:0 12px 32px rgba(0,0,0,0.3);';
+		const dialog = document.createElement('dialog');
+		dialog.className = 'tiddlypwa-stepup-dialog';
+		dialog.setAttribute('data-testid', 'stepup-modal');
+		dialog.setAttribute('aria-labelledby', 'tiddlypwa-stepup-title');
 
 		const title = document.createElement('h3');
-		title.style.margin = '0 0 0.5rem 0';
+		title.id = 'tiddlypwa-stepup-title';
+		title.className = 'tiddlypwa-stepup-title';
 		title.textContent = 'Confirm Vault Access';
 		dialog.appendChild(title);
 
 		const desc = document.createElement('p');
-		desc.style.cssText = 'margin:0 0 0.85rem 0;font-size:0.9rem;opacity:0.85;';
+		desc.className = 'tiddlypwa-stepup-desc';
 		desc.textContent = `Verify your identity to ${reason}.`;
 		dialog.appendChild(desc);
 
 		const form = document.createElement('form');
+		form.className = 'tiddlypwa-stepup-form';
+
+		const passLabel = document.createElement('label');
+		passLabel.className = 'tiddlypwa-field-label';
+		passLabel.setAttribute('for', 'tiddlypwa-stepup-passphrase');
+		passLabel.textContent = 'Master passphrase';
+		form.appendChild(passLabel);
+
 		const input = document.createElement('input');
+		input.id = 'tiddlypwa-stepup-passphrase';
+		input.className = 'tiddlypwa-input tiddlypwa-stepup-input';
 		input.type = 'password';
 		input.autocomplete = 'current-password';
 		input.placeholder = 'Master passphrase';
+		input.autofocus = true;
 		input.setAttribute('data-testid', 'stepup-passphrase-input');
-		input.style.cssText = 'width:100%;box-sizing:border-box;padding:0.55rem 0.7rem;margin-bottom:0.65rem;';
 		form.appendChild(input);
 
 		const feedback = document.createElement('div');
+		feedback.className = 'tiddlypwa-stepup-feedback';
+		feedback.setAttribute('role', 'alert');
 		feedback.setAttribute('data-testid', 'stepup-feedback');
-		feedback.style.cssText = 'color:#c62828;font-size:0.85rem;margin-bottom:0.65rem;min-height:1.1em;';
 		form.appendChild(feedback);
 
 		const actions = document.createElement('div');
-		actions.style.cssText = 'display:flex;gap:0.5rem;justify-content:flex-end;flex-wrap:wrap;';
+		actions.className = 'tiddlypwa-stepup-actions';
 
 		const cancelBtn = document.createElement('button');
 		cancelBtn.type = 'button';
@@ -486,8 +490,9 @@ function promptStepUpForBasebits(
 			}
 			pendingGestureDek = null;
 			try {
-				document.removeEventListener('keydown', onKeyDown);
-				backdrop.remove();
+				dialog.returnValue = '';
+				if (dialog.open) dialog.close();
+				dialog.remove();
 			} catch (_e) {
 				// ignore DOM cleanup error
 			}
@@ -501,10 +506,11 @@ function promptStepUpForBasebits(
 			}
 			if (opts?.confirmGestureLabel) {
 				pendingGestureDek = dek;
-				input.style.display = 'none';
+				passLabel.hidden = true;
+				input.hidden = true;
 				input.value = '';
-				if (bioBtn) bioBtn.style.display = 'none';
-				submitBtn.style.display = 'none';
+				if (bioBtn) bioBtn.hidden = true;
+				submitBtn.hidden = true;
 				feedback.textContent = '';
 				desc.textContent = 'Identity confirmed. Click below to continue.';
 				const continueBtn = document.createElement('button');
@@ -524,10 +530,14 @@ function promptStepUpForBasebits(
 			cleanup(dek);
 		};
 
-		const onKeyDown = (evt: KeyboardEvent) => {
-			if (evt.key === 'Escape') cleanup(null);
-		};
-		document.addEventListener('keydown', onKeyDown);
+		dialog.addEventListener('cancel', (evt) => {
+			evt.preventDefault();
+			cleanup(null);
+		});
+		dialog.addEventListener('close', () => {
+			dialog.returnValue = '';
+			if (!settled) cleanup(null);
+		});
 		cancelBtn.addEventListener('click', () => cleanup(null));
 
 		if (hasPrf) {
@@ -582,8 +592,12 @@ function promptStepUpForBasebits(
 		});
 
 		dialog.appendChild(form);
-		backdrop.appendChild(dialog);
-		document.body.appendChild(backdrop);
+		document.body.appendChild(dialog);
+		if (typeof dialog.showModal === 'function') {
+			dialog.showModal();
+		} else {
+			dialog.setAttribute('open', '');
+		}
 		input.focus();
 	});
 }
@@ -1366,9 +1380,15 @@ export async function lockVault(
 
 export async function updatePairUrl(
 	host: PwaStorageHost,
-	{ mintTicket = false } = {},
+	_opts: { mintTicket?: boolean } = {},
 ): Promise<void> {
 	if (!host.db) return;
+	// Active E2EE pairing sessions own `$:/temp/TiddlyPWAPairUrl` (#pair=<sessionId>.<qrSec>).
+	// Never clobber an active session or write raw sync tokens into `$:/temp/TiddlyPWAPairUrl`.
+	const pairStatus = host.wiki?.getTiddlerText?.('$:/status/TiddlyPWAPairStatus', 'idle');
+	if (pairStatus === 'waiting' || pairStatus === 'claimed') {
+		return;
+	}
 	let servers = [];
 	try {
 		servers = await host.getSyncServers();
@@ -1378,40 +1398,7 @@ export async function updatePairUrl(
 	}
 	if (servers.length === 0) {
 		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairUrl', text: '' });
-		return;
 	}
-	const primaryServer = servers[0];
-	const appUrl = new URL(location.pathname, location.origin).href;
-	const params = new URLSearchParams();
-	params.set('token', primaryServer.token);
-	if (host.salt) {
-		params.set('salt', await b64enc(host.salt));
-	}
-	if (
-		mintTicket &&
-		host.mackey &&
-		primaryServer.url &&
-		primaryServer.token &&
-		(typeof navigator === 'undefined' || navigator.onLine !== false)
-	) {
-		try {
-			const res = await host.rpcToServer(primaryServer, { op: 'create_pairing_ticket' });
-			if (typeof res?.ticket === 'string' && res.ticket) {
-				host._lastPairingTicket = res.ticket;
-				host._lastPairingTicketExpiresAt = typeof res.expiresAt === 'number' ? res.expiresAt : Date.now() + 240_000;
-			}
-		} catch (_e) {
-			// Offline or server unavailable; fall back to pairing URL without ticket
-		}
-	}
-	if (
-		host._lastPairingTicket &&
-		(!host._lastPairingTicketExpiresAt || host._lastPairingTicketExpiresAt > Date.now() + 15_000)
-	) {
-		params.set('ticket', host._lastPairingTicket);
-	}
-	const pairUrl = appUrl + '#' + params.toString();
-	host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairUrl', text: pairUrl });
 }
 
 export async function saveMetadata(host: PwaStorageHost): Promise<void> {
@@ -1704,7 +1691,13 @@ export async function verifyAuthWithServer(
 	host: PwaStorageHost,
 	url: string,
 	token: string,
-): Promise<{ ok: boolean; reason?: string; error?: unknown }> {
+): Promise<{
+	ok: boolean;
+	reason?: string;
+	error?: unknown;
+	deviceRegistered?: boolean;
+	pairingRequired?: boolean;
+}> {
 	if (!url || !token || !host.mackey) return { ok: true };
 	try {
 		const authcode = await b64enc(await host.titlehash(token));
@@ -1742,7 +1735,15 @@ export async function verifyAuthWithServer(
 		if (!resp.ok) {
 			return { ok: false, reason: `HTTP ${resp.status}` };
 		}
-		return { ok: true };
+		const okJson = (await resp.json().catch(() => ({}))) as {
+			deviceRegistered?: boolean;
+			pairingRequired?: boolean;
+		};
+		return {
+			ok: true,
+			deviceRegistered: Boolean(okJson?.deviceRegistered),
+			pairingRequired: Boolean(okJson?.pairingRequired),
+		};
 	} catch (e) {
 		return { ok: false, reason: 'NETWORK', error: e };
 	}

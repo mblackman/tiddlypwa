@@ -6,15 +6,23 @@
  */
 
 import { migrateLegacyServerPlugins } from '../plugins/plugin-lifecycle.ts';
-import { extractHalftokenFromPathname, runNewDevicePairingFlow } from '../pwa/pairing-client.ts';
+import {
+	type CompletedPairingResult,
+	extractHalftokenFromPathname,
+	parsePairingInput,
+	persistApprovedDeviceName,
+	runNewDevicePairingFlow,
+} from '../pwa/pairing-client.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc } from '../shared/encoding.ts';
 import {
 	adb,
 	type BiometricSessionRecord,
+	getDeviceRevokedStorageKey,
 	getManualLockStorageKey,
 	getTw,
+	LOCKED_REASON_SESSION_KEY,
 	type PwaStorageHost,
 	utfenc,
 } from '../shared/runtime.ts';
@@ -61,6 +69,34 @@ function clearManualLockFlag(host: PwaStorageHost): void {
 	}
 }
 
+function isDeviceMarkedRevoked(host: PwaStorageHost): boolean {
+	const scopePath = host.getScopePath();
+	try {
+		if (globalThis.localStorage?.getItem(getDeviceRevokedStorageKey(scopePath)) === '1') {
+			return true;
+		}
+	} catch (_e) {
+		// ignore localStorage errors
+	}
+	try {
+		if (globalThis.sessionStorage?.getItem(`${LOCKED_REASON_SESSION_KEY}:${scopePath || '/'}`) === 'revoked') {
+			return true;
+		}
+	} catch (_e) {
+		// ignore sessionStorage errors
+	}
+	return false;
+}
+
+function clearDeviceRevokedFlag(host: PwaStorageHost): void {
+	const scopePath = host.getScopePath();
+	try {
+		globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
+	} catch (_e) {
+		// ignore localStorage errors
+	}
+}
+
 export async function runGetStatus(
 	host: PwaStorageHost,
 	getArgonWorker: () => ArgonWorkerClass,
@@ -75,6 +111,7 @@ export async function runGetStatus(
 	let pairSessionParam: { sessionId: string; qrSec: string | null } | null = null;
 	let searchToken: string | null = null;
 	let isPaired = false;
+	let deviceApprovedViaPairing = false;
 
 	const gPre = globalThis as unknown as PrebootSessionGlobal;
 	if (typeof globalThis !== 'undefined' && gPre.__TIDDLYPWA_PREBOOT_URL_SECRETS__) {
@@ -281,69 +318,144 @@ export async function runGetStatus(
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: host.biometricSession ? 'yes' : 'no' });
 	}
 
+	const completeInstantUnlockFromPairing = async (
+		completed: CompletedPairingResult,
+	): Promise<boolean> => {
+		if (completed.approvedDeviceName) {
+			await persistApprovedDeviceName(host, completed.approvedDeviceName);
+		}
+		if (completed.salt) host.salt = completed.salt;
+		if (completed.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(completed.keyEnvelope).valid) {
+			host.keyEnvelope = completed.keyEnvelope;
+			host.keyEnvelopeVersion = completed.keyEnvelopeVersion || 0;
+		}
+		if (completed.dek && completed.dek.byteLength === 32) {
+			host.basebits = completed.dek;
+			await host.deriveKeysFromBasebits(host.basebits);
+			const ok = await host.initialRead();
+			if (ok) {
+				clearManualLockFlag(host);
+				clearDeviceRevokedFlag(host);
+				host.modal?.close();
+				delete host.modal;
+				if ((freshDb || Boolean(completed.keyEnvelope)) && host.salt) await host.saveMetadata();
+				if (!host.biometricSession && host.persistTrustedDeviceSession) {
+					await host.persistTrustedDeviceSession({ silent: true });
+				}
+				await host.putPrimarySyncServer({
+					url: completed.serverUrl,
+					token: completed.wikiToken,
+					lastSeq: 0,
+					lastSync: new Date(0),
+				});
+				host.backgroundSync();
+				afterUnlock(host, freshDb);
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const runModalPairingFlow = async (opts: {
+		mode: 'qr_claim' | 'new_device_init';
+		sessionId?: string;
+		qrSec?: string | null;
+		serverUrl: string;
+		halftoken: string;
+	}): Promise<
+		| { status: 'completed'; result: CompletedPairingResult }
+		| { status: 'cancelled' }
+		| { status: 'expired' }
+		| { status: 'error'; message: string }
+	> => {
+		const ac = new AbortController();
+		const cancel = () => ac.abort();
+		try {
+			const completed = await runNewDevicePairingFlow(host, {
+				mode: opts.mode,
+				sessionId: opts.sessionId,
+				qrSec: opts.qrSec,
+				serverUrl: opts.serverUrl,
+				halftoken: opts.halftoken,
+				signal: ac.signal,
+				onStatus: (html) => {
+					if (!host.modal?.showPairingPanel) host.modal?.setBody(html);
+				},
+				onStateChange: (state) => {
+					if (!host.modal?.showPairingPanel) return;
+					if (state.phase === 'claiming') {
+						host.modal.showPairingPanel({
+							view: 'claiming',
+							title: opts.mode === 'qr_claim' ? 'Connecting to pairing link…' : 'Creating pairing code…',
+							onCancel: cancel,
+						});
+					} else if (state.phase === 'waiting_sas') {
+						host.modal.showPairingPanel({
+							view: 'waiting_sas',
+							title: 'Confirm verification code',
+							sasCode: state.sasCode,
+							expiresAt: state.expiresAt,
+							onCancel: cancel,
+						});
+					} else if (state.phase === 'waiting_code') {
+						host.modal.showPairingPanel({
+							view: 'waiting_code',
+							title: 'Approve this browser',
+							shortCode: state.shortCode,
+							expiresAt: state.expiresAt,
+							onCancel: cancel,
+						});
+					}
+				},
+			});
+			if (ac.signal.aborted) return { status: 'cancelled' };
+			if (!completed) return { status: 'expired' };
+			return { status: 'completed', result: completed };
+		} catch (e) {
+			if (ac.signal.aborted) return { status: 'cancelled' };
+			return { status: 'error', message: (e as Error)?.message || String(e) };
+		}
+	};
+
 	if (pairSessionParam && !host.enckeys) {
 		const halftoken = extractHalftokenFromPathname(location.pathname);
 		if (halftoken) {
+			let pairServerUrl = new URL('/tid.dly', document.location.href).href;
 			try {
-				let pairServerUrl = new URL('/tid.dly', document.location.href).href;
-				try {
-					const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
-					if (bResp.ok) {
-						const bData = (await bResp.json()) as { endpoint?: string };
-						if (typeof bData.endpoint === 'string' && bData.endpoint) {
-							pairServerUrl = new URL(bData.endpoint, document.location.href).href;
-						}
-					}
-				} catch (_e) {
-					// Fallback to /tid.dly
-				}
-				host.modal?.showModal();
-				const completed = await runNewDevicePairingFlow(host, {
-					mode: 'qr_claim',
-					sessionId: pairSessionParam.sessionId,
-					qrSec: pairSessionParam.qrSec,
-					serverUrl: pairServerUrl,
-					halftoken,
-					onStatus: (html) => host.modal?.setBody(html),
-				});
-				if (completed) {
-					pairToken = completed.wikiToken;
-					if (completed.salt) host.salt = completed.salt;
-					if (completed.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(completed.keyEnvelope).valid) {
-						host.keyEnvelope = completed.keyEnvelope;
-						host.keyEnvelopeVersion = completed.keyEnvelopeVersion || 0;
-					}
-					if (completed.dek && completed.dek.byteLength === 32) {
-						host.basebits = completed.dek;
-						await host.deriveKeysFromBasebits(host.basebits);
-						const ok = await host.initialRead();
-						if (ok) {
-							clearManualLockFlag(host);
-							host.modal?.close();
-							delete host.modal;
-							if (freshDb && host.salt) await host.saveMetadata();
-							if (!host.biometricSession && host.persistTrustedDeviceSession) {
-								await host.persistTrustedDeviceSession({ silent: true });
-							}
-							await host.putPrimarySyncServer({
-								url: completed.serverUrl,
-								token: completed.wikiToken,
-								lastSeq: 0,
-								lastSync: new Date(0),
-							});
-							host.backgroundSync();
-							afterUnlock(host, freshDb);
-							return;
-						}
+				const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
+				if (bResp.ok) {
+					const bData = (await bResp.json()) as { endpoint?: string };
+					if (typeof bData.endpoint === 'string' && bData.endpoint) {
+						pairServerUrl = new URL(bData.endpoint, document.location.href).href;
 					}
 				}
-			} catch (e) {
-				console.error('E2EE QR pairing failed:', e);
-				host.modal?.setFeedback(
-					`<p class="tiddlypwa-form-error">Pairing failed (${
-						$tw.utils.htmlEncode((e as Error)?.message || String(e))
-					}). You can still log in with your credentials below.</p>`,
-				);
+			} catch (_e) {
+				// Fallback to /tid.dly
+			}
+			host.releaseBoot();
+			host.modal?.showModal();
+			const outcome = await runModalPairingFlow({
+				mode: 'qr_claim',
+				sessionId: pairSessionParam.sessionId,
+				qrSec: pairSessionParam.qrSec,
+				serverUrl: pairServerUrl,
+				halftoken,
+			});
+			if (outcome.status === 'completed') {
+				const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+				if (unlocked) return;
+				pairToken = outcome.result.wikiToken;
+				isPaired = true;
+				deviceApprovedViaPairing = true;
+				host.modal?.hidePairingPanel?.({ showForm: false });
+			} else if (outcome.status === 'cancelled') {
+				host.modal?.hidePairingPanel?.({ showForm: false });
+			} else {
+				host.modal?.hidePairingPanel?.({ showForm: false });
+				const msg = outcome.status === 'expired'
+					? 'Pairing link expired. Create a new pairing link on your signed-in browser or request an 8-character code below.'
+					: `Pairing link could not be claimed (${$tw.utils.htmlEncode(outcome.message)}).`;
+				host.modal?.setFeedback(`<p class="tiddlypwa-form-error">${msg}</p>`);
 			}
 		}
 	}
@@ -429,12 +541,13 @@ export async function runGetStatus(
 					signal: giveUp.signal,
 					cache: 'no-store',
 				});
-				const { state, endpoint, salt, keyEnvelope, keyEnvelopeVersion } = (await resp.json()) as {
+				const { state, endpoint, salt, keyEnvelope, keyEnvelopeVersion, pairingRequired } = (await resp.json()) as {
 					state?: string;
 					endpoint?: string;
 					salt?: string;
 					keyEnvelope?: KeyEnvelopeV2;
 					keyEnvelopeVersion?: number;
+					pairingRequired?: boolean;
 				};
 				serverState = state || null;
 				if (
@@ -501,68 +614,188 @@ export async function runGetStatus(
 					}
 					const ht = extractHalftokenFromPathname(location.pathname);
 					const flowBEndpoint = endpoint ? new URL(endpoint, document.location.href).href : null;
+					const startFlowBFromModal = async (): Promise<boolean> => {
+						if (!ht || !flowBEndpoint) return false;
+						const outcome = await runModalPairingFlow({
+							mode: 'new_device_init',
+							serverUrl: flowBEndpoint,
+							halftoken: ht,
+						});
+						if (outcome.status === 'completed') {
+							const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+							if (unlocked) return true;
+							if (!bootstrapEndpoint) bootstrapEndpoint = {};
+							bootstrapEndpoint.token = outcome.result.wikiToken;
+							bootstrapEndpoint.url = outcome.result.serverUrl;
+							pairToken = outcome.result.wikiToken;
+							isPaired = true;
+							deviceApprovedViaPairing = true;
+							host.modal?.hidePairingPanel?.({ showForm: true });
+							host.modal?.updateTokenValue?.(outcome.result.wikiToken, true);
+							host.modal?.setPairedNotice(
+								'<strong>Browser Approved</strong>: Enter your master password or passkey below to unlock.',
+							);
+							return false;
+						}
+						if (outcome.status === 'expired' && host.modal?.showPairingPanel) {
+							return await new Promise<boolean>((resolve) => {
+								host.modal?.showPairingPanel?.({
+									view: 'expired',
+									title: 'Pairing code expired',
+									description: 'Codes expire after 3 minutes for security. Generate a new code or go back.',
+									onRetry: () => {
+										void startFlowBFromModal().then(resolve);
+									},
+									onCancel: () => {
+										host.modal?.hidePairingPanel?.({ showForm: true });
+										resolve(false);
+									},
+								});
+							});
+						}
+						host.modal?.hidePairingPanel?.({ showForm: true });
+						if (outcome.status === 'error') {
+							host.modal?.setFeedback(
+								`<p class="tiddlypwa-form-error">Pairing failed: ${$tw.utils.htmlEncode(outcome.message)}</p>`,
+							);
+						}
+						return false;
+					};
+
 					if (ht && flowBEndpoint && host.modal?.enablePairWithExistingDevice) {
 						host.modal.enablePairWithExistingDevice(() => {
-							void (async () => {
-								try {
-									const completed = await runNewDevicePairingFlow(host, {
+							void startFlowBFromModal();
+						});
+					}
+
+					// Pairing-first screen on fresh browsers when active devices already exist and no #ticket=/#pair= was supplied
+					if (
+						pairingRequired &&
+						ht &&
+						flowBEndpoint &&
+						!host._pendingPairingTicket &&
+						!deviceApprovedViaPairing &&
+						host.modal?.showPairingPanel
+					) {
+						host.releaseBoot();
+						const unlockedViaPairingFirst = await new Promise<boolean>((resolve) => {
+							const startLandingCode = () => {
+								void (async () => {
+									const outcome = await runModalPairingFlow({
 										mode: 'new_device_init',
 										serverUrl: flowBEndpoint,
 										halftoken: ht,
-										onStatus: (html) => host.modal?.setBody(html),
 									});
-									if (!completed) {
-										host.modal?.setFeedback(
-											'<p class="tiddlypwa-form-error">Pairing code expired. Try again or enter your master password below.</p>',
-										);
+									if (outcome.status === 'completed') {
+										const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+										if (unlocked) {
+											resolve(true);
+											return;
+										}
+										if (!bootstrapEndpoint) bootstrapEndpoint = {};
+										bootstrapEndpoint.token = outcome.result.wikiToken;
+										bootstrapEndpoint.url = outcome.result.serverUrl;
+										pairToken = outcome.result.wikiToken;
+										isPaired = true;
+										deviceApprovedViaPairing = true;
+										host.modal?.hidePairingPanel?.({ showForm: false });
+										resolve(false);
 										return;
 									}
-									if (completed.salt) host.salt = completed.salt;
-									if (
-										completed.keyEnvelope &&
-										cryptoEnvelope.validateEnvelopeStructure(completed.keyEnvelope).valid
-									) {
-										host.keyEnvelope = completed.keyEnvelope;
-										host.keyEnvelopeVersion = completed.keyEnvelopeVersion || 0;
+									if (outcome.status === 'expired') {
+										host.modal?.showPairingPanel?.({
+											view: 'expired',
+											title: 'Pairing code expired',
+											description: 'Codes expire after 3 minutes for security.',
+											onRetry: () => startLandingCode(),
+											onCancel: () => showLanding(),
+										});
+										return;
 									}
-									if (completed.dek && completed.dek.byteLength === 32) {
-										host.basebits = completed.dek;
-										await host.deriveKeysFromBasebits(host.basebits);
-										const ok = await host.initialRead();
-										if (ok) {
-											clearManualLockFlag(host);
-											host.modal?.close();
-											delete host.modal;
-											if (freshDb && host.salt) await host.saveMetadata();
-											if (!host.biometricSession && host.persistTrustedDeviceSession) {
-												await host.persistTrustedDeviceSession({ silent: true });
-											}
-											await host.putPrimarySyncServer({
-												url: completed.serverUrl,
-												token: completed.wikiToken,
-												lastSeq: 0,
-												lastSync: new Date(0),
-											});
-											host.backgroundSync();
-											afterUnlock(host, freshDb);
+									if (outcome.status === 'error') {
+										showLanding(`Pairing failed: ${outcome.message}`);
+										return;
+									}
+									showLanding();
+								})();
+							};
+							const showLanding = (errorMessage?: string) => {
+								host.modal?.showPairingPanel?.({
+									view: 'landing',
+									title: 'Pair this browser',
+									description:
+										'For security, new browsers must be approved by an already signed-in browser or opened with a one-time Pair Link.',
+									primaryLabel: 'Get 8-Character Pairing Code',
+									errorMessage,
+									onStartCode: () => startLandingCode(),
+									onSubmitPaste: (raw: string, showErr: (msg: string) => void) => {
+										const parsed = parsePairingInput(raw);
+										if (!parsed) {
+											showErr('Could not recognize a pairing link or one-time ticket in that text.');
+											return;
 										}
-									} else {
-										if (!bootstrapEndpoint) bootstrapEndpoint = {};
-										bootstrapEndpoint.token = completed.wikiToken;
-										bootstrapEndpoint.url = completed.serverUrl;
-										host.modal?.setPairedNotice(
-											'<strong>Device Approved</strong>: Enter your master password or passkey below to unlock.',
+										if (parsed.kind === 'pair_url') {
+											void (async () => {
+												const outcome = await runModalPairingFlow({
+													mode: 'qr_claim',
+													sessionId: parsed.sessionId,
+													qrSec: parsed.qrSec,
+													serverUrl: flowBEndpoint,
+													halftoken: ht,
+												});
+												if (outcome.status === 'completed') {
+													const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+													if (unlocked) {
+														resolve(true);
+														return;
+													}
+													if (!bootstrapEndpoint) bootstrapEndpoint = {};
+													bootstrapEndpoint.token = outcome.result.wikiToken;
+													bootstrapEndpoint.url = outcome.result.serverUrl;
+													pairToken = outcome.result.wikiToken;
+													isPaired = true;
+													deviceApprovedViaPairing = true;
+													host.modal?.hidePairingPanel?.({ showForm: false });
+													resolve(false);
+													return;
+												}
+												if (outcome.status === 'error') {
+													showLanding(`Pairing link failed: ${outcome.message}`);
+													return;
+												}
+												showLanding(
+													outcome.status === 'expired'
+														? 'That pairing link expired. Create a new one on your signed-in browser.'
+														: undefined,
+												);
+											})();
+											return;
+										}
+										if (parsed.kind === 'ticket') {
+											host._pendingPairingTicket = parsed.ticket;
+											if (parsed.token) {
+												pairToken = parsed.token;
+												if (!bootstrapEndpoint) bootstrapEndpoint = {};
+												bootstrapEndpoint.token = parsed.token;
+											}
+											isPaired = true;
+											host.modal?.hidePairingPanel?.({ showForm: false });
+											resolve(false);
+											return;
+										}
+										showErr(
+											'That looks like an 8-character approval code. Enter it on your already signed-in browser instead, or paste a pairing link here.',
 										);
-									}
-								} catch (e) {
-									host.modal?.setFeedback(
-										`<p class="tiddlypwa-form-error">Pairing failed: ${
-											$tw.utils.htmlEncode((e as Error)?.message || String(e))
-										}</p>`,
-									);
-								}
-							})();
+									},
+									onManualSignIn: () => {
+										host.modal?.hidePairingPanel?.({ showForm: false });
+										resolve(false);
+									},
+								});
+							};
+							showLanding();
 						});
+						if (unlockedViaPairingFirst) return;
 					}
 					host.afterSyncOnceHook = async () => {
 						await host.firstChange();
@@ -662,6 +895,7 @@ export async function runGetStatus(
 				formAlreadyShown = true;
 			}
 		} else {
+			let returningEndpoint: string | undefined;
 			try {
 				const ctrl = new AbortController();
 				const timer = setTimeout(() => ctrl.abort(), 2500);
@@ -669,9 +903,13 @@ export async function runGetStatus(
 					const resp = await fetch('bootstrap.json', { signal: ctrl.signal, cache: 'no-store' });
 					if (resp.ok) {
 						const bData = (await resp.json()) as {
+							endpoint?: string;
 							keyEnvelope?: KeyEnvelopeV2;
 							keyEnvelopeVersion?: number;
 						};
+						if (typeof bData.endpoint === 'string' && bData.endpoint) {
+							returningEndpoint = bData.endpoint;
+						}
 						if (
 							bData.keyEnvelope &&
 							cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid &&
@@ -691,6 +929,135 @@ export async function runGetStatus(
 			} catch (_e) {
 				// Offline or local-only wiki: fall back cleanly to local IndexedDB metadata
 			}
+			const wasRevoked = isDeviceMarkedRevoked(host);
+			if (wasRevoked && !host._pendingPairingTicket && !deviceApprovedViaPairing && host.modal?.showPairingPanel) {
+				const primaryServer = await host.getPrimarySyncServer().catch(() => null);
+				const ht = extractHalftokenFromPathname(location.pathname) ||
+					(primaryServer?.token && primaryServer.token.length >= 42
+						? primaryServer.token.slice(0, Math.floor(primaryServer.token.length / 2))
+						: null);
+				const repairEndpoint = returningEndpoint
+					? new URL(returningEndpoint, document.location.href).href
+					: (primaryServer?.url || new URL('/tid.dly', document.location.href).href);
+				if (ht && repairEndpoint) {
+					host.releaseBoot();
+					const unlockedViaRepair = await new Promise<boolean>((resolve) => {
+						const startRevokedCode = () => {
+							void (async () => {
+								const outcome = await runModalPairingFlow({
+									mode: 'new_device_init',
+									serverUrl: repairEndpoint,
+									halftoken: ht,
+								});
+								if (outcome.status === 'completed') {
+									clearDeviceRevokedFlag(host);
+									const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+									if (unlocked) {
+										resolve(true);
+										return;
+									}
+									deviceApprovedViaPairing = true;
+									host.modal?.hidePairingPanel?.({ showForm: false });
+									host.modal?.setPairedNotice(
+										'<strong>Browser Re-Paired</strong>: Enter your master password or passkey below to unlock.',
+									);
+									resolve(false);
+									return;
+								}
+								if (outcome.status === 'expired') {
+									host.modal?.showPairingPanel?.({
+										view: 'expired',
+										title: 'Pairing code expired',
+										description: 'Codes expire after 3 minutes for security.',
+										onRetry: () => startRevokedCode(),
+										onCancel: () => showRevokedLanding(),
+									});
+									return;
+								}
+								if (outcome.status === 'error') {
+									showRevokedLanding(`Pairing failed: ${outcome.message}`);
+									return;
+								}
+								showRevokedLanding();
+							})();
+						};
+						const showRevokedLanding = (errorMessage?: string) => {
+							host.modal?.showPairingPanel?.({
+								view: 'landing',
+								title: 'This browser was revoked',
+								description:
+									'Access for this browser was revoked from another device. Your local encrypted notes are still saved here. Re-pair this browser to resume syncing, or unlock with your password for offline access.',
+								primaryLabel: 'Re-Pair with 8-Character Code',
+								manualLabel: 'Unlock local notes offline (Password)',
+								errorMessage,
+								onStartCode: () => startRevokedCode(),
+								onSubmitPaste: (raw: string, showErr: (msg: string) => void) => {
+									const parsed = parsePairingInput(raw);
+									if (!parsed) {
+										showErr('Could not recognize a pairing link or one-time ticket in that text.');
+										return;
+									}
+									if (parsed.kind === 'pair_url') {
+										void (async () => {
+											const outcome = await runModalPairingFlow({
+												mode: 'qr_claim',
+												sessionId: parsed.sessionId,
+												qrSec: parsed.qrSec,
+												serverUrl: repairEndpoint,
+												halftoken: ht,
+											});
+											if (outcome.status === 'completed') {
+												clearDeviceRevokedFlag(host);
+												const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+												if (unlocked) {
+													resolve(true);
+													return;
+												}
+												deviceApprovedViaPairing = true;
+												host.modal?.hidePairingPanel?.({ showForm: false });
+												host.modal?.setPairedNotice(
+													'<strong>Browser Re-Paired</strong>: Enter your master password or passkey below to unlock.',
+												);
+												resolve(false);
+												return;
+											}
+											if (outcome.status === 'error') {
+												showRevokedLanding(`Pairing link failed: ${outcome.message}`);
+												return;
+											}
+											showRevokedLanding(
+												outcome.status === 'expired'
+													? 'That pairing link expired. Create a new one on your signed-in browser.'
+													: undefined,
+											);
+										})();
+										return;
+									}
+									if (parsed.kind === 'ticket') {
+										host._pendingPairingTicket = parsed.ticket;
+										clearDeviceRevokedFlag(host);
+										host.modal?.hidePairingPanel?.({ showForm: false });
+										host.modal?.setPairedNotice(
+											'<strong>One-Time Pairing Ticket Applied</strong>: Enter your master password or passkey below to unlock.',
+										);
+										resolve(false);
+										return;
+									}
+									showErr(
+										'That looks like an 8-character approval code. Enter it on your already signed-in browser instead, or paste a pairing link here.',
+									);
+								},
+								onManualSignIn: () => {
+									host.modal?.hidePairingPanel?.({ showForm: false });
+									resolve(false);
+								},
+							});
+						};
+						showRevokedLanding();
+					});
+					if (unlockedViaRepair) return;
+				}
+			}
 			if (host.keyEnvelope?.recoverySlot) {
 				host.modal?.enableRecoveryKeyOption();
 			}
@@ -703,6 +1070,111 @@ export async function runGetStatus(
 				formAlreadyShown = true;
 			}
 		}
+
+		const ensurePostAuthPairingApproved = async (
+			endpointUrl: string,
+			endpointToken: string,
+		): Promise<boolean> => {
+			if (host._pendingPairingTicket || deviceApprovedViaPairing) return true;
+			const ht = extractHalftokenFromPathname(location.pathname) ||
+				(endpointToken.length >= 42 ? endpointToken.slice(0, Math.floor(endpointToken.length / 2)) : null);
+			const fullEndpointUrl = new URL(endpointUrl, document.location.href).href;
+			if (!ht || !host.modal?.showPairingPanel) return false;
+
+			return await new Promise<boolean>((resolve) => {
+				const showApproveGate = (errorMessage?: string) => {
+					host.modal?.showPairingPanel?.({
+						view: 'post_auth_approve',
+						title: 'One more step: approve this browser',
+						description:
+							'Your password is verified, but this browser is not paired with your sync server yet. Approve it from a signed-in browser or paste a one-time Pair Link / ticket from the Server Admin Panel.',
+						primaryLabel: 'Get 8-Character Approval Code',
+						manualLabel: 'Back to Sign In',
+						errorMessage,
+						onStartCode: () => {
+							void (async () => {
+								const outcome = await runModalPairingFlow({
+									mode: 'new_device_init',
+									serverUrl: fullEndpointUrl,
+									halftoken: ht,
+								});
+								if (outcome.status === 'completed') {
+									if (outcome.result.approvedDeviceName) {
+										await persistApprovedDeviceName(host, outcome.result.approvedDeviceName);
+									}
+									deviceApprovedViaPairing = true;
+									host.modal?.hidePairingPanel?.({ showForm: false });
+									resolve(true);
+									return;
+								}
+								if (outcome.status === 'expired') {
+									showApproveGate('Approval code expired. Generate a new code or paste an Admin Pair Link.');
+									return;
+								}
+								if (outcome.status === 'error') {
+									showApproveGate(`Pairing failed: ${outcome.message}`);
+									return;
+								}
+								showApproveGate();
+							})();
+						},
+						onSubmitPaste: (raw: string, showErr: (msg: string) => void) => {
+							const parsed = parsePairingInput(raw);
+							if (!parsed) {
+								showErr(
+									'Paste a pairing link (#pair=...), an Admin Pair Link (#token=...&ticket=...), or a raw pairing ticket.',
+								);
+								return;
+							}
+							if (parsed.kind === 'pair_url') {
+								void (async () => {
+									const outcome = await runModalPairingFlow({
+										mode: 'qr_claim',
+										sessionId: parsed.sessionId,
+										qrSec: parsed.qrSec,
+										serverUrl: fullEndpointUrl,
+										halftoken: ht,
+									});
+									if (outcome.status === 'completed') {
+										if (outcome.result.approvedDeviceName) {
+											await persistApprovedDeviceName(host, outcome.result.approvedDeviceName);
+										}
+										deviceApprovedViaPairing = true;
+										host.modal?.hidePairingPanel?.({ showForm: false });
+										resolve(true);
+										return;
+									}
+									if (outcome.status === 'expired') {
+										showApproveGate('That pairing link expired. Create a new link on your signed-in browser.');
+										return;
+									}
+									if (outcome.status === 'error') {
+										showApproveGate(`Pairing link failed: ${outcome.message}`);
+										return;
+									}
+									showApproveGate();
+								})();
+								return;
+							}
+							if (parsed.kind === 'ticket') {
+								host._pendingPairingTicket = parsed.ticket;
+								host.modal?.hidePairingPanel?.({ showForm: false });
+								resolve(true);
+								return;
+							}
+							showErr(
+								'Paste a pairing link (#pair=...), an Admin Pair Link (#token=...&ticket=...), or a raw pairing ticket.',
+							);
+						},
+						onManualSignIn: () => {
+							host.modal?.hidePairingPanel?.({ showForm: true });
+							resolve(false);
+						},
+					});
+				};
+				showApproveGate();
+			});
+		};
 
 		if (
 			!formAlreadyShown && !host.enckeys && Array.isArray(host.keyEnvelope?.prfSlots) &&
@@ -718,6 +1190,19 @@ export async function runGetStatus(
 					if (!authRes.ok) {
 						authOk = false;
 						authFailureReason = authRes.reason;
+					} else if (
+						authRes.pairingRequired &&
+						!authRes.deviceRegistered &&
+						!host._pendingPairingTicket &&
+						!deviceApprovedViaPairing
+					) {
+						const approved = await ensurePostAuthPairingApproved(bootstrapEndpoint.url, bootstrapEndpoint.token);
+						if (!approved) {
+							authOk = false;
+							authFailureReason = 'EPAIRINGREQUIRED';
+						}
+					}
+					if (!authOk) {
 						host.enckeys = undefined;
 						host.mackey = undefined;
 						host.basebits = undefined;
@@ -751,6 +1236,8 @@ export async function runGetStatus(
 				}
 				const errMsg = authFailureReason === 'EAUTH'
 					? 'Passkey unlocked local key, but sync server rejected the token. Please verify credentials.'
+					: authFailureReason === 'EPAIRINGREQUIRED'
+					? 'Browser approval is required before syncing this wiki. Pair with an existing browser or use a one-time Admin Pair Link.'
 					: `Passkey unlocked local key, but could not verify with sync server (${
 						$tw.utils.htmlEncode(authFailureReason || '')
 					}). Check your connection and try again.`;
@@ -867,6 +1354,26 @@ export async function runGetStatus(
 							host.modal.setFeedback(`<p class="tiddlypwa-form-error">${errMsg}</p>`);
 							checked = false;
 							continue;
+						}
+						if (
+							authRes.pairingRequired &&
+							!authRes.deviceRegistered &&
+							!host._pendingPairingTicket &&
+							!deviceApprovedViaPairing
+						) {
+							const approved = await ensurePostAuthPairingApproved(bootstrapEndpoint.url, bootstrapEndpoint.token);
+							if (!approved) {
+								host.enckeys = undefined;
+								host.mackey = undefined;
+								host.basebits = undefined;
+								unlockedFromLegacyV1 = false;
+								legacyV1Secret = null;
+								host.modal.setFeedback(
+									'<p class="tiddlypwa-form-error">Browser approval is required before syncing. Pair with an existing browser or apply a one-time Admin Pair Link.</p>',
+								);
+								checked = false;
+								continue;
+							}
 						}
 					}
 					checked = await host.initialRead();

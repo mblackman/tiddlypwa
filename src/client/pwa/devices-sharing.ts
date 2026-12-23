@@ -13,6 +13,7 @@ import { b64dec, b64enc, b64encSync } from '../shared/encoding.ts';
 import {
 	type DeviceIdentity,
 	FetchError,
+	getDeviceRevokedStorageKey,
 	getTw,
 	KNOWN_ERRORS,
 	type PwaStorageHost,
@@ -251,6 +252,21 @@ export async function handleDeviceRevoked(
 	host.deviceRevoked = true;
 	host.ready = false;
 	host.stopRealtimeMonitor('disabled');
+	// Permanently revoked device IDs can never be re-registered on the server; clear the dead
+	// identity so this browser generates a fresh ECDSA P-256 identity when re-pairing.
+	host._localDeviceIdentity = undefined;
+	host._registeredDeviceServers?.clear();
+	try {
+		await host.store?.clearDevice?.();
+	} catch (_e) {
+		// ignore device store clear errors
+	}
+	try {
+		const scopePath = host.getScopePath?.() || location.pathname;
+		globalThis.localStorage?.setItem(getDeviceRevokedStorageKey(scopePath), '1');
+	} catch (_e) {
+		// ignore localStorage errors
+	}
 	try {
 		await host.clearSessionRecord?.();
 	} catch (_e) {
@@ -380,9 +396,10 @@ function isAbortLikeNetworkError(err: unknown): boolean {
 	return false;
 }
 
-export function handleDeviceUnregistered(
+export function handleDevicePairingRequired(
 	host: PwaStorageHost,
 	server?: PrimarySyncServerRecord | null,
+	reason: 'EPAIRINGREQUIRED' | 'EDEVICEUNREGISTERED' = 'EDEVICEUNREGISTERED',
 ): void {
 	if (server) {
 		const serverKey = host.getServerSyncKey(server);
@@ -395,15 +412,49 @@ export function handleDeviceUnregistered(
 		set.add(serverKey);
 	}
 	host.stopRealtimeMonitor?.('paused');
+	const knownMsg = KNOWN_ERRORS[reason] || KNOWN_ERRORS.EDEVICEUNREGISTERED;
 	const notice =
-		'This device is not registered on the sync server (EDEVICEUNREGISTERED). Re-enroll or pair this device to resume syncing.';
+		'This browser needs approval from a signed-in device before it can sync. Use "Pair This Browser" below or open a one-time Pair Link from the Server Admin Panel.';
 	if (host.wiki) {
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: notice });
-		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncError', text: KNOWN_ERRORS.EDEVICEUNREGISTERED });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncError', text: knownMsg });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceReenrollRequired', text: 'yes' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceReenrollReason', text: reason });
 	}
-	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EDEVICEUNREGISTERED });
-	host.logger?.alert?.(notice);
+	host.updateSyncUiStatus?.({ state: 'error', error: knownMsg });
+}
+
+export function handleDeviceUnregistered(
+	host: PwaStorageHost,
+	server?: PrimarySyncServerRecord | null,
+): void {
+	handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
+}
+
+export function clearDeviceReenrollBlock(
+	host: PwaStorageHost,
+	server?: PrimarySyncServerRecord | null,
+	opts: { markRegistered?: boolean } = {},
+): void {
+	if (server) {
+		const serverKey = host.getServerSyncKey(server);
+		reenrollRequiredServers.get(host)?.delete(serverKey);
+		if (opts.markRegistered) {
+			if (!host._registeredDeviceServers) host._registeredDeviceServers = new Set();
+			host._registeredDeviceServers.add(serverKey);
+			try {
+				const scopePath = host.getScopePath?.() || location.pathname;
+				globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
+			} catch (_e) {
+				// ignore localStorage errors
+			}
+		}
+	}
+	if (host.wiki) {
+		host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollRequired');
+		host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollReason');
+		host.wiki.deleteTiddler('$:/status/TiddlyPWASyncError');
+	}
 }
 
 export async function ensureDeviceRegistered(
@@ -451,8 +502,16 @@ export async function ensureDeviceRegistered(
 		reenrollRequiredServers.get(host)?.delete(serverKey);
 		if (host.wiki) {
 			host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollRequired');
+			host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollReason');
+			host.wiki.deleteTiddler('$:/status/TiddlyPWASyncError');
 		}
 		host._registeredDeviceServers.add(serverKey);
+		try {
+			const scopePath = host.getScopePath?.() || location.pathname;
+			globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
+		} catch (_e) {
+			// ignore localStorage errors
+		}
 	})();
 	host._deviceRegisterPromises.set(serverKey, promise);
 	try {
@@ -530,8 +589,10 @@ export async function rpcToServer(
 			return await rpcToServer(host, server, payload, { ...opts, retriedTimeSync: true });
 		} else if (resp.status === 401 && errCode === 'EREPLAY' && !opts.retriedReplay) {
 			return await rpcToServer(host, server, payload, { ...opts, retriedReplay: true });
+		} else if (errCode === 'EPAIRINGREQUIRED') {
+			handleDevicePairingRequired(host, server, 'EPAIRINGREQUIRED');
 		} else if (errCode === 'EDEVICEUNREGISTERED') {
-			handleDeviceUnregistered(host, server);
+			handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
 		} else if (errCode === 'EDEVICEREVOKED') {
 			await handleDeviceRevoked(host, { wipeRequested: Boolean(json?.wipeRequested) });
 		}

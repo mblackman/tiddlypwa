@@ -175,4 +175,25 @@ Deno.test('Consolidated settings preserve config keys, widget messages, and tran
 		assert(pluginsSrc.includes(key), `config-plugins.tid missing ${key}`);
 	}
 	assertEquals(pluginsSrc.includes('\u2014'), false, 'config-plugins.tid must not contain em-dashes');
+
+	const pairBannerSrc = readPluginFile('banner-device-pairing.tid');
+	assert(pairBannerSrc.includes('tags: $:/tags/PageTemplate'));
+	assert(pairBannerSrc.includes('$:/status/TiddlyPWADeviceReenrollRequired'));
+	assert(pairBannerSrc.includes('tiddlypwa-open-devices'));
+	assertEquals(pairBannerSrc.includes('\u2014'), false, 'banner-device-pairing.tid must not contain em-dashes');
+
+	const pairReqBannerSrc = readPluginFile('banner-pair-request.tid');
+	assert(pairReqBannerSrc.includes('tags: $:/tags/PageTemplate'));
+	assert(pairReqBannerSrc.includes('$:/status/TiddlyPWAPairStatus'));
+	assert(pairReqBannerSrc.includes('tiddlypwa-open-devices'));
+	assert(pairReqBannerSrc.includes('<$text text={{$:/temp/TiddlyPWAPairClaimDevice}}/>'));
+	assertEquals(pairReqBannerSrc.includes('\u2014'), false, 'banner-pair-request.tid must not contain em-dashes');
+
+	const pairSrc = readPluginFile('config-pair.tid');
+	assert(pairSrc.includes('tiddlypwa-pair-copy-link'));
+	assert(pairSrc.includes('tiddlypwa-self-pair-start'));
+	assert(pairSrc.includes('tiddlypwa-self-pair-ticket'));
+	assert(pairSrc.includes('$:/temp/TiddlyPWAPairDeviceName'));
+	assert(pairSrc.includes('<$text text={{$:/temp/TiddlyPWAPairClaimDevice}}/>'));
+	assertEquals(pairSrc.includes('\u2014'), false, 'config-pair.tid must not contain em-dashes');
 });

@@ -77,12 +77,14 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							<span>Ticket:</span>
 							<code id=ticketboxcode></code>
 							<button id=ticketcopybtn type=button>Copy Ticket</button>
+							<span id=ticketcopystatus class=muted role=status></span>
 						</div>
 						<div class=ticket-row>
 							<span>Launch URL:</span>
 							<code id=ticketboxurl></code>
 							<button id=ticketlinkcopybtn type=button>Copy Link</button>
 							<a id=ticketopenlink target=_blank rel="noopener noreferrer">Open Link</a>
+							<span id=ticketlinkcopystatus class=muted role=status></span>
 						</div>
 						<div class=ticket-row>
 							<button id=ticketdismissbtn type=button>Dismiss</button>
@@ -95,6 +97,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 									<th scope=col>Note</th>
 									<th scope=col>Token</th>
 									<th scope=col>Salt</th>
+									<th scope=col>Devices</th>
 									<th scope=col>Content Size</th>
 									<th scope=col>App Files Size</th>
 									<th scope=col>Actions</th>
@@ -208,26 +211,40 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						const codeEl = document.getElementById('ticketboxcode');
 						const urlEl = document.getElementById('ticketboxurl');
 						const copyTicketBtn = document.getElementById('ticketcopybtn');
+						const copyTicketStatus = document.getElementById('ticketcopystatus');
 						const copyLinkBtn = document.getElementById('ticketlinkcopybtn');
+						const copyLinkStatus = document.getElementById('ticketlinkcopystatus');
 						const openLink = document.getElementById('ticketopenlink');
 						const dismissBtn = document.getElementById('ticketdismissbtn');
 						if (titleEl) titleEl.textContent = heading || 'One-time Re-enrollment Ticket';
 						if (metaEl) {
-							metaEl.textContent = 'Single-use ticket for wiki ' + token.slice(0, 12) + '... - expires ' + formatDate(expiresAt) + '. If it expires, click "Mint Re-enrollment Ticket" on that wiki row.';
+							metaEl.textContent = 'Single-use link for wiki ' + token.slice(0, 12) + '... - expires ' + formatDate(expiresAt) + '. Paste or open this link in your new browser to pair and sign in.';
 						}
 						if (codeEl) codeEl.textContent = ticket;
 						if (urlEl) urlEl.textContent = url;
 						if (openLink) openLink.href = url;
+						if (copyTicketStatus) copyTicketStatus.textContent = '';
+						if (copyLinkStatus) copyLinkStatus.textContent = '';
 						if (copyTicketBtn) {
 							copyTicketBtn.onclick = async () => {
-								await navigator.clipboard.writeText(ticket).catch(() => {});
-								setStatus('Re-enrollment ticket copied to clipboard.', 'ok');
+								try {
+									await navigator.clipboard.writeText(ticket);
+									if (copyTicketStatus) copyTicketStatus.textContent = 'Copied';
+									setStatus('Pairing ticket copied to clipboard.', 'ok');
+								} catch (_e) {
+									if (copyTicketStatus) copyTicketStatus.textContent = 'Copy failed';
+								}
 							};
 						}
 						if (copyLinkBtn) {
 							copyLinkBtn.onclick = async () => {
-								await navigator.clipboard.writeText(url).catch(() => {});
-								setStatus('Re-enrollment link copied to clipboard.', 'ok');
+								try {
+									await navigator.clipboard.writeText(url);
+									if (copyLinkStatus) copyLinkStatus.textContent = 'Copied';
+									setStatus('Pairing link copied to clipboard.', 'ok');
+								} catch (_e) {
+									if (copyLinkStatus) copyLinkStatus.textContent = 'Copy failed';
+								}
 							};
 						}
 						if (dismissBtn) {
@@ -526,7 +543,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						const { wikis } = await resp.json();
 						const wikirows = document.getElementById('wikirows');
 						wikirows.replaceChildren();
-						for (const { token, note, salt, tidsize, reauthRequired } of wikis) {
+						for (const { token, note, salt, tidsize, reauthRequired, activeDeviceCount } of wikis) {
 							const tr = document.createElement('tr');
 							const noteTd = document.createElement('td');
 							noteTd.textContent = note ?? '-';
@@ -551,6 +568,10 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							const saltTd = document.createElement('td');
 							saltTd.innerText = salt ?? '-';
 							tr.appendChild(saltTd);
+							const devCount = Number(activeDeviceCount) || 0;
+							const devTd = document.createElement('td');
+							devTd.innerText = devCount === 1 ? '1 paired' : (devCount + ' paired');
+							tr.appendChild(devTd);
 							const tidsizeTd = document.createElement('td');
 							tidsizeTd.innerText = tidsize > 0 ? formatBytes(tidsize) : '-';
 							tr.appendChild(tidsizeTd);
@@ -566,6 +587,9 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							const btnOpen = document.createElement('button');
 							btnOpen.type = 'button';
 							btnOpen.innerText = 'Open App';
+							if (devCount > 0) {
+								btnOpen.title = 'Open wiki on an already-paired browser. Use Pair New Browser for a new browser or device.';
+							}
 							btnOpen.onclick = () => {
 								window.open(wikiLaunchUrl(token), '_blank', 'noopener,noreferrer');
 							};
@@ -608,13 +632,14 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							btnsTd.appendChild(btnDel);
 							const btnPair = document.createElement('button');
 							btnPair.type = 'button';
-							btnPair.innerText = 'Pair Link';
+							btnPair.innerText = 'Pair New Browser';
+							btnPair.title = 'Generate a one-time pairing link to sign in on another browser or device';
 							btnPair.onclick = async () => {
 								const pResp = await serverReq({ op: 'admin_pairing_ticket', token });
 								if (!pResp) return;
 								const { ticket, expiresAt } = await pResp.json();
 								if (!ticket) return;
-								showReenrollmentTicket(token, ticket, expiresAt, 'Pairing ticket minted');
+								showReenrollmentTicket(token, ticket, expiresAt, 'One-time pairing link ready');
 							};
 							btnsTd.appendChild(btnPair);
 							tr.appendChild(btnsTd);

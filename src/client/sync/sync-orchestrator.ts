@@ -6,7 +6,7 @@
 
 import { SKINNY_IMAGE_PLACEHOLDER_URI } from '../blobs/blob-manager.ts';
 import type { ExtendedConflictMeta } from '../conflicts/conflict-manager.ts';
-import { handleDeviceUnregistered } from '../pwa/devices-sharing.ts';
+import { handleDevicePairingRequired } from '../pwa/devices-sharing.ts';
 import { processInChunks } from '../shared/blob_cache.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
@@ -683,8 +683,10 @@ export async function syncOneUnlocked(
 					if (resp.status === 401 && errCode === 'EREPLAY' && !retriedReplay) {
 						return await doPost(retriedTimeSync, true);
 					}
-					if (errCode === 'EDEVICEUNREGISTERED') {
-						handleDeviceUnregistered(host, server);
+					if (errCode === 'EPAIRINGREQUIRED') {
+						handleDevicePairingRequired(host, server, 'EPAIRINGREQUIRED');
+					} else if (errCode === 'EDEVICEUNREGISTERED') {
+						handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
 					} else if (errCode === 'EDEVICEREVOKED') {
 						await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 					}
@@ -1542,7 +1544,7 @@ export async function syncManyUnlocked(
 				}
 				hadSuccess = true;
 			} catch (e) {
-				const err = e as { name?: string; message?: string } | null;
+				const err = e as { name?: string; message?: string; code?: string } | null;
 				if (err?.name === 'AbortError') {
 					lastError = 'Sync cancelled or timed out';
 				} else if (err?.name === 'FetchError') {
@@ -1554,6 +1556,13 @@ export async function syncManyUnlocked(
 						console.error(e);
 						host.hadFetchError = true;
 					}
+				} else if (
+					err?.code === 'EPAIRINGREQUIRED' ||
+					err?.code === 'EDEVICEUNREGISTERED' ||
+					err?.code === 'EDEVICEREVOKED' ||
+					err?.code === 'EUPGRADEREQUIRED'
+				) {
+					lastError = err?.message || String(e);
 				} else {
 					lastError = err?.message || String(e);
 					host.logger.alert(`Could not sync with server "${server.url}"!`, e);

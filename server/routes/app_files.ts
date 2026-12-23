@@ -145,12 +145,14 @@ export async function handleAppFile(
 		return ctx.preflightResp('GET, HEAD, OPTIONS');
 	}
 	if (filename === 'bootstrap.json') {
+		const activeDeviceCount = ctx.db.listWikiDevices(wiki.token).filter((d) => d.revoked_at === null).length;
 		return Response.json({
 			endpoint: ctx.basepath + '/tid.dly',
 			state: (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh',
 			salt: wiki.salt,
 			keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
 			keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
+			pairingRequired: activeDeviceCount > 0 || wiki.reauth_required === 1,
 		}, { headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' } });
 	}
 	if (filename === 'manifest.webmanifest') {

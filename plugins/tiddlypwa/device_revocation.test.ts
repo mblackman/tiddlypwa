@@ -36,6 +36,7 @@ Deno.test('handleDeviceRevoked(wipeRequested: false) locks vault while keys are 
 	const wiki = makeMockWiki();
 	const broadcastEvents: Array<Record<string, unknown>> = [];
 	let sessionCleared = false;
+	let deviceCleared = false;
 	let realtimeStoppedWith: string | null = null;
 	const lockVaultCalls: Array<{
 		opts?: { reason?: string; fromBroadcast?: boolean };
@@ -57,6 +58,13 @@ Deno.test('handleDeviceRevoked(wipeRequested: false) locks vault while keys are 
 		watcherSignKey: makeFakeKey(),
 		watcherPubKeyB64: 'pub',
 		biometricSession: { mode: 'biometric_prf' },
+		_localDeviceIdentity: { deviceId: 'revoked-dev-id' },
+		store: {
+			clearDevice() {
+				deviceCleared = true;
+				return Promise.resolve();
+			},
+		},
 		stopRealtimeMonitor(reason?: string) {
 			realtimeStoppedWith = reason ?? null;
 		},
@@ -87,6 +95,8 @@ Deno.test('handleDeviceRevoked(wipeRequested: false) locks vault while keys are 
 	await handleDeviceRevoked(host, { wipeRequested: false });
 
 	assertEquals(sessionCleared, true);
+	assertEquals(deviceCleared, true, 'handleDeviceRevoked must clear permanently revoked device identity');
+	assertEquals(host._localDeviceIdentity, undefined);
 	assertEquals(realtimeStoppedWith, 'disabled');
 	assertEquals(lockVaultCalls.length, 1, 'Expected handleDeviceRevoked to invoke host.lockVault once');
 	const lockVaultCall = lockVaultCalls[0];

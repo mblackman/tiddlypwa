@@ -2,14 +2,20 @@
 // deno-lint-ignore-file no-explicit-any
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { createConflictTiddler, resolveConflictSync } from '../../src/client/conflicts/conflict-manager.ts';
+import { updatePairUrl } from '../../src/client/crypto/session.ts';
 import {
 	approveActivePairing,
 	cancelActivePairing,
+	cancelInWikiSelfPairing,
 	extractHalftokenFromPathname,
+	formatPairingCountdown,
 	lookupPairingCodeForApproval,
 	onPairingRequestEvent,
+	parsePairingInput,
 	runNewDevicePairingFlow,
+	startInWikiSelfPairing,
 	startPairingSession,
+	submitManualPairingTicket,
 } from '../../src/client/pwa/pairing-client.ts';
 import {
 	buildSseUrl,
@@ -719,16 +725,47 @@ Deno.test('pairing-client.ts: Flow A (init/claim/approve/complete) & Flow B (req
 		}
 		assert(statusHtmlB.some((h) => h.includes('PAIR9999')), 'Flow B status must render short code');
 
-		// Device A enters the 8-char code and approves without DEK
-		wikiA.addTiddler({ title: '$:/temp/TiddlyPWAPairApproveCode', text: 'PAIR9999' });
+		// Device A enters the 8-char code, customizes device name, and approves without DEK
+		wikiA.addTiddler({ title: '$:/temp/TiddlyPWAPairApproveCode', text: 'pair-9999' });
 		await lookupPairingCodeForApproval(hostA);
 		assertEquals(wikiA.getTiddlerText('$:/status/TiddlyPWAPairStatus'), 'claimed');
+		wikiA.addTiddler({ title: '$:/temp/TiddlyPWAPairDeviceName', text: 'Work Firefox' });
 		await approveActivePairing(hostA, { includeDek: false });
 
 		const completedB = await flowBPromise;
 		assert(completedB, 'Flow B must complete cleanly');
 		assertEquals(completedB.wikiToken, wikiToken);
 		assertEquals(completedB.dek, null);
+		assertEquals(completedB.approvedDeviceName, 'Work Firefox');
+
+		// --- Helper & Regression Checks ---
+		assertEquals(parsePairingInput('https://example.com/abc/app.html#pair=sess12345678.sec999'), {
+			kind: 'pair_url',
+			sessionId: 'sess12345678',
+			qrSec: 'sec999',
+		});
+		assertEquals(
+			parsePairingInput('https://example.com/abc/app.html#token=tok123&ticket=ticket_value_0123456789'),
+			{
+				kind: 'ticket',
+				ticket: 'ticket_value_0123456789',
+				token: 'tok123',
+			},
+		);
+		assertEquals(parsePairingInput('ab12 cd34'), { kind: 'short_code', code: 'AB12-CD34' });
+		assertEquals(formatPairingCountdown(1000 + 125_000, 1000), '2:05');
+
+		// updatePairUrl must NOT clobber an active E2EE #pair= session URL
+		await startPairingSession(hostA);
+		const activeUrl = wikiA.getTiddlerText('$:/temp/TiddlyPWAPairUrl');
+		assert(activeUrl.includes('#pair='));
+		await updatePairUrl({
+			...hostA,
+			db: {} as any,
+			getSyncServers: () => Promise.resolve([{ url: serverUrl, token: wikiToken }]),
+		});
+		assertEquals(wikiA.getTiddlerText('$:/temp/TiddlyPWAPairUrl'), activeUrl);
+		cancelActivePairing(hostA);
 
 		// --- Validation & Error Handling ---
 		// 1. Empty code lookup
@@ -781,6 +818,62 @@ Deno.test('pairing-client.ts: Flow A (init/claim/approve/complete) & Flow B (req
 			signal: ac.signal,
 		});
 		assertEquals(await abortedPromise, null);
+
+		// 7. In-wiki self-pairing recovery: startInWikiSelfPairing + submitManualPairingTicket
+		const wikiSelf = createSimpleTw().wiki;
+		wikiSelf.addTiddler({ title: '$:/status/TiddlyPWADeviceReenrollRequired', text: 'yes' });
+		let selfSyncTriggered = 0;
+		let selfRealtimeStarted = 0;
+		let selfRegisteredTicket: string | null = null;
+		const hostSelf: any = {
+			wiki: wikiSelf,
+			store: {
+				getDevice: () => Promise.resolve(null),
+				putDevice: () => Promise.resolve(),
+			},
+			getPrimarySyncServer: () => Promise.resolve({ url: serverUrl, token: wikiToken }),
+			getServerSyncKey: (s: any) => `${s.url}|${s.token}`,
+			getScopePath: () => `/${halftoken}/`,
+			ensureDeviceRegistered: () => {
+				selfRegisteredTicket = hostSelf._pendingPairingTicket || null;
+				return Promise.resolve();
+			},
+			updateSyncUiStatus: () => 'synced',
+			startRealtimeMonitor: () => {
+				selfRealtimeStarted++;
+			},
+			backgroundSync: () => {
+				selfSyncTriggered++;
+			},
+		};
+		// 7a. startInWikiSelfPairing generates code, Device A approves, clears reenroll flag & triggers sync
+		const selfPairPromise = startInWikiSelfPairing(hostSelf);
+		for (let i = 0; i < 40 && wikiSelf.getTiddlerText('$:/status/TiddlyPWASelfPairStatus') !== 'waiting'; i++) {
+			await new Promise((r) => origSetTimeout(r, 5));
+		}
+		assertEquals(wikiSelf.getTiddlerText('$:/status/TiddlyPWASelfPairStatus'), 'waiting');
+		const selfCode = wikiSelf.getTiddlerText('$:/temp/TiddlyPWASelfPairCode');
+		assertEquals(selfCode, 'PAIR9999');
+		wikiA.addTiddler({ title: '$:/temp/TiddlyPWAPairApproveCode', text: selfCode });
+		await lookupPairingCodeForApproval(hostA);
+		await approveActivePairing(hostA, { includeDek: false });
+		await selfPairPromise;
+		assertEquals(wikiSelf.getTiddlerText('$:/status/TiddlyPWADeviceReenrollRequired'), '');
+		assertEquals(selfSyncTriggered, 1);
+		assertEquals(selfRealtimeStarted, 1);
+
+		// 7b. submitManualPairingTicket rejects invalid input and accepts pasted Admin Pair Link
+		assertEquals(await submitManualPairingTicket(hostSelf, 'not-a-ticket'), false);
+		wikiSelf.addTiddler({ title: '$:/status/TiddlyPWADeviceReenrollRequired', text: 'yes' });
+		const okTicket = await submitManualPairingTicket(
+			hostSelf,
+			`https://wiki.example.com/${halftoken}/app.html#token=${wikiToken}&ticket=admin_ticket_0123456789abcdef`,
+		);
+		assertEquals(okTicket, true);
+		assertEquals(selfRegisteredTicket, 'admin_ticket_0123456789abcdef');
+		assertEquals(wikiSelf.getTiddlerText('$:/status/TiddlyPWADeviceReenrollRequired'), '');
+		assertEquals(selfSyncTriggered, 2);
+		cancelInWikiSelfPairing(hostSelf);
 	} finally {
 		cancelActivePairing(hostA);
 		(globalThis as any).setTimeout = origSetTimeout;

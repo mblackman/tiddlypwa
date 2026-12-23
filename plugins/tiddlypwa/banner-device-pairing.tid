@@ -1,0 +1,14 @@
+title: $:/plugins/mblackman/tiddlypwa/banner-device-pairing
+tags: $:/tags/PageTemplate
+
+<$reveal type="match" state="$:/status/TiddlyPWADeviceReenrollRequired" text="yes" tag="div">
+<div class="tc-plugin-reload-warning tiddlypwa-banner-warning" role="alert" data-testid="device-pairing-banner">
+  <div>
+    <strong>Browser approval required to sync:</strong>
+    This browser is not paired with your sync server yet. Pair it from a signed-in browser or apply a one-time Pair Link from the Server Admin Panel.
+    <$button message="tiddlypwa-open-devices" class="tc-btn-small" data-testid="device-pairing-banner-btn">
+      Pair This Browser
+    </$button>
+  </div>
+</div>
+</$reveal>

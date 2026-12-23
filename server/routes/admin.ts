@@ -311,7 +311,11 @@ export async function handleAdminRpc(
 				: Response.json({ error: 'EEXIST' }, { headers: noStoreHeaders, status: 404 });
 		}
 	} else if (op === 'list') {
-		resp = Response.json({ wikis: ctx.db.listWikis() }, { headers: ctx.corsHeaders(), status: 200 });
+		const wikis = ctx.db.listWikis().map((w) => ({
+			...w,
+			activeDeviceCount: ctx.db.listWikiDevices(w.token).filter((d) => d.revoked_at === null).length,
+		}));
+		resp = Response.json({ wikis }, { headers: ctx.corsHeaders(), status: 200 });
 	} else if (op === 'create') {
 		const { note } = data;
 		if (note !== undefined && (typeof note !== 'string' || note.length > 1024)) {

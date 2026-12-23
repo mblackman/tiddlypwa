@@ -498,7 +498,7 @@ Deno.test('wiki asset serving: unseeded wiki falls back to bundled default app',
 Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', async () => {
 	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 
-	// Before any authcode is stored on server, verify_auth reports hasAuthcode: false
+	// Before any authcode is stored on server, verify_auth reports hasAuthcode: false, pairingRequired: false
 	const freshRes = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -506,13 +506,34 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 		}),
 	);
 	assertEquals(freshRes.status, 200);
-	assertEquals(await freshRes.json(), { ok: true, hasAuthcode: false });
+	assertEquals(await freshRes.json(), {
+		ok: true,
+		hasAuthcode: false,
+		deviceRegistered: false,
+		pairingRequired: false,
+	});
+
+	// bootstrap.json reports pairingRequired: false while 0 active devices exist
+	const halftoken = tok.slice(0, tok.length / 2);
+	const freshBoot = await app.handle(new Request(`http://example.com/${halftoken}/bootstrap.json`));
+	assertEquals(freshBoot.status, 200);
+	assertEquals((await freshBoot.json()).pairingRequired, false);
 
 	// Register device and bind authcode via sync
 	await registerTestDevice(app, tok, 'real-authcode', TEST_DEV);
 	await syncPull(tok, 'real-authcode', 0);
 
-	// Matching authcode succeeds
+	// bootstrap.json now reports pairingRequired: true and admin list reports activeDeviceCount: 1
+	const activeBoot = await app.handle(new Request(`http://example.com/${halftoken}/bootstrap.json`));
+	assertEquals(activeBoot.status, 200);
+	assertEquals((await activeBoot.json()).pairingRequired, true);
+	const listRes = await api({ op: 'list', atoken: 'test' });
+	const listedWiki = (listRes.wikis as Array<{ token: string; activeDeviceCount?: number }>).find((w) =>
+		w.token === tok
+	);
+	assertEquals(listedWiki?.activeDeviceCount, 1);
+
+	// Matching authcode without device proof succeeds and reports pairingRequired: true
 	const okRes = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -520,7 +541,35 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 		}),
 	);
 	assertEquals(okRes.status, 200);
-	assertEquals(await okRes.json(), { ok: true, hasAuthcode: true });
+	assertEquals(await okRes.json(), {
+		ok: true,
+		hasAuthcode: true,
+		deviceRegistered: false,
+		pairingRequired: true,
+	});
+
+	// Matching authcode WITH registered device proof reports deviceRegistered: true, pairingRequired: false
+	const verifyBody = JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'real-authcode' });
+	const { headers: signedHeaders } = await buildTestDeviceHeaders(TEST_DEV, {
+		method: 'POST',
+		pathname: '/tid.dly',
+		op: 'verify_auth',
+		bodyStr: verifyBody,
+	});
+	const registeredRes = await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			headers: signedHeaders,
+			body: verifyBody,
+		}),
+	);
+	assertEquals(registeredRes.status, 200);
+	assertEquals(await registeredRes.json(), {
+		ok: true,
+		hasAuthcode: true,
+		deviceRegistered: true,
+		pairingRequired: false,
+	});
 
 	// Wrong authcode is rejected with 401 EAUTH
 	const badRes = await app.handle(

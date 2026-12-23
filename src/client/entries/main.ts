@@ -702,6 +702,27 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				);
 			});
 			on('tiddlypwa-pair-cancel', () => pairingClient.cancelActivePairing(this));
+			on(
+				'tiddlypwa-pair-copy-link',
+				() => pairingClient.copyActivePairingLink(this).catch((e) => console.warn('Failed to copy pairing link:', e)),
+			);
+			on(
+				'tiddlypwa-self-pair-start',
+				() => pairingClient.startInWikiSelfPairing(this).catch((e) => console.warn('Failed to start self-pairing:', e)),
+			);
+			on('tiddlypwa-self-pair-cancel', () => pairingClient.cancelInWikiSelfPairing(this));
+			on(
+				'tiddlypwa-self-pair-copy-code',
+				() => pairingClient.copySelfPairingCode(this).catch((e) => console.warn('Failed to copy pairing code:', e)),
+			);
+			on(
+				'tiddlypwa-self-pair-ticket',
+				(evt) =>
+					pairingClient
+						.submitManualPairingTicket(this, typeof evt?.param === 'string' ? evt.param : undefined)
+						.catch((e) => console.warn('Failed to apply pairing ticket:', e)),
+			);
+			on('tiddlypwa-open-devices', () => pairingClient.openDevicesView(this));
 			on('tiddlypwa-open-share-dialog', (evt) => {
 				const po = evt?.paramObject as Record<string, string> | undefined;
 				return this.openShareDialog(String(evt?.param || po?.title || '')).catch((e) =>

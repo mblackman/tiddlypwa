@@ -206,7 +206,9 @@ test.describe('PWA surfaces & auth flows', () => {
 			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
 			await cpA.getByTestId('pair-start-btn').click();
 
-			// Verify QR SVG is rendered inside .tiddlypwa-qr-mat and URL uses #pair= (no raw token/key)
+			// Verify Copy Pairing Link, countdown, QR SVG, and zero-secret #pair= URL
+			await expect(cpA.getByTestId('pair-copy-link-btn')).toBeVisible({ timeout: 15_000 });
+			await expect(cpA.getByTestId('pair-countdown')).toBeVisible();
 			const qrSvg = cpA.locator('.tiddlypwa-qr-mat svg');
 			await expect(qrSvg).toBeVisible({ timeout: 15_000 });
 			const pairUrl = String((await getTiddler(pageA, '$:/temp/TiddlyPWAPairUrl'))?.text ?? '').trim();
@@ -214,13 +216,15 @@ test.describe('PWA surfaces & auth flows', () => {
 			expect(pairUrl).not.toContain('key=');
 			expect(pairUrl).not.toContain(wiki.token);
 
-			// Open E2EE pairing URL on Device B -> Device B claims session and Device A shows approval + 6-digit SAS
+			// Open E2EE pairing URL on Device B -> Device B shows 6-digit SAS and Device A shows banner + approval card
 			const pageB = await ctxB.newPage();
 			await pageB.goto(pairUrl, { waitUntil: 'domcontentloaded' });
 
+			await expect(pageA.getByTestId('pair-request-banner')).toBeVisible({ timeout: 20_000 });
 			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 20_000 });
 			const sasCode = ((await cpA.getByTestId('pair-sas-code').textContent()) ?? '').trim();
 			expect(sasCode).toMatch(/^\d{3}-\d{3}$/);
+			await expect(pageB.getByTestId('pair-modal-sas-code')).toHaveText(sasCode, { timeout: 15_000 });
 
 			// Approve & Unlock on Device A -> Device B unwraps DEK without typing passphrase and syncs content
 			await cpA.getByTestId('pair-approve-unlock-btn').click();
@@ -230,6 +234,103 @@ test.describe('PWA surfaces & auth flows', () => {
 			await expect
 				.poll(async () => (await getTiddler(pageB, 'PairedFromDeviceA'))?.text, { timeout: 20_000 })
 				.toBe('Synced via E2EE ECDH QR pairing flow.');
+		} finally {
+			await Promise.all([ctxA.close(), ctxB.close()]);
+		}
+	});
+
+	test('Flow B pairing-first modal on fresh browser pairs via 8-char code with custom device name', async ({ browser, server }) => {
+		const wiki = await server.createWiki('flow-b-pairing');
+		const passphrase = 'flow-b-pairing-passphrase-2026!';
+
+		const ctxA = await browser.newContext();
+		const ctxB = await browser.newContext();
+		try {
+			const pageA = await ctxA.newPage();
+			await unlockFreshWiki(pageA, wiki, passphrase);
+			await waitForServiceWorkerControlled(pageA);
+			await waitForSyncIdle(pageA);
+
+			await putTiddler(pageA, {
+				title: 'PairedViaFlowBNote',
+				text: 'Synced after Flow B 8-character code approval.',
+			});
+			await waitForSyncIdle(pageA);
+
+			// Fresh browser B opens wiki URL with NO #ticket= and NO #pair= -> sees pairing-first screen
+			const pageB = await ctxB.newPage();
+			await pageB.goto(wiki.url, { waitUntil: 'domcontentloaded' });
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
+			await pageB.getByTestId('unlock-pair-existing-device-btn').click();
+
+			const codeEl = pageB.getByTestId('pair-modal-code');
+			await expect(codeEl).toBeVisible({ timeout: 15_000 });
+			const shortCode = ((await codeEl.textContent()) ?? '').trim();
+			expect(shortCode).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+			// Signed-in browser A enters the 8-char code directly in Devices (no hidden accordion), customizes name, and approves
+			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
+			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
+			await cpA.locator('[data-testid="pair-approve-code-input"] input').fill(shortCode);
+			await cpA.getByTestId('pair-lookup-code-btn').click();
+
+			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 15_000 });
+			await cpA.locator('[data-testid="pair-device-name-input"] input').fill('Desktop Secondary');
+			await cpA.getByTestId('pair-approve-unlock-btn').click();
+
+			// Browser B unlocks automatically, syncs content, and adopts the approved device name
+			await waitForWikiReady(pageB, { timeout: 30_000 });
+			await waitForSyncIdle(pageB);
+			await expect
+				.poll(async () => (await getTiddler(pageB, 'PairedViaFlowBNote'))?.text, { timeout: 20_000 })
+				.toBe('Synced after Flow B 8-character code approval.');
+			expect((await getTiddler(pageB, '$:/status/TiddlyPWADeviceName'))?.text).toBe('Desktop Secondary');
+		} finally {
+			await Promise.all([ctxA.close(), ctxB.close()]);
+		}
+	});
+
+	test('Pre-unlock verify_auth guard intercepts manual login without ticket and accepts pasted Admin Pair Link', async ({ browser, server }) => {
+		const wiki = await server.createWiki('pre-unlock-guard');
+		const passphrase = 'pre-unlock-guard-passphrase-2026!';
+
+		const ctxA = await browser.newContext();
+		const ctxB = await browser.newContext();
+		try {
+			const pageA = await ctxA.newPage();
+			await unlockFreshWiki(pageA, wiki, passphrase);
+			await waitForSyncIdle(pageA);
+			await putTiddler(pageA, {
+				title: 'GuardedSyncNote',
+				text: 'Only visible once browser is properly paired.',
+			});
+			await waitForSyncIdle(pageA);
+
+			// Fresh browser B opens wiki URL with token but NO ticket, switches to manual login, and submits password
+			const pageB = await ctxB.newPage();
+			await pageB.goto(wiki.urlWithToken, { waitUntil: 'domcontentloaded' });
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
+			await pageB.locator('[data-testid="pair-modal-alt-details"] > summary').click();
+			await pageB.getByTestId('unlock-manual-signin-btn').click();
+
+			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 10_000 });
+			await pageB.locator('#tiddlypwa-password').fill(passphrase);
+			await pageB.locator('.tiddlypwa-form button[type="submit"]').click();
+
+			// Modal MUST stay open on post_auth_approve (never booting into an empty wiki with an EPAIRINGREQUIRED alert!)
+			await expect(pageB.getByTestId('pair-modal-post_auth_approve')).toBeVisible({ timeout: 20_000 });
+
+			// Paste a one-time Admin Pair Link directly into the modal -> unlocks and syncs cleanly
+			const ticket = await wiki.mintPairingTicket();
+			const adminPairLink = `${wiki.url}#token=${encodeURIComponent(wiki.token)}&ticket=${encodeURIComponent(ticket)}`;
+			await pageB.getByTestId('pair-modal-paste-input').fill(adminPairLink);
+			await pageB.getByTestId('pair-modal-paste-submit').click();
+
+			await waitForWikiReady(pageB, { timeout: 30_000 });
+			await waitForSyncIdle(pageB);
+			await expect
+				.poll(async () => (await getTiddler(pageB, 'GuardedSyncNote'))?.text, { timeout: 20_000 })
+				.toBe('Only visible once browser is properly paired.');
 		} finally {
 			await Promise.all([ctxA.close(), ctxB.close()]);
 		}

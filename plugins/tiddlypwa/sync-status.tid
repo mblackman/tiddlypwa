@@ -15,8 +15,13 @@ title: $:/plugins/mblackman/tiddlypwa/sync-status
 <div class="tiddlypwa-callout-danger tiddlypwa-status-callout">
 <div class="tiddlypwa-status-callout-row">
 <div><strong>Last sync failed:</strong> {{$:/status/TiddlyPWALastSyncError}}</div>
+<$reveal type="match" state="$:/status/TiddlyPWADeviceReenrollRequired" text="yes">
+<$button message="tiddlypwa-open-devices" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="sync-status-pair-btn">Pair This Browser</$button>
+</$reveal>
+<$reveal type="nomatch" state="$:/status/TiddlyPWADeviceReenrollRequired" text="yes">
 <$reveal type="nomatch" state="$:/status/TiddlyPWASyncing" text="yes">
 <$button message="tiddlypwa-sync" class="tiddlypwa-btn tiddlypwa-btn-primary">Retry now</$button>
+</$reveal>
 </$reveal>
 </div>
 </div>

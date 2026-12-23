@@ -2,20 +2,80 @@ title: $:/plugins/mblackman/tiddlypwa/config-pair
 
 \define tv-wikilinks() no
 
+<$reveal type="match" state="$:/status/TiddlyPWADeviceReenrollRequired" text="yes" tag="div">
+<div class="tiddlypwa-card tiddlypwa-callout-warning" data-testid="self-pair-card">
+<div class="tiddlypwa-card-header">
+<h3 class="tiddlypwa-card-title">Pair This Browser to Resume Syncing</h3>
+</div>
+<p class="tiddlypwa-card-desc">Your local notes are safe. Approve this browser from an already signed-in browser or paste a one-time Pair Link from your Server Admin Panel to connect syncing.</p>
+
+<$reveal type="match" state="$:/status/TiddlyPWASelfPairStatus" text="waiting" tag="div">
+<div class="tiddlypwa-pair-code-box" data-testid="self-pair-waiting-box">
+<code class="tiddlypwa-pair-code-display" data-testid="self-pair-code">{{$:/temp/TiddlyPWASelfPairCode}}</code>
+<span class="tiddlypwa-copy-group">
+<$button message="tiddlypwa-self-pair-copy-code" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="self-pair-copy-btn">Copy Code</$button>
+<span class="tiddlypwa-copy-status" role="status" data-testid="self-pair-copy-status">{{$:/temp/TiddlyPWASelfPairCopyStatus}}</span>
+</span>
+</div>
+<ol class="tiddlypwa-pair-steps">
+<li>On your signed-in browser, open <strong>Control Panel &rarr; Storage and Sync &rarr; Devices</strong>.</li>
+<li>Paste this code under <strong>Approve a Browser by Code</strong> and click <strong>Approve &amp; Unlock</strong> (or <strong>Approve Only</strong>).</li>
+</ol>
+<p class="tiddlypwa-pair-countdown tiddlypwa-tabular-nums">Expires in {{$:/temp/TiddlyPWASelfPairCountdown}}</p>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-self-pair-cancel" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="self-pair-cancel-btn">Cancel</$button>
+</div>
+</$reveal>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWASelfPairStatus" text="waiting" tag="div">
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-self-pair-start" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="self-pair-start-btn">Get 8-Character Approval Code</$button>
+</div>
+</$reveal>
+
+<details class="tiddlypwa-details tiddlypwa-details-compact" data-testid="self-pair-ticket-details">
+<summary>Lost access to other devices? Paste an Admin Pair Link or ticket</summary>
+<div class="tiddlypwa-details-body">
+<p class="tiddlypwa-text-muted">Sign in to your Server Admin Panel, click <strong>Pair New Browser</strong> for this wiki, and paste the link or ticket below.</p>
+<div class="tiddlypwa-inline-form">
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Admin Pair Link or one-time ticket</span>
+<span data-testid="self-pair-ticket-input">
+<$edit-text tiddler="$:/temp/TiddlyPWASelfPairTicket" tag="input" type="text" placeholder="https://...#token=...&ticket=..." class="tiddlypwa-input" />
+</span>
+</label>
+<div class="tiddlypwa-actions-row">
+<$button message="tiddlypwa-self-pair-ticket" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="self-pair-ticket-submit">Apply Pairing Ticket</$button>
+</div>
+</div>
+</div>
+</details>
+</div>
+</$reveal>
+
+<$reveal type="nomatch" state="$:/status/TiddlyPWADeviceReenrollRequired" text="yes" tag="div">
 <div class="tiddlypwa-card">
 <div class="tiddlypwa-card-header">
-<h3 class="tiddlypwa-card-title">Pair a New Device</h3>
+<h3 class="tiddlypwa-card-title">Pair a New Browser or Device</h3>
 </div>
 <$reveal type="lteq" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
-<p class="tiddlypwa-callout-info">Connect a sync server in the <strong>Sync</strong> tab first to pair additional phones, tablets, or browsers.</p>
+<p class="tiddlypwa-callout-info">Connect a sync server in the <strong>Sync</strong> tab first to pair additional browsers, phones, or tablets.</p>
 </$reveal>
 <$reveal type="gt" state="$:/status/TiddlyPWAServerCount" text="0" tag="div">
-<p class="tiddlypwa-card-desc">Pair a new phone, tablet, or browser using end-to-end encrypted ECDH handoff. No raw password or encryption key is ever placed in the QR code or seen by the server.</p>
+<p class="tiddlypwa-card-desc">Pair another browser on this computer or a mobile device using end-to-end encrypted ECDH handoff. No raw password or encryption key is ever placed in the link or QR code.</p>
 
 <$reveal type="match" state="$:/status/TiddlyPWAPairStatus" text="claimed" tag="div">
 <div class="tiddlypwa-callout-warning" data-testid="pair-approval-card">
-<p><strong>Approve new device:</strong> {{$:/temp/TiddlyPWAPairClaimDevice}}</p>
-<$reveal type="nomatch" state="$:/temp/TiddlyPWAPairSasCode" text="" tag="p">Verify this 6-digit code matches the new device: <code style="font-size:1.2rem;font-weight:bold;" data-testid="pair-sas-code">{{$:/temp/TiddlyPWAPairSasCode}}</code></$reveal>
+<p><strong>Approve new browser:</strong> <$text text={{$:/temp/TiddlyPWAPairClaimDevice}}/></p>
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAPairSasCode" text="" tag="p">Verify this 6-digit code matches the new browser: <code class="tiddlypwa-pair-code-inline" data-testid="pair-sas-code"><$text text={{$:/temp/TiddlyPWAPairSasCode}}/></code></$reveal>
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAPairMatchedCode" text="" tag="p">Matched pairing code: <code class="tiddlypwa-pair-code-inline" data-testid="pair-matched-code"><$text text={{$:/temp/TiddlyPWAPairMatchedCode}}/></code></$reveal>
+<label class="tiddlypwa-field">
+<span class="tiddlypwa-field-label">Device name (optional)</span>
+<span class="tiddlypwa-field-hint">Customize how this browser appears in Connected Devices (e.g. Work Firefox).</span>
+<span data-testid="pair-device-name-input">
+<$edit-text tiddler="$:/temp/TiddlyPWAPairDeviceName" tag="input" type="text" placeholder="e.g. Work Firefox" class="tiddlypwa-input" />
+</span>
+</label>
 <div class="tiddlypwa-actions-row">
 <$button class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="pair-approve-unlock-btn">
 <$action-sendmessage $message="tiddlypwa-pair-approve" includeDek="yes" />
@@ -23,7 +83,7 @@ Approve &amp; Unlock
 </$button>
 <$button class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="pair-approve-device-only-btn">
 <$action-sendmessage $message="tiddlypwa-pair-approve" includeDek="no" />
-Approve Device Only
+Approve Only (Require Password)
 </$button>
 <$button message="tiddlypwa-pair-cancel" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="pair-cancel-btn">Cancel</$button>
 </div>
@@ -32,14 +92,29 @@ Approve Device Only
 
 <$reveal type="match" state="$:/status/TiddlyPWAPairStatus" text="waiting" tag="div">
 <div class="tiddlypwa-pair-container" data-testid="pair-waiting-box">
+<div class="tiddlypwa-pair-link-section">
+<p class="tiddlypwa-pair-section-title"><strong>Another browser on this computer</strong></p>
+<p class="tiddlypwa-text-muted">Copy this one-time link and paste it into the address bar of your other browser.</p>
+<div class="tiddlypwa-actions-row tiddlypwa-actions-center">
+<span class="tiddlypwa-copy-group">
+<$button message="tiddlypwa-pair-copy-link" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="pair-copy-link-btn">Copy Pairing Link</$button>
+<span class="tiddlypwa-copy-status" role="status" data-testid="pair-copy-link-status">{{$:/temp/TiddlyPWAPairCopyStatus}}</span>
+</span>
+</div>
+</div>
 <$reveal type="nomatch" state="$:/temp/TiddlyPWAPairUrl" text="" tag="div">
+<div class="tiddlypwa-pair-qr-section">
+<p class="tiddlypwa-pair-section-title"><strong>Or scan on a phone or tablet</strong></p>
 <div class="tiddlypwa-qr-mat">
 <$macrocall $name="tiddlypwa-qrcode" text={{$:/temp/TiddlyPWAPairUrl}} margin="2" ecLevel="L" />
 </div>
+</div>
 </$reveal>
-<p class="tiddlypwa-text-muted">Scan this QR code with your new device to pair.</p>
-<div class="tiddlypwa-actions-row">
-<$button message="tiddlypwa-pair-start" class="tiddlypwa-btn tiddlypwa-btn-secondary">Regenerate Code</$button>
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAPairCountdown" text="" tag="p">
+<span class="tiddlypwa-pair-countdown tiddlypwa-tabular-nums" data-testid="pair-countdown">Expires in {{$:/temp/TiddlyPWAPairCountdown}}</span>
+</$reveal>
+<div class="tiddlypwa-actions-row tiddlypwa-actions-center">
+<$button message="tiddlypwa-pair-start" class="tiddlypwa-btn tiddlypwa-btn-secondary">Regenerate Link</$button>
 <$button message="tiddlypwa-pair-cancel" class="tiddlypwa-btn tiddlypwa-btn-secondary">Cancel</$button>
 </div>
 </div>
@@ -47,26 +122,32 @@ Approve Device Only
 
 <$reveal type="nomatch" state="$:/status/TiddlyPWAPairStatus" text="waiting" tag="div">
 <$reveal type="nomatch" state="$:/status/TiddlyPWAPairStatus" text="claimed" tag="div">
+<div class="tiddlypwa-pair-split">
+<div class="tiddlypwa-pair-option">
+<h4 class="tiddlypwa-subsection-title">Start from this browser</h4>
+<p class="tiddlypwa-text-muted">Best for pairing another browser on this desktop (copy link) or a phone/tablet (QR code).</p>
 <div class="tiddlypwa-actions-row">
-<$button message="tiddlypwa-pair-start" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="pair-start-btn">Generate Pairing QR &amp; Code</$button>
+<$button message="tiddlypwa-pair-start" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="pair-start-btn">Create Pairing Link &amp; QR</$button>
 </div>
-</$reveal>
-</$reveal>
-
-<details class="tiddlypwa-details tiddlypwa-details-compact" data-testid="pair-approve-code-details">
-<summary>Approve a Device by Code</summary>
-<div class="tiddlypwa-details-body">
-<p class="tiddlypwa-text-muted">If your new device (such as an installed iOS PWA or desktop Firefox) showed an 8-character pairing code, enter it here to review and approve it.</p>
+</div>
+<div class="tiddlypwa-pair-option" data-testid="pair-approve-code-section">
+<h4 class="tiddlypwa-subsection-title">Approve a Browser by Code</h4>
+<p class="tiddlypwa-text-muted">If your new browser is showing an 8-character code, paste it below to review and approve.</p>
 <div class="tiddlypwa-inline-form">
 <label class="tiddlypwa-field">
 <span class="tiddlypwa-field-label">8-character pairing code</span>
-<$edit-text tiddler="$:/temp/TiddlyPWAPairApproveCode" tag="input" type="text" placeholder="XXXX-XXXX" class="tiddlypwa-input" />
+<span data-testid="pair-approve-code-input">
+<$edit-text tiddler="$:/temp/TiddlyPWAPairApproveCode" tag="input" type="text" placeholder="XXXX-XXXX" class="tiddlypwa-input tiddlypwa-code-input" />
+</span>
 </label>
 <div class="tiddlypwa-actions-row">
 <$button message="tiddlypwa-pair-lookup-code" class="tiddlypwa-btn tiddlypwa-btn-primary" data-testid="pair-lookup-code-btn">Look Up Device</$button>
 </div>
 </div>
 </div>
-</details>
+</div>
+</$reveal>
+</$reveal>
 </$reveal>
 </div>
+</$reveal>

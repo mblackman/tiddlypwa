@@ -236,7 +236,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 					globalThis.$tw!.syncadaptor.dropDb();
 				}),
 			]);
-			await expect(session.page.locator('#tiddlypwa-password')).toBeVisible({ timeout: 20_000 });
+			await expect(session.page.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
 
 			const rejoinTicket = await wiki.mintPairingTicket();
 			await session.page.goto('about:blank');

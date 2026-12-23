@@ -1,0 +1,18 @@
+title: $:/plugins/mblackman/tiddlypwa/banner-pair-request
+tags: $:/tags/PageTemplate
+
+\define tv-wikilinks() no
+
+<$reveal type="match" state="$:/status/TiddlyPWAPairStatus" text="claimed" tag="div">
+<$reveal type="nomatch" state="$:/temp/TiddlyPWAPairSasCode" text="" tag="div">
+<div class="tc-plugin-reload-warning tiddlypwa-banner-info" role="alert" data-testid="pair-request-banner">
+  <div>
+    <strong>Pairing request ready:</strong>
+    <$text text={{$:/temp/TiddlyPWAPairClaimDevice}}/> (code <code><$text text={{$:/temp/TiddlyPWAPairSasCode}}/></code>) is waiting for your approval.
+    <$button message="tiddlypwa-open-devices" class="tc-btn-small" data-testid="pair-request-banner-btn">
+      Review &amp; Approve
+    </$button>
+  </div>
+</div>
+</$reveal>
+</$reveal>

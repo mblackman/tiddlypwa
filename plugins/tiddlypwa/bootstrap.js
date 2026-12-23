@@ -700,6 +700,19 @@ Formatted with `deno fmt`.
 		 */
 		close() {
 			clearTimeout(this.modalTimeout);
+			if (this.pairingCountdownTimer) {
+				clearInterval(this.pairingCountdownTimer);
+				this.pairingCountdownTimer = null;
+			}
+			if (this._copyStatusTimer) {
+				if (this._copyStatusTimer) clearTimeout(this._copyStatusTimer);
+				this._copyStatusTimer = null;
+			}
+			if (this._pendingFormResolve) {
+				const resolveForm = this._pendingFormResolve;
+				this._pendingFormResolve = null;
+				resolveForm('');
+			}
 			this.scratchpadMode = false;
 			this.pendingQuickCapture = false;
 			this.abortGiveUpButton();
@@ -1475,6 +1488,412 @@ Formatted with `deno fmt`.
 		}
 
 		/**
+		 * Renders a dedicated pairing view inside the unlock modal (landing, waiting_code,
+		 * waiting_sas, post_auth_approve, or expired), hiding inactive form controls and
+		 * managing focus cleanly.
+		 * @param {Record<string, any>} opts
+		 * @returns {void}
+		 */
+		showPairingPanel(opts) {
+			this.clearBiometricPrompt();
+			this.showModal();
+			if (this.pairingCountdownTimer) {
+				clearInterval(this.pairingCountdownTimer);
+				this.pairingCountdownTimer = null;
+			}
+			if (this.pairingPanel && this.pairingPanel.parentNode) {
+				this.pairingPanel.parentNode.removeChild(this.pairingPanel);
+			}
+			this.bodyContent.hidden = true;
+			this.form.hidden = true;
+
+			const panel = dm('div', {
+				class: 'tiddlypwa-pair-modal-panel',
+				attributes: { 'data-testid': `pair-modal-${opts.view || 'panel'}` },
+			});
+			this.pairingPanel = panel;
+
+			const iconSvg = opts.view === 'waiting_sas'
+				? '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>'
+				: opts.view === 'expired'
+				? '<svg width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
+				: '<svg width="24" height="24" viewBox="0 0 24 24"><rect x="2" y="4" width="14" height="10" rx="2"/><path d="M6 18h6"/><rect x="14" y="10" width="8" height="11" rx="2"/></svg>';
+
+			const headerBlock = dm('div', { class: 'tiddlypwa-pair-modal-header' });
+			headerBlock.appendChild(dm('div', {
+				class: 'tiddlypwa-biometric-icon tiddlypwa-pair-modal-icon',
+				attributes: { 'aria-hidden': 'true' },
+				innerHTML: iconSvg,
+			}));
+			const heading = dm('h4', {
+				class: 'tiddlypwa-pair-modal-heading',
+				attributes: { tabindex: '-1' },
+				text: opts.title || 'Pair this browser',
+			});
+			headerBlock.appendChild(heading);
+
+			if (opts.description) {
+				headerBlock.appendChild(dm('p', {
+					class: 'tiddlypwa-pair-modal-desc',
+					text: opts.description,
+				}));
+			}
+			panel.appendChild(headerBlock);
+
+			const feedbackBox = dm('div', {
+				class: 'tiddlypwa-pair-modal-feedback',
+				attributes: { role: 'alert' },
+			});
+			if (opts.errorMessage) {
+				feedbackBox.appendChild(dm('p', { class: 'tiddlypwa-form-error', text: opts.errorMessage }));
+			}
+
+			/**
+			 * @param {string} text
+			 * @param {HTMLElement} statusEl
+			 */
+			const copyToClipboard = async (text, statusEl) => {
+				let ok = false;
+				try {
+					if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+						await navigator.clipboard.writeText(text);
+						ok = true;
+					}
+				} catch (_e) {
+					ok = false;
+				}
+				if (!ok) {
+					const prev = document.activeElement;
+					const ta = document.createElement('textarea');
+					ta.value = text;
+					ta.setAttribute('readonly', '');
+					ta.style.cssText = 'position:fixed;inset-block-start:0;opacity:0;';
+					document.body.append(ta);
+					ta.select();
+					try {
+						ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+					} catch (_e) {
+						ok = false;
+					} finally {
+						ta.remove();
+						/** @type {HTMLElement | null} */ (prev)?.focus?.({ preventScroll: true });
+					}
+				}
+				const msg = ok ? 'Copied' : 'Copy failed';
+				statusEl.textContent = '';
+				requestAnimationFrame(() => {
+					statusEl.textContent = this._lastCopyMsg === msg ? msg + '\u00A0' : msg;
+					this._lastCopyMsg = statusEl.textContent;
+				});
+				if (this._copyStatusTimer) clearTimeout(this._copyStatusTimer);
+				this._copyStatusTimer = setTimeout(() => {
+					statusEl.textContent = '';
+				}, 2000);
+			};
+
+			/**
+			 * @param {string} statusLabel
+			 * @param {number | undefined} expiresAt
+			 */
+			const appendWaitingProgress = (statusLabel, expiresAt) => {
+				const progressCard = dm('div', { class: 'tiddlypwa-modal-progress tiddlypwa-pair-progress-card' });
+				const row = dm('div', { class: 'tiddlypwa-modal-progress-row' });
+				const left = dm('span', { class: 'tiddlypwa-pair-status-label' });
+				left.appendChild(dm('span', { class: 'tiddlypwa-pair-pulse-dot', attributes: { 'aria-hidden': 'true' } }));
+				left.appendChild(document.createTextNode(statusLabel));
+				row.appendChild(left);
+				if (typeof expiresAt === 'number') {
+					const cdEl = dm('span', { class: 'tiddlypwa-modal-progress-pct tiddlypwa-pair-countdown' });
+					const tick = () => {
+						const rem = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+						const mins = Math.floor(rem / 60);
+						const secs = rem % 60;
+						cdEl.textContent = `${mins}:${String(secs).padStart(2, '0')}`;
+					};
+					tick();
+					this.pairingCountdownTimer = setInterval(tick, 1000);
+					row.appendChild(cdEl);
+				}
+				progressCard.appendChild(row);
+				const track = dm('div', {
+					class: 'tiddlypwa-pair-progress-track',
+					attributes: { role: 'progressbar', 'aria-label': statusLabel },
+				});
+				track.appendChild(dm('div', { class: 'tiddlypwa-pair-progress-fill' }));
+				progressCard.appendChild(track);
+				panel.appendChild(progressCard);
+			};
+
+			if (opts.view === 'landing' || opts.view === 'post_auth_approve') {
+				const primaryBtn = dm('button', {
+					class: 'tiddlypwa-btn-primary',
+					attributes: {
+						type: 'button',
+						'data-testid': opts.view === 'post_auth_approve'
+							? 'pair-post-auth-code-btn'
+							: 'unlock-pair-existing-device-btn',
+					},
+					text: opts.primaryLabel || 'Get 8-Character Pairing Code',
+					eventListeners: [{
+						name: 'click',
+						handlerFunction: () => {
+							primaryBtn.disabled = true;
+							opts.onStartCode?.();
+						},
+					}],
+				});
+				panel.appendChild(primaryBtn);
+
+				const altDetails = dm('details', {
+					class: 'tiddlypwa-details tiddlypwa-pair-alt-details',
+					attributes: {
+						'data-testid': 'pair-modal-alt-details',
+						...(opts.view === 'post_auth_approve' ? { open: '' } : {}),
+					},
+				});
+				altDetails.appendChild(dm('summary', {
+					text: opts.view === 'post_auth_approve'
+						? 'Or paste an Admin Pair Link / one-time ticket'
+						: 'Have a pairing link, admin ticket, or lost other devices?',
+				}));
+				const altBody = dm('div', { class: 'tiddlypwa-details-body' });
+
+				if (opts.onSubmitPaste) {
+					const pasteForm = dm('form', { class: 'tiddlypwa-pair-paste-form' });
+					const pasteId = 'tiddlypwa-pair-paste-input';
+					const hintId = 'tiddlypwa-pair-paste-hint';
+					const pasteLbl = dm('label', {
+						class: 'tiddlypwa-field-label',
+						attributes: { for: pasteId },
+						text: 'Pairing link or one-time ticket',
+					});
+					const pasteHint = dm('p', {
+						class: 'tiddlypwa-field-hint',
+						attributes: { id: hintId },
+						text:
+							'Paste a pairing link from another browser, or click "Pair New Browser" in your Server Admin Panel to mint a one-time link.',
+					});
+					const pasteInput = dm('input', {
+						attributes: {
+							id: pasteId,
+							type: 'text',
+							autocomplete: 'off',
+							autocorrect: 'off',
+							autocapitalize: 'none',
+							spellcheck: 'false',
+							enterkeyhint: 'done',
+							placeholder: 'https://...#pair=... or #token=...&ticket=...',
+							'aria-describedby': hintId,
+							'data-testid': 'pair-modal-paste-input',
+						},
+					});
+					const pasteSubmit = dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: {
+							type: 'submit',
+							'data-testid': 'pair-modal-paste-submit',
+						},
+						text: 'Apply Link / Ticket',
+					});
+					pasteForm.appendChild(pasteLbl);
+					pasteForm.appendChild(pasteHint);
+					pasteForm.appendChild(pasteInput);
+					pasteForm.appendChild(pasteSubmit);
+					pasteForm.addEventListener('submit', (evt) => {
+						evt.preventDefault();
+						const val = String(pasteInput.value || '').trim();
+						if (!val) {
+							feedbackBox.innerHTML = '';
+							feedbackBox.appendChild(dm('p', {
+								class: 'tiddlypwa-form-error',
+								text: 'Paste a pairing link or one-time ticket first.',
+							}));
+							pasteInput.focus();
+							return;
+						}
+						opts.onSubmitPaste(val, /** @param {string} errMsg */ (errMsg) => {
+							feedbackBox.innerHTML = '';
+							if (errMsg) {
+								feedbackBox.appendChild(dm('p', { class: 'tiddlypwa-form-error', text: errMsg }));
+							}
+						});
+					});
+					altBody.appendChild(pasteForm);
+				}
+
+				if (opts.onManualSignIn) {
+					const manualBtn = dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: {
+							type: 'button',
+							'data-testid': 'unlock-manual-signin-btn',
+						},
+						text: opts.manualLabel || 'Sign in manually with Token & Password',
+						eventListeners: [{
+							name: 'click',
+							handlerFunction: () => opts.onManualSignIn(),
+						}],
+					});
+					altBody.appendChild(manualBtn);
+				}
+				altDetails.appendChild(altBody);
+				panel.appendChild(altDetails);
+			} else if (opts.view === 'waiting_code') {
+				const codeWrap = dm('div', { class: 'tiddlypwa-pair-code-box' });
+				codeWrap.appendChild(dm('span', {
+					class: 'tiddlypwa-pair-code-eyebrow',
+					text: 'Pairing Code',
+				}));
+				const codeEl = dm('code', {
+					class: 'tiddlypwa-pair-code-display',
+					attributes: { 'data-testid': 'pair-modal-code' },
+					text: opts.shortCode || '',
+				});
+				const copyGroup = dm('div', { class: 'tiddlypwa-copy-group tiddlypwa-copy-group-center' });
+				const copyBtn = dm('button', {
+					class: 'tiddlypwa-pair-copy-pill',
+					attributes: {
+						type: 'button',
+						'data-testid': 'pair-modal-copy-code-btn',
+					},
+					text: 'Copy Code',
+				});
+				const copyStatus = dm('span', {
+					class: 'tiddlypwa-copy-status',
+					attributes: { role: 'status' },
+				});
+				copyBtn.addEventListener('click', () => {
+					void copyToClipboard(opts.shortCode || '', copyStatus);
+				});
+				copyGroup.appendChild(copyBtn);
+				copyGroup.appendChild(copyStatus);
+				codeWrap.appendChild(codeEl);
+				codeWrap.appendChild(copyGroup);
+				panel.appendChild(codeWrap);
+
+				const steps = dm('ol', { class: 'tiddlypwa-pair-steps tiddlypwa-pair-steps-card' });
+				steps.innerHTML =
+					'<li><span class="tiddlypwa-step-num" aria-hidden="true">1</span><span>On your signed-in browser, open <strong>Control Panel &rarr; Storage and Sync &rarr; Devices</strong>.</span></li>' +
+					'<li><span class="tiddlypwa-step-num" aria-hidden="true">2</span><span>Paste this code under <strong>Approve a Browser by Code</strong> and click <strong>Approve &amp; Unlock</strong>.</span></li>';
+				panel.appendChild(steps);
+
+				appendWaitingProgress('Waiting for approval…', opts.expiresAt);
+
+				if (opts.onCancel) {
+					panel.appendChild(dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: { type: 'button', 'data-testid': 'pair-modal-cancel-btn' },
+						text: 'Cancel',
+						eventListeners: [{ name: 'click', handlerFunction: () => opts.onCancel() }],
+					}));
+				}
+			} else if (opts.view === 'waiting_sas') {
+				const sasWrap = dm('div', { class: 'tiddlypwa-pair-code-box' });
+				sasWrap.appendChild(dm('span', {
+					class: 'tiddlypwa-pair-code-eyebrow',
+					text: '6-Digit Verification Code',
+				}));
+				sasWrap.appendChild(dm('code', {
+					class: 'tiddlypwa-pair-code-display',
+					attributes: { 'data-testid': 'pair-modal-sas-code' },
+					text: opts.sasCode || '',
+				}));
+				panel.appendChild(sasWrap);
+
+				const steps = dm('ol', { class: 'tiddlypwa-pair-steps tiddlypwa-pair-steps-card' });
+				steps.innerHTML =
+					'<li><span class="tiddlypwa-step-num" aria-hidden="true">1</span><span>Switch to your signed-in browser and confirm the 6-digit code matches.</span></li>' +
+					'<li><span class="tiddlypwa-step-num" aria-hidden="true">2</span><span>Click <strong>Approve &amp; Unlock</strong> to finish signing in automatically.</span></li>';
+				panel.appendChild(steps);
+
+				appendWaitingProgress('Waiting for approval…', opts.expiresAt);
+
+				if (opts.onCancel) {
+					panel.appendChild(dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: { type: 'button', 'data-testid': 'pair-modal-cancel-btn' },
+						text: 'Cancel',
+						eventListeners: [{ name: 'click', handlerFunction: () => opts.onCancel() }],
+					}));
+				}
+			} else if (opts.view === 'claiming') {
+				appendWaitingProgress('Connecting to pairing session…', undefined);
+				if (opts.onCancel) {
+					panel.appendChild(dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: { type: 'button', 'data-testid': 'pair-modal-cancel-btn' },
+						text: 'Cancel',
+						eventListeners: [{ name: 'click', handlerFunction: () => opts.onCancel() }],
+					}));
+				}
+			} else if (opts.view === 'expired') {
+				if (opts.onRetry) {
+					panel.appendChild(dm('button', {
+						class: 'tiddlypwa-btn-primary',
+						attributes: { type: 'button', 'data-testid': 'pair-modal-retry-btn' },
+						text: 'Generate New Code',
+						eventListeners: [{ name: 'click', handlerFunction: () => opts.onRetry() }],
+					}));
+				}
+				if (opts.onCancel) {
+					panel.appendChild(dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: { type: 'button', 'data-testid': 'pair-modal-back-btn' },
+						text: 'Back',
+						eventListeners: [{ name: 'click', handlerFunction: () => opts.onCancel() }],
+					}));
+				}
+			}
+
+			panel.appendChild(feedbackBox);
+			this.modalBody.appendChild(panel);
+			heading.focus?.();
+		}
+
+		/**
+		 * Dismisses the pairing panel and optionally restores the standard unlock form.
+		 * @param {{ showForm?: boolean }} [opts]
+		 * @returns {void}
+		 */
+		hidePairingPanel(opts = {}) {
+			if (this.pairingCountdownTimer) {
+				clearInterval(this.pairingCountdownTimer);
+				this.pairingCountdownTimer = null;
+			}
+			if (this._copyStatusTimer) {
+				if (this._copyStatusTimer) clearTimeout(this._copyStatusTimer);
+				this._copyStatusTimer = null;
+			}
+			if (this.pairingPanel && this.pairingPanel.parentNode) {
+				this.pairingPanel.parentNode.removeChild(this.pairingPanel);
+			}
+			this.pairingPanel = null;
+			this.bodyContent.hidden = false;
+			if (opts.showForm !== false) {
+				this.form.hidden = false;
+				if (!this.formShown) {
+					this.showForm();
+				} else {
+					/** @type {HTMLElement | null} */ (this.form.querySelector('input, button'))?.focus?.();
+				}
+			}
+		}
+
+		/**
+		 * Updates the sync token input value and read-only lock state if mounted.
+		 * @param {string} value
+		 * @param {boolean} [locked=false]
+		 * @returns {void}
+		 */
+		updateTokenValue(value, locked = false) {
+			const input = /** @type {HTMLInputElement | null} */ (document.getElementById('tiddlypwa-sync-token'));
+			if (input) {
+				input.value = value || '';
+				input.readOnly = Boolean(locked);
+			}
+		}
+
+		/**
 		 * Sets feedback HTML inside the form and mirrors plain text to the splash status when closed.
 		 * @param {string} html - Trusted HTML feedback content.
 		 * @returns {void}
@@ -1577,8 +1996,14 @@ Formatted with `deno fmt`.
 		 * @returns {void}
 		 */
 		showForm(empty) {
-			if (this.formShown) return;
+			if (this.formShown) {
+				this.bodyContent.hidden = false;
+				this.form.hidden = false;
+				return;
+			}
 			this.formShown = true;
+			this.bodyContent.hidden = false;
+			this.form.hidden = false;
 			this.clearBiometricPrompt();
 			this.showModal();
 			if (!empty) {
@@ -1723,11 +2148,18 @@ Formatted with `deno fmt`.
 				this.form.querySelector('input')?.focus();
 			}
 			return new Promise((resolve) => {
+				this._pendingFormResolve = resolve;
+				const settle = /** @param {string} val */ (val) => {
+					if (this._pendingFormResolve === resolve) {
+						this._pendingFormResolve = null;
+					}
+					resolve(val);
+				};
 				this.form.onsubmit = (e) => {
 					e.preventDefault();
 					if (this.recoveryMode && this.recoveryInput) {
 						this.setInputsEnabled(false);
-						resolve(this.recoveryInput.value);
+						settle(this.recoveryInput.value);
 						return;
 					}
 					if (this.isFresh && this.confirmInput && this.passInput.value !== this.confirmInput.value) {
@@ -1746,7 +2178,7 @@ Formatted with `deno fmt`.
 						}
 					}
 					this.setInputsEnabled(false);
-					resolve(this.passInput.value);
+					settle(this.passInput.value);
 				};
 			});
 		}

@@ -96,8 +96,9 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
 
-			// Device B's SSE stream drops, gets 403 EDEVICEREVOKED on reconnect, and immediately locks + reloads to the unlock modal
-			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 25_000 });
+			// Device B's SSE stream drops, gets 403 EDEVICEREVOKED on reconnect, clears the dead device identity,
+			// and reloads to the revoked re-pair modal (which persists across manual page refresh)
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 25_000 });
 
 			// Device B must not remain unlocked in a keyless state
 			const deviceBReady = await pageB.evaluate(() => Boolean(globalThis.$tw?.syncadaptor?.isReady?.()));
@@ -119,6 +120,10 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			expect(idbStats.tiddlerCount).toBeGreaterThan(0);
 			expect(idbStats.hasSession).toBe(false);
 
+			// Refreshing the revoked browser STILL offers the re-pair flow (never traps user in a password loop)
+			await pageB.reload({ waitUntil: 'domcontentloaded' });
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
+
 			// QA-33: Same-origin multi-wiki tab isolation: navigating the same tab to Wiki B must NOT inherit Wiki A's lock reason
 			await unlockFreshWiki(pageB, wikiB, passphrase);
 			await waitForServiceWorkerControlled(pageB);
@@ -137,6 +142,31 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			expect(wikiBIsolation.wikiBReason).toBeNull();
 			expect(wikiBIsolation.wikiAReasonStillScoped).toBe('revoked');
 			expect(wikiBIsolation.ready).toBe(true);
+
+			// Returning to revoked Wiki A still shows the re-pair flow -> re-pair via 8-char code generates fresh deviceId and resumes syncing
+			await pageB.goto(wikiA.url, { waitUntil: 'domcontentloaded' });
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
+			await pageB.getByTestId('unlock-pair-existing-device-btn').click();
+			const repairCodeEl = pageB.getByTestId('pair-modal-code');
+			await expect(repairCodeEl).toBeVisible({ timeout: 15_000 });
+			const repairCode = ((await repairCodeEl.textContent()) ?? '').trim();
+
+			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
+			await cpA.locator('[data-testid="pair-approve-code-input"] input').fill(repairCode);
+			await cpA.getByTestId('pair-lookup-code-btn').click();
+			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 15_000 });
+			await cpA.getByTestId('pair-approve-unlock-btn').click();
+
+			await expect(pageB.locator('.tc-page-container')).toBeVisible({ timeout: 30_000 });
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+			const newDeviceIdB = await pageB.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
+			expect(newDeviceIdB).toBeTruthy();
+			expect(newDeviceIdB).not.toBe(deviceIdB);
+			expect((await getTiddler(pageB, 'RevokedDeviceLocalNote'))?.text).toBe(
+				'Encrypted local note that must remain in IDB across non-wipe revocation.',
+			);
 		} finally {
 			await ctxA.close();
 			await ctxB.close();
@@ -211,8 +241,8 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
 
-			// Device B locks, reloads to the unlock modal, and wipes all local encrypted tiddlers to 0
-			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 25_000 });
+			// Device B locks, reloads to the pairing-first unlock modal, and wipes all local encrypted tiddlers to 0
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 25_000 });
 			await expect.poll(async () => (await getIndexedDbStats(pageB)).tiddlerCount, { timeout: 15_000 }).toBe(0);
 			expect((await getIndexedDbStats(pageB)).hasSession).toBe(false);
 

@@ -1,9 +1,13 @@
 /**
  * Client-side E2EE Ephemeral ECDH P-256 Device-to-Device Pairing (`src/client/pwa/pairing-client.ts`).
  * Supports:
- * - Flow A: Trusted Device A initiates zero-secret QR (#pair=<sessionId>.<qrSec>) + 8-char code,
- *   receives claim via SSE (with 2s polling fallback), verifies 6-digit SAS, approves with DEK (step-up) or device-only.
- * - Flow B: New Device B initiates pull-only 8-char code -> Trusted Device A enters code in Devices -> Approve a Device.
+ * - Flow A: Trusted Device A initiates zero-secret link (#pair=<sessionId>.<qrSec>) & QR code,
+ *   receives claim via SSE (with 2s polling fallback), verifies 6-digit SAS, optionally edits device name,
+ *   and approves with DEK (step-up) or device-only.
+ * - Flow B: New Device B initiates pull-only 8-char code -> Trusted Device A enters code in
+ *   Control Panel -> Storage and Sync -> Devices -> Approve by Code.
+ * - In-wiki recovery: Already-unlocked unregistered browser generates a Flow B code or submits
+ *   an Admin Pair Link / ticket to resume syncing without losing local notes.
  */
 
 import {
@@ -15,8 +19,13 @@ import {
 } from '../crypto/device-proof.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc, b64urlEnc } from '../shared/encoding.ts';
-import type { PwaStorageHost } from '../shared/runtime.ts';
-import { detectDefaultDevicePlatform, encryptDeviceMeta, ensureLocalDeviceIdentity } from './devices-sharing.ts';
+import { getTw, type PwaStorageHost } from '../shared/runtime.ts';
+import {
+	clearDeviceReenrollBlock,
+	detectDefaultDevicePlatform,
+	encryptDeviceMeta,
+	ensureLocalDeviceIdentity,
+} from './devices-sharing.ts';
 
 interface ActivePairingSession {
 	sessionId: string;
@@ -27,6 +36,7 @@ interface ActivePairingSession {
 	shortCode: string;
 	expiresAt: number;
 	pollTimer?: ReturnType<typeof setInterval>;
+	countdownTimer?: ReturnType<typeof setInterval>;
 	claimed?: {
 		deviceIdB: string;
 		devicePubB: string;
@@ -37,17 +47,200 @@ interface ActivePairingSession {
 	};
 }
 
+interface ActiveSelfPairingSession {
+	abortController: AbortController;
+	countdownTimer?: ReturnType<typeof setInterval>;
+}
+
+export type PairingFlowState =
+	| { phase: 'claiming' }
+	| { phase: 'waiting_sas'; sasCode: string; expiresAt: number }
+	| { phase: 'waiting_code'; shortCode: string; expiresAt: number }
+	| { phase: 'approved'; hasDek: boolean }
+	| { phase: 'expired' }
+	| { phase: 'cancelled' };
+
+export type ParsedPairingInput =
+	| { kind: 'pair_url'; sessionId: string; qrSec: string | null }
+	| { kind: 'ticket'; ticket: string; token?: string | null }
+	| { kind: 'short_code'; code: string };
+
 const activeSessions = new WeakMap<PwaStorageHost, ActivePairingSession>();
+const activeSelfSessions = new WeakMap<PwaStorageHost, ActiveSelfPairingSession>();
+const copyStatusTimers = new WeakMap<PwaStorageHost, Map<string, ReturnType<typeof setTimeout>>>();
+let lastCopyAnnouncement = '';
+
+export function formatPairingCountdown(expiresAt: number, nowMs = Date.now()): string {
+	const remainingSec = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
+	const mins = Math.floor(remainingSec / 60);
+	const secs = remainingSec % 60;
+	return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function parsePairingInput(raw: string): ParsedPairingInput | null {
+	const trimmed = String(raw || '').trim();
+	if (!trimmed) return null;
+
+	// Check for full URL or fragment containing #pair=... or #token=...&ticket=...
+	const hashIdx = trimmed.indexOf('#');
+	const candidateFragment = hashIdx >= 0
+		? trimmed.slice(hashIdx + 1)
+		: (trimmed.includes('pair=') || trimmed.includes('ticket=') ? trimmed : '');
+	if (candidateFragment) {
+		try {
+			const params = new URLSearchParams(candidateFragment);
+			const rawPair = params.get('pair');
+			if (rawPair) {
+				const dotIdx = rawPair.indexOf('.');
+				const sessionId = dotIdx > 0 ? rawPair.slice(0, dotIdx) : rawPair;
+				const qrSec = dotIdx > 0 ? (rawPair.slice(dotIdx + 1) || null) : null;
+				if (sessionId.length >= 8) {
+					return { kind: 'pair_url', sessionId, qrSec };
+				}
+			}
+			const rawTicket = params.get('ticket');
+			if (rawTicket && rawTicket.length >= 16 && rawTicket.length <= 128) {
+				return { kind: 'ticket', ticket: rawTicket, token: params.get('token') };
+			}
+		} catch (_e) {
+			// Fall through to raw code/ticket checks
+		}
+	}
+
+	// Check for 8-character short code (with or without hyphen/spaces)
+	const cleanCode = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
+	if (cleanCode.length === 8 && /^[A-Z0-9]{8}$/.test(cleanCode)) {
+		return { kind: 'short_code', code: `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}` };
+	}
+
+	// Check for raw single-use pairing ticket (base64url, 16..128 chars)
+	if (/^[A-Za-z0-9_-]{16,128}$/.test(trimmed)) {
+		return { kind: 'ticket', ticket: trimmed, token: null };
+	}
+
+	return null;
+}
+
+function legacyCopyText(text: string): boolean {
+	if (typeof document === 'undefined' || !document.body) return false;
+	const previousFocus = document.activeElement as HTMLElement | null;
+	const field = Object.assign(document.createElement('textarea'), { value: text });
+	field.setAttribute('readonly', '');
+	field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0;';
+	document.body.append(field);
+	field.select();
+	try {
+		return typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+	} catch (_e) {
+		return false;
+	} finally {
+		field.remove();
+		previousFocus?.focus?.({ preventScroll: true });
+	}
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+	if (!text) return false;
+	try {
+		if (
+			typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+		) {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+	} catch (_e) {
+		// Fall through to legacyCopyText
+	}
+	return legacyCopyText(text);
+}
+
+function reportCopyStatusToTiddler(host: PwaStorageHost, tiddlerTitle: string, ok: boolean): void {
+	let map = copyStatusTimers.get(host);
+	if (!map) {
+		map = new Map();
+		copyStatusTimers.set(host, map);
+	}
+	const prevTimer = map.get(tiddlerTitle);
+	if (prevTimer) clearTimeout(prevTimer);
+
+	let message = ok ? 'Copied' : 'Copy failed';
+	if (message === lastCopyAnnouncement) {
+		message += '\u00A0';
+	}
+	lastCopyAnnouncement = message;
+	host.wiki.addTiddler({ title: tiddlerTitle, text: message });
+
+	const timer = setTimeout(() => {
+		host.wiki.deleteTiddler(tiddlerTitle);
+		map?.delete(tiddlerTitle);
+	}, 2000);
+	map.set(tiddlerTitle, timer);
+}
+
+export function openDevicesView(host: PwaStorageHost): void {
+	const $tw = getTw();
+	host.wiki.addTiddler({ title: '$:/state/tab-1749438307', text: '$:/plugins/mblackman/tiddlypwa/config' });
+	host.wiki.addTiddler({
+		title: '$:/state/tab--84302341',
+		text: '$:/plugins/mblackman/tiddlypwa/config-devices',
+	});
+	try {
+		if ($tw?.Story) {
+			const story = new $tw.Story({ wiki: host.wiki });
+			if (host.wiki.tiddlerExists('$:/ControlPanel') || host.wiki.isShadowTiddler?.('$:/ControlPanel')) {
+				story.navigateTiddler('$:/ControlPanel');
+			} else {
+				story.navigateTiddler('$:/plugins/mblackman/tiddlypwa/config-devices');
+			}
+			return;
+		}
+	} catch (e) {
+		console.warn('Could not open Devices view via Story:', e);
+	}
+	if ($tw?.rootWidget?.dispatchEvent) {
+		$tw.rootWidget.dispatchEvent({ type: 'tm-navigate', navigateTo: '$:/ControlPanel' });
+	}
+}
 
 export function cancelActivePairing(host: PwaStorageHost): void {
 	const cur = activeSessions.get(host);
 	if (cur?.pollTimer) clearInterval(cur.pollTimer);
+	if (cur?.countdownTimer) clearInterval(cur.countdownTimer);
 	activeSessions.delete(host);
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPairStatus', text: 'idle' });
 	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairShortCode');
 	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairClaimDevice');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairDeviceName');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairMatchedCode');
 	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairSasCode');
 	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairUrl');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairCountdown');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairCopyStatus');
+}
+
+function startSessionCountdown(host: PwaStorageHost, session: ActivePairingSession): void {
+	if (session.countdownTimer) clearInterval(session.countdownTimer);
+	const update = () => {
+		const cur = activeSessions.get(host);
+		if (cur !== session) {
+			if (session.countdownTimer) clearInterval(session.countdownTimer);
+			return;
+		}
+		if (Date.now() >= session.expiresAt) {
+			cancelActivePairing(host);
+			host.wiki.addTiddler({
+				title: '$:/status/TiddlyPWADevicesNotice',
+				text: 'Pairing link expired. Create a new pairing link to try again.',
+			});
+			return;
+		}
+		host.wiki.addTiddler({
+			title: '$:/temp/TiddlyPWAPairCountdown',
+			text: formatPairingCountdown(session.expiresAt),
+		});
+	};
+	update();
+	session.countdownTimer = setInterval(update, 1000);
 }
 
 async function pollActivePairingOnce(host: PwaStorageHost): Promise<void> {
@@ -95,7 +288,9 @@ async function pollActivePairingOnce(host: PwaStorageHost): Promise<void> {
 			};
 			host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPairStatus', text: 'claimed' });
 			host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairClaimDevice', text: hint });
+			host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairDeviceName', text: hint });
 			host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairSasCode', text: sasCode });
+			host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairMatchedCode');
 		}
 	} catch (_e) {
 		// Transient network error; keep polling until expiresAt
@@ -142,6 +337,7 @@ export async function startPairingSession(host: PwaStorageHost): Promise<void> {
 			void pollActivePairingOnce(host);
 		}, 2000);
 		activeSessions.set(host, session);
+		startSessionCountdown(host, session);
 
 		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairUrl', text: pairUrl });
 		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairShortCode', text: shortCode });
@@ -156,22 +352,39 @@ export async function startPairingSession(host: PwaStorageHost): Promise<void> {
 	}
 }
 
+export async function copyActivePairingLink(host: PwaStorageHost): Promise<boolean> {
+	const url = (host.wiki.getTiddlerText('$:/temp/TiddlyPWAPairUrl', '') || '').trim();
+	const ok = await copyTextToClipboard(url);
+	reportCopyStatusToTiddler(host, '$:/temp/TiddlyPWAPairCopyStatus', ok);
+	return ok;
+}
+
 export async function lookupPairingCodeForApproval(host: PwaStorageHost): Promise<void> {
-	const rawCode = (host.wiki.getTiddlerText('$:/temp/TiddlyPWAPairApproveCode', '') || '').trim();
-	if (!rawCode) {
+	const rawInput = (host.wiki.getTiddlerText('$:/temp/TiddlyPWAPairApproveCode', '') || '').trim();
+	if (!rawInput) {
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',
 			text: 'Enter the 8-character pairing code shown on your new device.',
 		});
 		return;
 	}
+	const parsed = parsePairingInput(rawInput);
+	if (parsed?.kind === 'pair_url') {
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text:
+				'That looks like a pairing link. Open it in your new browser address bar instead, or enter the 8-character code shown on the new browser here.',
+		});
+		return;
+	}
+	const lookupCode = parsed?.kind === 'short_code' ? parsed.code.replace(/-/g, '') : rawInput;
 	const server = await host.getPrimarySyncServer();
 	if (!server) return;
 	cancelActivePairing(host);
 	try {
 		const res = await host.rpcToServer(server, {
 			op: 'pairing_status',
-			shortCode: rawCode,
+			shortCode: lookupCode,
 		});
 		if (
 			res.status !== 'claimed' ||
@@ -194,13 +407,14 @@ export async function lookupPairingCodeForApproval(host: PwaStorageHost): Promis
 			qrSecretB64: null,
 		});
 		const hint = typeof res.deviceHint === 'string' && res.deviceHint ? res.deviceHint : res.deviceIdB;
+		const formattedCode = String(res.shortCode || lookupCode);
 		const session: ActivePairingSession = {
 			sessionId: res.sessionId,
 			flowType: 'new_device_init',
 			ephKeyPair: keyPair,
 			ephPubA: publicKeySpkiB64,
 			qrSec: null,
-			shortCode: String(res.shortCode || rawCode),
+			shortCode: formattedCode,
 			expiresAt: typeof res.expiresAt === 'number' ? res.expiresAt : Date.now() + 180_000,
 			claimed: {
 				deviceIdB: res.deviceIdB,
@@ -212,10 +426,13 @@ export async function lookupPairingCodeForApproval(host: PwaStorageHost): Promis
 			},
 		};
 		activeSessions.set(host, session);
+		startSessionCountdown(host, session);
 		host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairApproveCode');
 		host.wiki.deleteTiddler('$:/temp/TiddlyPWAPairSasCode');
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPairStatus', text: 'claimed' });
 		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairClaimDevice', text: hint });
+		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairDeviceName', text: hint });
+		host.wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairMatchedCode', text: formattedCode });
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: '' });
 	} catch (e) {
 		const err = e as { message?: string } | null;
@@ -241,8 +458,10 @@ export async function approveActivePairing(
 	const server = await host.getPrimarySyncServer();
 	if (!server) return;
 	const { deviceIdB, devicePubB, deviceHint, aesKey } = cur.claimed;
+	const customName = (host.wiki.getTiddlerText('$:/temp/TiddlyPWAPairDeviceName', '') || '').trim();
+	const approvedName = customName || deviceHint;
 	const aadStr = `${cur.sessionId}:${deviceIdB}:${devicePubB}`;
-	const { encMetaIv, encMetaCt } = await encryptDeviceMeta(host, deviceHint, deviceHint);
+	const { encMetaIv, encMetaCt } = await encryptDeviceMeta(host, approvedName, deviceHint);
 
 	const runApprove = async (dek?: Uint8Array<ArrayBuffer> | null) => {
 		const payload: Record<string, unknown> = {
@@ -250,6 +469,7 @@ export async function approveActivePairing(
 			salt: host.salt ? await b64enc(host.salt) : null,
 			keyEnvelope: host.keyEnvelope || null,
 			keyEnvelopeVersion: host.keyEnvelopeVersion || 0,
+			approvedDeviceName: approvedName,
 			...(includeDek && dek ? { dek: await b64enc(dek) } : {}),
 		};
 		const encPayload = await encryptPairingPayload(aesKey, aadStr, payload);
@@ -270,8 +490,8 @@ export async function approveActivePairing(
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',
 			text: includeDek
-				? `Approved "${deviceHint}" with Instant Unlock. Your new device will finish syncing automatically.`
-				: `Approved "${deviceHint}". Enter your master passphrase or passkey on the new device to unlock.`,
+				? `Approved "${approvedName}" with Instant Unlock. Your new browser will finish syncing automatically.`
+				: `Approved "${approvedName}". Enter your master passphrase or passkey on the new browser to unlock.`,
 		});
 	};
 
@@ -285,7 +505,7 @@ export async function approveActivePairing(
 				return;
 			}
 			const ran = await host.withStepUpBasebits(
-				`approve "${deviceHint}" with Instant Unlock`,
+				`approve "${approvedName}" with Instant Unlock`,
 				async (dek) => await runApprove(dek),
 			);
 			if (ran === null) {
@@ -306,6 +526,184 @@ export async function approveActivePairing(
 	}
 }
 
+export async function persistApprovedDeviceName(
+	host: PwaStorageHost,
+	approvedName?: string | null,
+): Promise<void> {
+	const clean = typeof approvedName === 'string' ? approvedName.trim() : '';
+	if (!clean) return;
+	const id = await ensureLocalDeviceIdentity(host);
+	if (id.deviceName === clean) return;
+	id.deviceName = clean;
+	try {
+		await host.store?.putDevice?.({
+			deviceId: id.deviceId,
+			keyPair: id.keyPair,
+			publicKeySpkiB64: id.publicKeySpkiB64,
+			deviceName: id.deviceName,
+			platform: id.platform,
+			createdAt: typeof id.createdAt === 'number' ? id.createdAt : Date.now(),
+		});
+	} catch (_e) {
+		// ignore IDB update errors
+	}
+	if (host.wiki) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceName', text: clean });
+	}
+}
+
+export function cancelInWikiSelfPairing(host: PwaStorageHost): void {
+	const cur = activeSelfSessions.get(host);
+	if (cur) {
+		cur.abortController.abort();
+		if (cur.countdownTimer) clearInterval(cur.countdownTimer);
+		activeSelfSessions.delete(host);
+	}
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'idle' });
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairCode');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairCountdown');
+	host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairCopyStatus');
+}
+
+export async function copySelfPairingCode(host: PwaStorageHost): Promise<boolean> {
+	const code = (host.wiki.getTiddlerText('$:/temp/TiddlyPWASelfPairCode', '') || '').trim();
+	const ok = await copyTextToClipboard(code);
+	reportCopyStatusToTiddler(host, '$:/temp/TiddlyPWASelfPairCopyStatus', ok);
+	return ok;
+}
+
+export async function startInWikiSelfPairing(host: PwaStorageHost): Promise<void> {
+	cancelInWikiSelfPairing(host);
+	const server = await host.getPrimarySyncServer();
+	if (!server) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: 'Connect a sync server first.' });
+		return;
+	}
+	const halftoken = extractHalftokenFromPathname(location.pathname) ||
+		(typeof server.token === 'string' && server.token.length >= 42
+			? server.token.slice(0, Math.floor(server.token.length / 2))
+			: null);
+	if (!halftoken) {
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'Could not determine wiki identifier. Paste an Admin Pair Link or ticket below instead.',
+		});
+		return;
+	}
+	const ac = new AbortController();
+	const session: ActiveSelfPairingSession = { abortController: ac };
+	activeSelfSessions.set(host, session);
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'starting' });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: '' });
+
+	try {
+		const completed = await runNewDevicePairingFlow(host, {
+			mode: 'new_device_init',
+			serverUrl: server.url,
+			halftoken,
+			signal: ac.signal,
+			onStatus: () => {},
+			onStateChange: (state) => {
+				if (state.phase === 'waiting_code') {
+					host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'waiting' });
+					host.wiki.addTiddler({ title: '$:/temp/TiddlyPWASelfPairCode', text: state.shortCode });
+					const tick = () => {
+						if (ac.signal.aborted) {
+							if (session.countdownTimer) clearInterval(session.countdownTimer);
+							return;
+						}
+						host.wiki.addTiddler({
+							title: '$:/temp/TiddlyPWASelfPairCountdown',
+							text: formatPairingCountdown(state.expiresAt),
+						});
+					};
+					tick();
+					session.countdownTimer = setInterval(tick, 1000);
+				}
+			},
+		});
+		if (session.countdownTimer) clearInterval(session.countdownTimer);
+		activeSelfSessions.delete(host);
+		if (ac.signal.aborted) return;
+		if (!completed) {
+			host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'expired' });
+			host.wiki.addTiddler({
+				title: '$:/status/TiddlyPWADevicesNotice',
+				text: 'Approval code expired. Generate a new code to try again.',
+			});
+			return;
+		}
+		if (completed.approvedDeviceName) {
+			await persistApprovedDeviceName(host, completed.approvedDeviceName);
+		}
+		clearDeviceReenrollBlock(host, server, { markRegistered: true });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'idle' });
+		host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairCode');
+		host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairCountdown');
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'This browser is now paired and syncing.',
+		});
+		host.updateSyncUiStatus?.({ error: '' });
+		host.startRealtimeMonitor?.();
+		host.backgroundSync();
+	} catch (e) {
+		if (session.countdownTimer) clearInterval(session.countdownTimer);
+		activeSelfSessions.delete(host);
+		if (ac.signal.aborted) return;
+		const err = e as { message?: string } | null;
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASelfPairStatus', text: 'idle' });
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: `Pairing failed: ${err?.message || String(e)}`,
+		});
+	}
+}
+
+export async function submitManualPairingTicket(host: PwaStorageHost, rawInput?: string): Promise<boolean> {
+	const text = (rawInput ?? host.wiki.getTiddlerText('$:/temp/TiddlyPWASelfPairTicket', '') ?? '').trim();
+	if (!text) {
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'Paste a one-time pairing ticket or Admin Pair Link first.',
+		});
+		return false;
+	}
+	const parsed = parsePairingInput(text);
+	if (!parsed || parsed.kind !== 'ticket') {
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'Could not find a valid one-time pairing ticket in that input.',
+		});
+		return false;
+	}
+	const server = await host.getPrimarySyncServer();
+	if (!server) return false;
+	cancelInWikiSelfPairing(host);
+	host._pendingPairingTicket = parsed.ticket;
+	try {
+		await host.ensureDeviceRegistered(server);
+		clearDeviceReenrollBlock(host, server, { markRegistered: true });
+		host.wiki.deleteTiddler('$:/temp/TiddlyPWASelfPairTicket');
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: 'Pairing ticket accepted. This browser is now paired and syncing.',
+		});
+		host.updateSyncUiStatus?.({ error: '' });
+		host.startRealtimeMonitor?.();
+		host.backgroundSync();
+		return true;
+	} catch (e) {
+		host._pendingPairingTicket = null;
+		const err = e as { message?: string } | null;
+		host.wiki.addTiddler({
+			title: '$:/status/TiddlyPWADevicesNotice',
+			text: `Could not apply pairing ticket: ${err?.message || String(e)}`,
+		});
+		return false;
+	}
+}
+
 export interface CompletedPairingResult {
 	wikiToken: string;
 	serverUrl: string;
@@ -313,6 +711,7 @@ export interface CompletedPairingResult {
 	keyEnvelope?: KeyEnvelopeV2 | null;
 	keyEnvelopeVersion?: number;
 	dek?: Uint8Array<ArrayBuffer> | null;
+	approvedDeviceName?: string | null;
 }
 
 export function extractHalftokenFromPathname(pathname: string): string | null {
@@ -332,6 +731,7 @@ export async function runNewDevicePairingFlow(
 		serverUrl: string;
 		halftoken: string;
 		onStatus: (html: string) => void;
+		onStateChange?: (state: PairingFlowState) => void;
 		signal?: AbortSignal;
 	},
 ): Promise<CompletedPairingResult | null> {
@@ -342,6 +742,8 @@ export async function runNewDevicePairingFlow(
 	let sessionId = params.sessionId || '';
 	let ephPubA: string | null = null;
 	let expiresAt = Date.now() + 180_000;
+
+	params.onStateChange?.({ phase: 'claiming' });
 
 	if (params.mode === 'qr_claim') {
 		const claimResp = await fetch(params.serverUrl, {
@@ -371,8 +773,9 @@ export async function runNewDevicePairingFlow(
 			sessionId,
 			qrSecretB64: params.qrSec,
 		});
+		params.onStateChange?.({ phase: 'waiting_sas', sasCode, expiresAt });
 		params.onStatus(
-			`<p><strong>Waiting for approval on your trusted device…</strong></p><p>Verification code: <code style="font-size:1.25rem;font-weight:bold;">${sasCode}</code></p>`,
+			`<p><strong>Waiting for approval on your signed-in browser…</strong></p><p>Verification code: <code style="font-size:1.25rem;font-weight:bold;">${sasCode}</code></p>`,
 		);
 	} else {
 		const reqResp = await fetch(params.serverUrl, {
@@ -394,8 +797,9 @@ export async function runNewDevicePairingFlow(
 		}
 		sessionId = reqJson.sessionId;
 		if (typeof reqJson.expiresAt === 'number') expiresAt = reqJson.expiresAt;
+		params.onStateChange?.({ phase: 'waiting_code', shortCode: reqJson.shortCode, expiresAt });
 		params.onStatus(
-			`<p><strong>Pair with an existing device</strong></p><p>On your trusted device, open <strong>Settings &rarr; TiddlyPWA &rarr; Devices &rarr; Approve a Device</strong> and enter:</p><p style="text-align:center;"><code style="font-size:1.4rem;font-weight:bold;letter-spacing:0.08em;">${reqJson.shortCode}</code></p><p style="font-size:0.85rem;opacity:0.8;">Waiting for approval…</p>`,
+			`<p><strong>Pair with an existing browser</strong></p><p>On your signed-in browser, open <strong>Control Panel &rarr; Storage and Sync &rarr; Devices</strong> and enter:</p><p style="text-align:center;"><code style="font-size:1.4rem;font-weight:bold;letter-spacing:0.08em;">${reqJson.shortCode}</code></p><p style="font-size:0.85rem;opacity:0.8;">Waiting for approval…</p>`,
 		);
 	}
 
@@ -404,9 +808,15 @@ export async function runNewDevicePairingFlow(
 		typeof location !== 'undefined' ? location.href : 'https://localhost',
 	).pathname;
 	while (Date.now() < expiresAt) {
-		if (params.signal?.aborted) return null;
+		if (params.signal?.aborted) {
+			params.onStateChange?.({ phase: 'cancelled' });
+			return null;
+		}
 		await new Promise((r) => setTimeout(r, 2000));
-		if (params.signal?.aborted) return null;
+		if (params.signal?.aborted) {
+			params.onStateChange?.({ phase: 'cancelled' });
+			return null;
+		}
 		const bodyStr = JSON.stringify({
 			tiddlypwa: 1,
 			op: 'pairing_complete',
@@ -432,7 +842,10 @@ export async function runNewDevicePairingFlow(
 		});
 		const pollJson = (await pollResp.json().catch(() => ({}))) as Record<string, unknown>;
 		if (!pollResp.ok) {
-			if (pollResp.status === 404) return null;
+			if (pollResp.status === 404) {
+				params.onStateChange?.({ phase: 'expired' });
+				return null;
+			}
 			continue;
 		}
 		if (pollJson.status === 'approved' && typeof pollJson.encPayload === 'string') {
@@ -449,15 +862,19 @@ export async function runNewDevicePairingFlow(
 			if (typeof decrypted.wikiToken !== 'string' || !decrypted.wikiToken) {
 				throw new Error('Missing wikiToken in pairing payload');
 			}
+			const dek = typeof decrypted.dek === 'string' ? b64dec(decrypted.dek) : null;
+			params.onStateChange?.({ phase: 'approved', hasDek: Boolean(dek) });
 			return {
 				wikiToken: decrypted.wikiToken,
 				serverUrl: params.serverUrl,
 				salt: typeof decrypted.salt === 'string' ? b64dec(decrypted.salt) : null,
 				keyEnvelope: (decrypted.keyEnvelope as KeyEnvelopeV2 | null) || null,
 				keyEnvelopeVersion: typeof decrypted.keyEnvelopeVersion === 'number' ? decrypted.keyEnvelopeVersion : 0,
-				dek: typeof decrypted.dek === 'string' ? b64dec(decrypted.dek) : null,
+				dek,
+				approvedDeviceName: typeof decrypted.approvedDeviceName === 'string' ? decrypted.approvedDeviceName : null,
 			};
 		}
 	}
+	params.onStateChange?.({ phase: 'expired' });
 	return null;
 }

@@ -495,10 +495,21 @@ export async function handleVerifyAuth(
 ): Promise<Response> {
 	const auth = await requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
 	if (!auth.ok) return auth.response;
-	return Response.json({ ok: true, hasAuthcode: Boolean(auth.wiki.authcode) }, {
-		headers: ctx.corsHeaders(),
-		status: 200,
-	});
+	const activeDevices = ctx.db.listWikiDevices(auth.token).filter((d) => d.revoked_at === null);
+	const deviceRegistered = Boolean(auth.deviceId && activeDevices.some((d) => d.device_id === auth.deviceId));
+	const pairingRequired = !deviceRegistered && (activeDevices.length > 0 || auth.wiki.reauth_required === 1);
+	return Response.json(
+		{
+			ok: true,
+			hasAuthcode: Boolean(auth.wiki.authcode),
+			deviceRegistered,
+			pairingRequired,
+		},
+		{
+			headers: ctx.corsHeaders(),
+			status: 200,
+		},
+	);
 }
 
 export async function handleGetKeyEnvelope(
