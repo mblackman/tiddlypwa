@@ -207,7 +207,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 		}
 	});
 
-	test('converges disjoint offline edits and surfaces conflict banner + resolution flow for colliding edits', async ({ browser, server }) => {
+	test('converges disjoint offline edits and surfaces conflict banner + resolution flow for colliding edits', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('offline-chaos-conflicts');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -223,6 +223,12 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			await waitForTiddlerText(deviceB.page, 'SharedChaosNote', 'Baseline shared content v1');
 
 			// Take Device B offline and confirm offline UI state
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 			await expect(deviceB.page.locator('body')).toHaveClass(/tiddlypwa-sync-state-offline/);
@@ -287,9 +293,9 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			const conflictCard = deviceB.page.locator('.tiddlypwa-conflict-card');
 			await expect(conflictCard).toBeVisible();
 			await expect(conflictCard).toContainText('SharedChaosNote');
-			await expect(conflictCard).toContainText('local');
+			await expect(conflictCard).toContainText('Origin: This device');
 
-			await conflictCard.getByRole('button', { name: 'Keep This Version' }).click();
+			await conflictCard.getByRole('button', { name: /Keep This device/i }).click();
 
 			// Banner and conflict copy must disappear, and canonical tiddler must update to Device B's version
 			await expect(conflictBanner).toBeHidden();
@@ -307,7 +313,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 		}
 	});
 
-	test('propagates offline tombstone deletion and preserves SW + IndexedDB durability across reloads', async ({ browser, server }) => {
+	test('propagates offline tombstone deletion and preserves SW + IndexedDB durability across reloads', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('tombstone-reload-persistence');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -327,6 +333,12 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			await waitForTiddlerText(deviceB.page, 'PersistentSurvivor', 'Must survive offline reload and reopen');
 
 			// Take Device B offline and delete TombstoneTarget
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 
@@ -383,7 +395,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 		}
 	});
 
-	test('handles Service Worker update and reload mid-session without losing unsynced local edits', async ({ browser }) => {
+	test('handles Service Worker update and reload mid-session without losing unsynced local edits', async ({ browser, diagnostics }) => {
 		const server = await startTestServer();
 		const wiki = await server.createWiki('sw-update-mid-session');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
@@ -415,6 +427,12 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			expect(updateAvailable).toBe('yes');
 
 			// Now take Device B offline and author an unsynced local edit BEFORE clicking reload
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 

@@ -30,10 +30,11 @@ async function openControlPanelTiddlyPwaTab(page: Page, tabName: string): Promis
 }
 
 test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler Sharing', () => {
-	test('Device A revokes Device B -> Device B locks and reloads to unlock modal with local encrypted IDB preserved', async ({ browser, server }) => {
+	test('Device A revokes Device B -> Device B locks with scoped reason, preserves local IDB, and isolates same-origin Wiki B', async ({ browser, server, diagnostics }) => {
 		test.setTimeout(120_000);
 
-		const wiki = await server.createWiki('wave4-devices');
+		const wikiA = await server.createWiki('wave4-devices-a');
+		const wikiB = await server.createWiki('wave4-devices-b');
 		const passphrase = 'wave4-devices-passphrase-2026!';
 
 		const ctxA = await browser.newContext();
@@ -42,13 +43,13 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 		const pageB = await ctxB.newPage();
 
 		try {
-			// Unlock and sync Device A
-			await unlockFreshWiki(pageA, wiki, passphrase);
+			// Unlock and sync Device A on Wiki A
+			await unlockFreshWiki(pageA, wikiA, passphrase);
 			await waitForServiceWorkerControlled(pageA);
 			expect(await waitForSyncIdle(pageA)).toBe('synced');
 
-			// Unlock and sync Device B in a separate browser context (distinct deviceId/deviceSecret via pairing ticket)
-			await unlockExistingWiki(pageB, wiki, passphrase);
+			// Unlock and sync Device B on Wiki A in a separate browser context (distinct deviceId via pairing ticket)
+			await unlockExistingWiki(pageB, wikiA, passphrase);
 			await waitForServiceWorkerControlled(pageB);
 			expect(await waitForSyncIdle(pageB)).toBe('synced');
 
@@ -85,7 +86,10 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			await expect(deviceBRow).toBeVisible({ timeout: 15_000 });
 			await expect(deviceBRow.locator('[data-testid="device-online-badge"]')).toBeVisible();
 
-			// Device A revokes Device B via UI two-step confirmation
+			// Device A revokes Device B via UI two-step confirmation (403 EDEVICEREVOKED is expected on Device B)
+			diagnostics.allowConsoleError(
+				/Failed to load resource: the server responded with a status of 403|EDEVICEREVOKED/i,
+			);
 			await deviceBRow.locator('[data-testid="device-revoke-open-btn"]').click();
 			await expect(deviceBRow.locator('[data-testid="device-revoke-confirm"]')).toBeVisible();
 			await deviceBRow.locator('[data-testid="device-revoke-confirm-btn"]').click();
@@ -99,21 +103,137 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			const deviceBReady = await pageB.evaluate(() => Boolean(globalThis.$tw?.syncadaptor?.isReady?.()));
 			expect(deviceBReady).toBe(false);
 
-			// Lock reason is recorded as 'revoked' for the post-lock notice
-			const lockedReason = await pageB.evaluate(() => sessionStorage.getItem('tiddlypwa:locked-reason'));
-			expect(lockedReason).toBe('revoked');
+			// QA-33: Lock reason is recorded under the wiki-scoped sessionStorage key (not global)
+			const scopedReasons = await pageB.evaluate(() => {
+				const scopePath = new URL('.', location.href).pathname;
+				return {
+					scoped: sessionStorage.getItem(`tiddlypwa:locked-reason:${scopePath}`),
+					unscoped: sessionStorage.getItem('tiddlypwa:locked-reason'),
+				};
+			});
+			expect(scopedReasons.scoped).toBe('revoked');
+			expect(scopedReasons.unscoped).toBeNull();
 
 			// Non-wipe revocation preserves local encrypted notes in IndexedDB while clearing the remembered session
 			const idbStats = await getIndexedDbStats(pageB);
 			expect(idbStats.tiddlerCount).toBeGreaterThan(0);
 			expect(idbStats.hasSession).toBe(false);
+
+			// QA-33: Same-origin multi-wiki tab isolation: navigating the same tab to Wiki B must NOT inherit Wiki A's lock reason
+			await unlockFreshWiki(pageB, wikiB, passphrase);
+			await waitForServiceWorkerControlled(pageB);
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+
+			const wikiBIsolation = await pageB.evaluate((wikiAScope: string) => {
+				const scopeB = new URL('.', location.href).pathname;
+				return {
+					scopeB,
+					wikiBReason: sessionStorage.getItem(`tiddlypwa:locked-reason:${scopeB}`),
+					wikiAReasonStillScoped: sessionStorage.getItem(`tiddlypwa:locked-reason:${wikiAScope}`),
+					ready: Boolean(globalThis.$tw?.syncadaptor?.isReady?.()),
+				};
+			}, `/${wikiA.halftoken}/`);
+			expect(wikiBIsolation.scopeB).toBe(`/${wikiB.halftoken}/`);
+			expect(wikiBIsolation.wikiBReason).toBeNull();
+			expect(wikiBIsolation.wikiAReasonStillScoped).toBe('revoked');
+			expect(wikiBIsolation.ready).toBe(true);
 		} finally {
 			await ctxA.close();
 			await ctxB.close();
 		}
 	});
 
-	test('ZK single-tiddler share: XSS blocked, sandboxed iframe isolates parent.indexedDB, #k= scrubbed, burn-after-read returns 404', async ({ browser, page, server }) => {
+	test('Device A triggers remote-wipe revocation (wipeRequested: true) -> Device B wipes local IDB to 0 with zero retry storms', async ({ browser, server, diagnostics }) => {
+		test.setTimeout(120_000);
+
+		const wiki = await server.createWiki('wave4-devices-remote-wipe');
+		const passphrase = 'wave4-wipe-passphrase-2026!';
+
+		const ctxA = await browser.newContext();
+		const ctxB = await browser.newContext();
+		const pageA = await ctxA.newPage();
+		const pageB = await ctxB.newPage();
+
+		const postRevokeRequests: Array<{ method: string; url: string }> = [];
+		let trackingRequests = false;
+		pageB.on('request', (req) => {
+			if (!trackingRequests) return;
+			const url = req.url();
+			if (url.includes('/tid.dly') || url.includes('/api/events')) {
+				postRevokeRequests.push({ method: req.method(), url });
+			}
+		});
+
+		try {
+			await unlockFreshWiki(pageA, wiki, passphrase);
+			await waitForServiceWorkerControlled(pageA);
+			expect(await waitForSyncIdle(pageA)).toBe('synced');
+
+			await unlockExistingWiki(pageB, wiki, passphrase);
+			await waitForServiceWorkerControlled(pageB);
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+
+			const deviceIdB = await pageB.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
+			await expect.poll(async () => {
+				const st = await getTiddler(pageB, '$:/status/TiddlyPWARealtimeState');
+				return st?.text ?? '';
+			}, { timeout: 20_000 }).toBe('connected');
+
+			await putTiddler(pageB, {
+				title: 'SensitiveNoteToWipe',
+				text: 'Must be completely wiped from local IndexedDB upon remote wipe.',
+			});
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+			expect((await getIndexedDbStats(pageB)).tiddlerCount).toBeGreaterThan(0);
+
+			// Device A initiates Revoke & Remote Wipe via Control Panel -> Devices -> Step-Up modal
+			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
+			await pageA.locator('[data-testid="devices-refresh-btn"]').click();
+			const deviceBRow = pageA.locator('[data-testid="device-row"]', { hasText: deviceIdB });
+			await expect(deviceBRow).toBeVisible({ timeout: 15_000 });
+
+			diagnostics.allowConsoleError(
+				/Failed to load resource: the server responded with a status of 403|EDEVICEREVOKED/i,
+			);
+			await deviceBRow.locator('[data-testid="device-revoke-open-btn"]').click();
+			await expect(deviceBRow.locator('[data-testid="device-revoke-wipe-btn"]')).toBeVisible();
+			await deviceBRow.locator('[data-testid="device-revoke-wipe-btn"]').click();
+
+			// If step-up modal appears (e.g. remembered session without cached basebits), complete it
+			const stepupModal = pageA.locator('[data-testid="stepup-modal"]');
+			if (await stepupModal.isVisible({ timeout: 1_000 }).catch(() => false)) {
+				await stepupModal.locator('[data-testid="stepup-passphrase-input"]').fill(passphrase);
+				await stepupModal.locator('button[type="submit"]').click();
+				await expect(stepupModal).toBeHidden({ timeout: 20_000 });
+			}
+
+			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
+
+			// Device B locks, reloads to the unlock modal, and wipes all local encrypted tiddlers to 0
+			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 25_000 });
+			await expect.poll(async () => (await getIndexedDbStats(pageB)).tiddlerCount, { timeout: 15_000 }).toBe(0);
+			expect((await getIndexedDbStats(pageB)).hasSession).toBe(false);
+
+			const lockedReason = await pageB.evaluate(() => {
+				const scopePath = new URL('.', location.href).pathname;
+				return sessionStorage.getItem(`tiddlypwa:locked-reason:${scopePath}`);
+			});
+			expect(lockedReason).toBe('revoked');
+
+			// Verify zero retry storms: once locked after remote wipe, no repeated /tid.dly or /api/events traffic occurs
+			trackingRequests = true;
+			await pageB.waitForTimeout(3_000);
+			trackingRequests = false;
+			expect(postRevokeRequests).toHaveLength(0);
+		} finally {
+			await ctxA.close();
+			await ctxB.close();
+		}
+	});
+
+	test('ZK single-tiddler share: XSS blocked, sandboxed iframe isolates parent.indexedDB, #k= scrubbed, burn-after-read returns 404', async ({ browser, page, server, diagnostics }) => {
 		test.setTimeout(90_000);
 
 		const wiki = await server.createWiki('wave4-sharing');
@@ -123,7 +243,12 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 		await waitForServiceWorkerControlled(page);
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// Create a tiddler containing active XSS payloads alongside safe content
+		// Create a tiddler containing active XSS payloads alongside safe content.
+		// Narrowly allow expected browser console diagnostics caused by <img src=x>,
+		// sandbox="" iframe blocking scripts, and the burn-after-read 404.
+		diagnostics.allowConsoleError(
+			/Blocked script execution in 'about:(?:blank|srcdoc)'|Failed to load resource: the server responded with a status of 404/i,
+		);
 		await putTiddler(page, {
 			title: 'SharedSecurityNote',
 			text: 'Safe shared body text.\n\n<script>window.pwned=1</script>\n<img src=x onerror="window.pwned=2">',

@@ -99,6 +99,12 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			expect((await getTiddler(deviceB.page, 'OfflineBaseline'))?.text).toBe('initial-online');
 
 			// Enforce true offline mode on both page and TCP proxy (blocks WebKit SW fetches too)
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await deviceB.context.setOffline(true);
 			server.setNetworkCut(true);
 
@@ -172,6 +178,12 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			expect(cachedV2.etagCore).not.toBe(cachedV1.etagCore);
 
 			// Go offline, create an unsynced local edit, then click the update reload button
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await session.context.setOffline(true);
 			server.setNetworkCut(true);
 
@@ -199,6 +211,102 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			await session.context.setOffline(false);
 			await triggerSync(session.page);
 			expect((await getSyncStatus(session.page)).unsyncedCount).toBe(0);
+		} finally {
+			await session.close();
+			await server.stop();
+		}
+	});
+
+	test('QA-10: SW_PROTOCOL_VERSION bump (3 -> 4) holds waiting SW until Reload click, activates cleanly, and shows zero spurious second banner', async ({ browser, diagnostics }) => {
+		const server = await startTestServer({ enableFaultProxy: true });
+		const session = await openWikiSession(browser, { diagnostics });
+		try {
+			const wiki = await server.createWiki('sw-protocol-bump-v4');
+			await unlockFreshWiki(session.page, wiki, PASSPHRASE);
+			await waitForServiceWorkerControlled(session.page);
+			await waitForAppCached(session.page, wiki.url);
+			expect(await waitForSyncIdle(session.page)).toBe('synced');
+
+			// Deploy a real v4 release by bumping SW_PROTOCOL_VERSION 3 -> 4 in both sw.js and app.html
+			await server.deployCustomAppUpdate(session.page, wiki, {
+				appHtmlTransform: (html) => {
+					if (!/SW_PROTOCOL_VERSION\s*=\s*3/.test(html)) {
+						throw new Error('Expected SW_PROTOCOL_VERSION = 3 in app.html');
+					}
+					return html.replace(/SW_PROTOCOL_VERSION\s*=\s*3/g, 'SW_PROTOCOL_VERSION = 4');
+				},
+				swJsTransform: (swJs) => {
+					if (!/SW_PROTOCOL_VERSION\s*=\s*3/.test(swJs)) {
+						throw new Error('Expected SW_PROTOCOL_VERSION = 3 in sw.js');
+					}
+					return swJs.replace(/SW_PROTOCOL_VERSION\s*=\s*3/g, 'SW_PROTOCOL_VERSION = 4');
+				},
+			});
+
+			// Trigger SW update check and verify the v4 worker enters waiting state without hijacking active clients
+			await session.page.evaluate(async () => {
+				const reg = await navigator.serviceWorker.getRegistration();
+				if (!reg) throw new Error('Missing SW registration');
+				await reg.update();
+			});
+
+			await expect.poll(async () => {
+				return await session.page.evaluate(async () => {
+					const reg = await navigator.serviceWorker.getRegistration();
+					return Boolean(reg?.waiting);
+				});
+			}, { timeout: 20_000 }).toBe(true);
+
+			// The update banner must appear so the user can reload into v4
+			const refreshBanner = session.page.locator('.tc-plugin-reload-warning[role="alert"]', {
+				hasText: 'has been updated, please',
+			});
+			await expect(refreshBanner).toBeVisible({ timeout: 20_000 });
+
+			// Clicking "reload the page" must send { op: 'skip-waiting' }, activate v4, and reload ONCE
+			await reloadAndWait(
+				session.page,
+				() => refreshBanner.getByRole('button', { name: 'reload the page' }).click(),
+				{ passphrase: PASSPHRASE },
+			);
+			expect(await waitForServiceWorkerControlled(session.page)).toBe(`${wiki.scopeUrl}sw.js`);
+			expect(await waitForSyncIdle(session.page)).toBe('synced');
+
+			// Verify active SW is now v4 (no waiting worker left, protocolVersion persisted as 4 in swMeta)
+			const swProtocolState = await session.page.evaluate(async () => {
+				const reg = await navigator.serviceWorker.getRegistration();
+				const scopePath = new URL('.', location.href).pathname;
+				const db = await new Promise<IDBDatabase>((resolve, reject) => {
+					const req = indexedDB.open(`tiddlypwa-push:${scopePath}`);
+					req.onsuccess = () => resolve(req.result);
+					req.onerror = () => reject(req.error);
+				});
+				let swMeta: Record<string, unknown> | null = null;
+				try {
+					swMeta = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
+						const req = db.transaction('state', 'readonly').objectStore('state').get('swMeta');
+						req.onsuccess = () => resolve((req.result as Record<string, unknown>) ?? null);
+						req.onerror = () => reject(req.error);
+					});
+				} finally {
+					db.close();
+				}
+				return {
+					hasWaiting: Boolean(reg?.waiting),
+					protocolVersion: swMeta?.protocolVersion ?? null,
+				};
+			});
+			expect(swProtocolState.hasWaiting).toBe(false);
+			expect(swProtocolState.protocolVersion).toBe(4);
+
+			// QA-10: Wait past delayed protocol-upgrade rebroadcast window and confirm ZERO spurious second reload banner
+			await session.page.waitForTimeout(3_000);
+			await expect(refreshBanner).toBeHidden();
+			expect(
+				await session.page.evaluate(() =>
+					globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable', '')
+				),
+			).not.toBe('yes');
 		} finally {
 			await session.close();
 			await server.stop();

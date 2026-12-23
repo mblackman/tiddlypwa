@@ -4,10 +4,12 @@ import {
 	getTiddler,
 	type ProvisionedWiki,
 	putTiddler,
+	startTestServer,
 	test,
 	unlockExistingWiki,
 	unlockFreshWiki,
 	unlockPrompt,
+	waitForLocalWriteCommitted,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
 } from '../harness/index.ts';
@@ -126,7 +128,7 @@ function parseSseBuffer(buffer: string): { frames: ParsedSseFrame[]; remainder: 
 }
 
 test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-knowledge audit', () => {
-	test('pushes live cross-device updates automatically without manual sync or reload', async ({ browser, server }) => {
+	test('pushes live cross-device updates automatically without manual sync or reload @smoke', async ({ browser, server }) => {
 		const wiki = await server.createWiki('realtime-cross-device');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -154,7 +156,7 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 		}
 	});
 
-	test('syncs sibling tabs via BroadcastChannel and fails over SSE leadership on leader close', async ({ browser, server }) => {
+	test('syncs sibling tabs via BroadcastChannel and fails over SSE leadership on leader close @smoke', async ({ browser, server }) => {
 		const wiki = await server.createWiki('realtime-multitab-failover');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -405,6 +407,110 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 			contextA.off('request', onRequest);
 			contextA.off('response', onResponse);
 			await Promise.allSettled([contextA.close(), contextB.close()]);
+		}
+	});
+
+	test('QA-13: TCP-cut SSE reconnect automatically catches up missed cross-device updates without manual sync', async ({ browser, diagnostics }) => {
+		const server = await startTestServer({ enableFaultProxy: true });
+		try {
+			const wiki = await server.createWiki('realtime-tcp-cut-catchup');
+			const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
+			try {
+				await waitForRealtimeState(deviceA.page, ['connected']);
+				await waitForRealtimeState(deviceB.page, ['connected']);
+
+				// Sever live TCP connections through the fault proxy so active SSE streams drop mid-stream
+				diagnostics.allowConsoleError(
+					/ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|FetchError: fetch failed/i,
+				);
+				diagnostics.allowRequestFailed(
+					/ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER/i,
+				);
+				server.setNetworkCut(true);
+
+				// Wait until Device B observes the severed SSE stream (leaves 'connected')
+				await expect.poll(
+					async () =>
+						await deviceB.page.evaluate(() =>
+							globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWARealtimeState', '')
+						),
+					{ timeout: 15_000 },
+				).not.toBe('connected');
+
+				// Restore TCP connectivity; Device A pushes a new note while Device B's SSE reconnects
+				server.setNetworkCut(false);
+				await waitForRealtimeState(deviceA.page, ['connected'], 20_000);
+
+				const catchupTitle = 'TcpCutCatchupNote';
+				const catchupText = 'Delivered automatically via SSE reconnect catch-up after TCP cut.';
+				await putTiddler(deviceA.page, { title: catchupTitle, text: catchupText });
+				expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+
+				// Device B must reconnect SSE and automatically pull the missed update with NO manual triggerSync
+				await waitForRealtimeState(deviceB.page, ['connected'], 20_000);
+				await waitForTiddlerText(deviceB.page, catchupTitle, catchupText, 20_000);
+			} finally {
+				await closeAll();
+			}
+		} finally {
+			await server.stop();
+		}
+	});
+
+	test('QA-26: leader-tab close mid-push promotes follower tab which flushes orphaned dirty write automatically', async ({ browser, server, diagnostics }) => {
+		const wiki = await server.createWiki('realtime-leader-close-orphan-flush');
+		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
+
+		try {
+			await waitForRealtimeState(deviceA.page, ['connected']);
+			await waitForRealtimeState(deviceB.page, ['connected']);
+
+			// Open follower Tab 2 in Device A's same browser context
+			const tab2 = await deviceA.context.newPage();
+			await tab2.goto(wiki.url, { waitUntil: 'domcontentloaded' });
+			await unlockPrompt(tab2, PASSPHRASE);
+			expect(await waitForServiceWorkerControlled(tab2)).toBe(`${wiki.scopeUrl}sw.js`);
+			expect(await waitForSyncIdle(tab2)).toBe('synced');
+			await waitForRealtimeState(tab2, ['follower']);
+
+			// Stall Tab 1's /tid.dly push request so Tab 1 is closed mid-push after committing locally to IDB
+			let pushStartedResolve: (() => void) | null = null;
+			const pushStarted = new Promise<void>((resolve) => {
+				pushStartedResolve = resolve;
+			});
+			diagnostics.allowRequestFailed(/\/tid\.dly.*(?:ERR_ABORTED|NS_BINDING_ABORTED|cancelled|Aborted)/i);
+			await deviceA.page.route('**/tid.dly', async (route) => {
+				const body = route.request().postData() || '';
+				if (body.includes('"op":"sync"') && body.includes('"changes":[{')) {
+					pushStartedResolve?.();
+					// Hold this push in-flight until Tab 1 closes
+					await new Promise((r) => setTimeout(r, 30_000));
+					await route.abort().catch(() => {});
+					return;
+				}
+				await route.continue();
+			});
+
+			const orphanTitle = 'OrphanedLeaderWriteNote';
+			const orphanText = 'Committed to IDB by Tab 1, stalled mid-push, and flushed by promoted Tab 2.';
+			await putTiddler(deviceA.page, { title: orphanTitle, text: orphanText });
+			await waitForLocalWriteCommitted(deviceA.page, { flush: true });
+
+			// Wait until Tab 1's sync push is genuinely in-flight, then close Tab 1 immediately
+			await Promise.race([
+				pushStarted,
+				new Promise<void>((r) => setTimeout(r, 5_000)),
+			]);
+			await deviceA.page.close();
+
+			// Tab 2 must promote to SSE leader, detect the orphaned dirty IDB record, and flush it automatically
+			await waitForRealtimeState(tab2, ['connected'], 20_000);
+			expect(await waitForSyncIdle(tab2, { timeout: 25_000 })).toBe('synced');
+
+			// Device B receives the flushed write live via SSE with zero manual triggerSync on Tab 2
+			await waitForTiddlerText(deviceB.page, orphanTitle, orphanText, 20_000);
+		} finally {
+			await closeAll();
 		}
 	});
 });

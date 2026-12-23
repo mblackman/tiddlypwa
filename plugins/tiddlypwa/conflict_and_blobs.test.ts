@@ -1,297 +1,31 @@
 // deno-lint-ignore-file no-explicit-any
-import { assert, assertEquals, assertNotEquals } from '@std/assert';
+import { assert, assertEquals, assertNotEquals, assertRejects } from '@std/assert';
 import * as encodingMod from '../../src/client/shared/encoding.ts';
+import { createTiddlyPwaMockDb } from './test_helpers/mock_idb.ts';
 
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
 const mainSource = Deno.readTextFileSync('./output/plugins/tiddlypwa/main.js');
 
 function loadMergeEngineForTests(): any {
-	try {
-		const src = Deno.readTextFileSync('./plugins/tiddlypwa/merge_engine.js');
-		const mod: any = { exports: {} };
-		new Function('module', 'exports', src)(mod, mod.exports);
-		if (mod.exports && typeof mod.exports.mergeTiddler === 'function') {
-			return mod.exports;
-		}
-	} catch (_e) {
-		// Fallback used only in isolated worktree before merge_engine.js is merged in
+	const src = Deno.readTextFileSync('./plugins/tiddlypwa/merge_engine.js');
+	const mod: any = { exports: {} };
+	new Function('module', 'exports', src)(mod, mod.exports);
+	if (!mod.exports || typeof mod.exports.mergeTiddler !== 'function') {
+		throw new Error('Failed to load real plugins/tiddlypwa/merge_engine.js: mergeTiddler export missing');
 	}
-	const parseTitleList = (val: any): string[] => {
-		if (Array.isArray(val)) return val.map(String);
-		if (typeof val !== 'string' || !val.trim()) return [];
-		const out: string[] = [];
-		const re = /\[\[([^\]]+)\]\]|(\S+)/g;
-		let m: RegExpExecArray | null;
-		while ((m = re.exec(val)) !== null) out.push(m[1] ?? m[2]);
-		return out;
-	};
-	const stringifyTitleList = (list: string[]): string =>
-		list.map((x) => (/[\s[\]]/.test(x) ? `[[${x}]]` : x)).join(' ');
-	const isBinaryOrStructuredTiddler = (fields: any): boolean => {
-		if (!fields || typeof fields !== 'object') return false;
-		const type = String(fields.type || '').toLowerCase();
-		if (
-			type.startsWith('image/') || type.startsWith('audio/') || type.startsWith('video/') ||
-			type === 'application/pdf' || type === 'application/json' ||
-			type === 'application/x-tiddler-dictionary' || type === 'application/octet-stream'
-		) return true;
-		if (fields.encoding === 'base64' || fields._canonical_uri) return true;
-		return false;
-	};
-	const IGNORED = new Set(['modified', 'modifier', 'revision', 'revision-tag']);
-	const mergeTiddler = (base: any, local: any, remote: any) => {
-		if (local === null && remote === null) {
-			return { status: 'clean', kind: 'merged', mergedFields: null, autoMergedFields: [], conflictingFields: [] };
-		}
-		if ((local === null) !== (remote === null)) {
-			return {
-				status: 'conflict',
-				kind: 'delete-conflict',
-				mergedFields: local ?? remote,
-				autoMergedFields: [],
-				conflictingFields: ['*'],
-				deleteSide: local === null ? 'local' : 'remote',
-			};
-		}
-		const keys = new Set([
-			...Object.keys(base || {}),
-			...Object.keys(local || {}),
-			...Object.keys(remote || {}),
-		]);
-		if (
-			isBinaryOrStructuredTiddler(base) || isBinaryOrStructuredTiddler(local) || isBinaryOrStructuredTiddler(remote)
-		) {
-			const diffFields: string[] = [];
-			for (const k of keys) {
-				if (IGNORED.has(k)) continue;
-				if (String(local?.[k] ?? '') !== String(remote?.[k] ?? '')) diffFields.push(k);
-			}
-			if (diffFields.length === 0) {
-				return {
-					status: 'clean',
-					kind: 'merged',
-					mergedFields: { ...remote },
-					autoMergedFields: [],
-					conflictingFields: [],
-				};
-			}
-			return {
-				status: 'conflict',
-				kind: 'binary-conflict',
-				mergedFields: null,
-				autoMergedFields: [],
-				conflictingFields: diffFields.length ? diffFields : ['text'],
-			};
-		}
-		const merged: Record<string, any> = {};
-		const autoMergedFields: string[] = [];
-		const conflictingFields: string[] = [];
-		const norm = (obj: any, k: string) => {
-			if (!obj || obj[k] === undefined || obj[k] === null) return '';
-			if (k === 'tags') return stringifyTitleList(parseTitleList(obj[k]));
-			return String(obj[k]);
-		};
-		for (const k of keys) {
-			if (IGNORED.has(k)) continue;
-			const lVal = norm(local, k);
-			const rVal = norm(remote, k);
-			if (lVal === rVal) {
-				if (local?.[k] !== undefined) merged[k] = local[k];
-				else if (remote?.[k] !== undefined) merged[k] = remote[k];
-				continue;
-			}
-			if (!base) {
-				conflictingFields.push(k);
-				continue;
-			}
-			const bVal = norm(base, k);
-			if (lVal === bVal) {
-				if (remote?.[k] !== undefined) merged[k] = remote[k];
-				autoMergedFields.push(k);
-			} else if (rVal === bVal) {
-				if (local?.[k] !== undefined) merged[k] = local[k];
-				autoMergedFields.push(k);
-			} else if (k === 'tags') {
-				const bTags = new Set(parseTitleList(base.tags));
-				const lTags = new Set(parseTitleList(local.tags));
-				const rTags = new Set(parseTitleList(remote.tags));
-				const out: string[] = [];
-				for (const t of bTags) if (lTags.has(t) && rTags.has(t)) out.push(t);
-				for (const t of lTags) if (!bTags.has(t) && !out.includes(t)) out.push(t);
-				for (const t of rTags) if (!bTags.has(t) && !out.includes(t)) out.push(t);
-				merged.tags = stringifyTitleList(out);
-				autoMergedFields.push('tags');
-			} else if (k === 'text') {
-				const bLines = bVal.split('\n');
-				const lLines = lVal.split('\n');
-				const rLines = rVal.split('\n');
-				if (bLines.length === lLines.length && bLines.length === rLines.length) {
-					const outLines: string[] = [];
-					let clash = false;
-					for (let i = 0; i < bLines.length; i++) {
-						if (lLines[i] === rLines[i]) outLines.push(lLines[i]);
-						else if (lLines[i] === bLines[i]) outLines.push(rLines[i]);
-						else if (rLines[i] === bLines[i]) outLines.push(lLines[i]);
-						else {
-							clash = true;
-							break;
-						}
-					}
-					if (!clash) {
-						merged.text = outLines.join('\n');
-						autoMergedFields.push('text');
-					} else {
-						conflictingFields.push('text');
-					}
-				} else {
-					conflictingFields.push('text');
-				}
-			} else {
-				conflictingFields.push(k);
-			}
-		}
-		if (conflictingFields.length > 0) {
-			return {
-				status: 'conflict',
-				kind: 'field-conflict',
-				mergedFields: null,
-				autoMergedFields,
-				conflictingFields,
-			};
-		}
-		const lMod = String(local?.modified || '');
-		const rMod = String(remote?.modified || '');
-		if (lMod || rMod) {
-			if (lMod >= rMod) {
-				if (local?.modified !== undefined) merged.modified = local.modified;
-				if (local?.modifier !== undefined) merged.modifier = local.modifier;
-			} else {
-				if (remote?.modified !== undefined) merged.modified = remote.modified;
-				if (remote?.modifier !== undefined) merged.modifier = remote.modifier;
-			}
-		}
-		return {
-			status: 'clean',
-			kind: 'merged',
-			mergedFields: merged,
-			autoMergedFields,
-			conflictingFields: [],
-		};
-	};
-	return { mergeTiddler, parseTitleList, stringifyTitleList, isBinaryOrStructuredTiddler };
+	return mod.exports;
 }
 
 const defaultTestMergeEngine = loadMergeEngineForTests();
 
-export function createTestHarness(options: { mergeEngine?: any } = {}) {
+export function createTestHarness(options: { mergeEngine?: any; onLine?: boolean } = {}) {
 	const tiddlers = new Map<string, any>();
 	const rootListeners = new Map<string, Array<(evt: any) => any>>();
 	const wikiListeners = new Map<string, Array<(chg: any) => any>>();
-	const idbStores: Record<string, Map<string, any>> = {
-		metadata: new Map(),
-		session: new Map(),
-		syncserver: new Map(),
-		tiddlers: new Map(),
-		blobs: new Map(),
-	};
+	const { db: mockDb, stores: idbStores, toKey } = createTiddlyPwaMockDb();
 	const blobUrls = new Map<string, Blob>();
 	const revokedUrls: string[] = [];
 	let blobSeq = 1;
-
-	function toKey(k: any): string {
-		if (k instanceof ArrayBuffer) return Array.from(new Uint8Array(k)).join(',');
-		if (ArrayBuffer.isView(k)) return Array.from(new Uint8Array(k.buffer, k.byteOffset, k.byteLength)).join(',');
-		return String(k);
-	}
-
-	function makeReq(executor: () => any) {
-		const req: any = { onsuccess: null, onerror: null, result: undefined, error: null };
-		queueMicrotask(() => {
-			try {
-				req.result = executor();
-				req.onsuccess?.({ target: req });
-			} catch (err) {
-				req.error = err;
-				req.onerror?.({ target: req });
-			}
-		});
-		return req;
-	}
-
-	const mockDb: any = {
-		objectStoreNames: { contains: (n: string) => n in idbStores },
-		transaction(names: string | string[]) {
-			const defaultName = Array.isArray(names) ? names[0] : names;
-			const txn: any = { oncomplete: null, onerror: null, error: null };
-			let scheduled = false;
-			const scheduleComplete = () => {
-				if (scheduled) return;
-				scheduled = true;
-				setTimeout(() => txn.oncomplete?.({ target: txn }), 0);
-			};
-			txn.objectStore = (storeName?: string) => {
-				const storeMap = idbStores[storeName || defaultName];
-				return {
-					get(k: any) {
-						scheduleComplete();
-						return makeReq(() => {
-							const v = storeMap.get(toKey(k));
-							return v ? structuredClone(v) : undefined;
-						});
-					},
-					put(val: any, k?: any) {
-						scheduleComplete();
-						return makeReq(() => {
-							const key = k !== undefined ? toKey(k) : (val.thash ? toKey(val.thash) : String(storeMap.size + 1));
-							storeMap.set(key, structuredClone(val));
-							return key;
-						});
-					},
-					delete(k: any) {
-						scheduleComplete();
-						return makeReq(() => {
-							storeMap.delete(toKey(k));
-						});
-					},
-					getAll() {
-						scheduleComplete();
-						return makeReq(() => [...storeMap.values()].map((v) => structuredClone(v)));
-					},
-					openCursor() {
-						scheduleComplete();
-						const vals = [...storeMap.entries()];
-						let idx = 0;
-						const req: any = { onsuccess: null, onerror: null };
-						const next = () => {
-							queueMicrotask(() => {
-								if (idx >= vals.length) {
-									req.onsuccess?.({ target: { result: null } });
-									return;
-								}
-								const [k, v] = vals[idx++];
-								const cursor = {
-									key: k,
-									value: structuredClone(v),
-									update(nextVal: any) {
-										storeMap.set(k, structuredClone(nextVal));
-									},
-									delete() {
-										storeMap.delete(k);
-									},
-									continue: next,
-								};
-								req.onsuccess?.({ target: { result: cursor } });
-							});
-						};
-						next();
-						return req;
-					},
-				};
-			};
-			return txn;
-		},
-		close() {},
-	};
 
 	class MockTiddler {
 		fields: Record<string, any>;
@@ -316,6 +50,7 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 		config: {
 			contentTypeInfo: {
 				'image/png': { encoding: 'base64' },
+				'video/mp4': { encoding: 'base64' },
 				'text/vnd.tiddlywiki': { encoding: 'utf8' },
 			},
 		},
@@ -497,7 +232,7 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 
 	// Provide globalThis.URL hooks during construction/execution
 	const mockNavigator = {
-		onLine: false,
+		onLine: options.onLine ?? false,
 		locks: { request: (_name: string, fn: any) => fn({}) },
 	};
 	new Function(
@@ -540,6 +275,8 @@ export function createTestHarness(options: { mergeEngine?: any } = {}) {
 		adaptor,
 		enc: encMod.exports,
 		idbStores,
+		mockDb,
+		mockNavigator,
 		blobUrls,
 		revokedUrls,
 		tiddlers,
@@ -1188,4 +925,228 @@ Deno.test('Conflict escalation payload (field-conflict, delete-conflict) and all
 	await h.adaptor.resolveConflict({ conflictTitle: 'DeleteDoc (Conflict Confirm)', action: 'confirm-delete' });
 	assertEquals(h.$tw.wiki.tiddlerExists('DeleteDoc'), false);
 	assertEquals(h.$tw.wiki.tiddlerExists('DeleteDoc (Conflict Confirm)'), false);
+});
+
+Deno.test('QA-02 & QA-14: Conflict payload stamps originDeviceId/Label; stale keep-remote preserves canonical v2 while restore-snapshot restores v1', async () => {
+	const h = createTestHarness();
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(21));
+
+	// Configure local device identity on the adaptor
+	h.adaptor._localDeviceIdentity = {
+		deviceId: 'dev-macbook-pro-1',
+		deviceName: 'MacBook Pro',
+		platform: 'Chrome on macOS',
+	};
+
+	// Create a local-branch conflict against remote v1
+	const conflictTid = h.adaptor.createConflictTiddler(
+		{ title: 'SharedSpec', text: 'v1-local', tags: ['Spec'] },
+		'SharedSpec',
+		'local',
+		new Date('2026-12-20T10:00:00.000Z'),
+		{
+			kind: 'field-conflict',
+			conflictingFields: ['text'],
+			autoMergedFields: [],
+			deleteSide: null,
+			canonicalSeq: 5,
+			base: { title: 'SharedSpec', text: 'v0-base' },
+			local: { title: 'SharedSpec', text: 'v1-local' },
+			remote: { title: 'SharedSpec', text: 'v1-remote' },
+		},
+	);
+	h.$tw.wiki.addTiddler(conflictTid);
+
+	const payload = JSON.parse(conflictTid.fields['tiddlypwa-conflict-payload']);
+	assertEquals(payload.originDeviceId, 'dev-macbook-pro-1');
+	assertEquals(payload.originDeviceLabel, 'MacBook Pro');
+	assertEquals(payload.canonicalSeq, 5);
+
+	// Meanwhile, canonical SharedSpec has moved ahead to v2 on another device
+	h.$tw.wiki.addTiddler({ title: 'SharedSpec', text: 'v2-canonical-newer', tags: ['Spec'] });
+
+	// Stale keep-remote MUST preserve newer canonical v2 instead of rolling back to v1-remote
+	await h.adaptor.resolveConflict({
+		conflictTitle: conflictTid.fields.title,
+		action: 'keep-remote',
+	});
+	assertEquals(h.$tw.wiki.getTiddler('SharedSpec').fields.text, 'v2-canonical-newer');
+	assertEquals(h.$tw.wiki.tiddlerExists(conflictTid.fields.title), false);
+
+	// Re-add the same conflict and invoke explicit restore-snapshot -> MUST restore v1-remote
+	const conflictTid2 = h.adaptor.createConflictTiddler(
+		{ title: 'SharedSpec', text: 'v1-local', tags: ['Spec'] },
+		'SharedSpec',
+		'local',
+		new Date('2026-12-20T10:05:00.000Z'),
+		{
+			kind: 'field-conflict',
+			conflictingFields: ['text'],
+			autoMergedFields: [],
+			deleteSide: null,
+			base: { title: 'SharedSpec', text: 'v0-base' },
+			local: { title: 'SharedSpec', text: 'v1-local' },
+			remote: { title: 'SharedSpec', text: 'v1-remote' },
+		},
+	);
+	h.$tw.wiki.addTiddler(conflictTid2);
+
+	await h.adaptor.resolveConflict({
+		conflictTitle: conflictTid2.fields.title,
+		action: 'restore-snapshot',
+	});
+	assertEquals(h.$tw.wiki.getTiddler('SharedSpec').fields.text, 'v1-remote');
+	assertEquals(h.$tw.wiki.tiddlerExists(conflictTid2.fields.title), false);
+});
+
+Deno.test('QA-08: Interrupted fetchMissingBodyFromServer keeps _is_skinny intact and rejects instead of stripping _is_skinny', async () => {
+	const h = createTestHarness({ onLine: true });
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(23));
+
+	// Seed primary sync server so fetchMissingBodyFromServer attempts a network call
+	h.idbStores.syncserver.set('primary', {
+		url: 'https://sync.example.com/tid.dly',
+		token: 'tok-skinny-qa08-0123456789abcdef',
+		lastSeq: 1,
+		lastSync: new Date(),
+	});
+	const serverKey = h.adaptor.getServerSyncKey({
+		url: 'https://sync.example.com/tid.dly',
+		token: 'tok-skinny-qa08-0123456789abcdef',
+	});
+	h.adaptor._registeredDeviceServers.add(serverKey);
+
+	// Seed a binary tiddler metadata record in IDB with hasBlob: true, but NO blob record in IDB blobs store
+	const thash = await h.adaptor.titlehash('LargeDiagram.png');
+	const encMeta = await h.adaptor.encryptTiddlerFields(
+		{ title: 'LargeDiagram.png', type: 'image/png', tags: 'Diagrams' },
+		thash,
+	);
+	h.idbStores.tiddlers.set(h.toKey(thash), {
+		thash,
+		iv: encMeta.iv,
+		ct: encMeta.ct,
+		hasBlob: true,
+		blobSize: 256 * 1024,
+		mtime: new Date(),
+		deleted: 0,
+		dirty: 0,
+		syncedSeq: 1,
+	});
+	// Wiki currently holds the skinny stub
+	h.$tw.wiki.addTiddler({
+		title: 'LargeDiagram.png',
+		type: 'image/png',
+		_is_skinny: '',
+		_blob_size: String(256 * 1024),
+	});
+
+	// 1. Network interruption during fetch -> _loadTiddler must reject and wiki stub must keep _is_skinny
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = (() => Promise.reject(new TypeError('network connection aborted'))) as any;
+	try {
+		await assertRejects(() => h.adaptor._loadTiddler('LargeDiagram.png'));
+		const stubAfterAbort = h.$tw.wiki.getTiddler('LargeDiagram.png');
+		assert(
+			Object.prototype.hasOwnProperty.call(stubAfterAbort.fields, '_is_skinny'),
+			'_is_skinny must remain intact after interrupted fetch',
+		);
+
+		// Verify loadTiddler callback propagates error and does not pass a stripped tiddler
+		const cbResult = await new Promise<{ err: unknown; tid: unknown }>((resolve) => {
+			h.adaptor.loadTiddler('LargeDiagram.png', (err: unknown, tid?: unknown) => resolve({ err, tid }));
+		});
+		assert(cbResult.err, 'loadTiddler must propagate error to callback on interrupted fetch');
+		assertEquals(cbResult.tid, undefined);
+		assert(
+			Object.prototype.hasOwnProperty.call(h.$tw.wiki.getTiddler('LargeDiagram.png').fields, '_is_skinny'),
+			'_is_skinny must remain intact after loadTiddler callback error',
+		);
+
+		// 2. Server HTTP 503 failure -> must also reject and preserve _is_skinny
+		globalThis.fetch = (() => Promise.resolve(new Response('Service Unavailable', { status: 503 }))) as any;
+		await assertRejects(() => h.adaptor._loadTiddler('LargeDiagram.png'));
+		assert(
+			Object.prototype.hasOwnProperty.call(h.$tw.wiki.getTiddler('LargeDiagram.png').fields, '_is_skinny'),
+			'_is_skinny must remain intact after HTTP 503',
+		);
+
+		// 3. Offline -> must also reject and preserve _is_skinny
+		h.mockNavigator.onLine = false;
+		await assertRejects(() => h.adaptor._loadTiddler('LargeDiagram.png'));
+		assert(
+			Object.prototype.hasOwnProperty.call(h.$tw.wiki.getTiddler('LargeDiagram.png').fields, '_is_skinny'),
+			'_is_skinny must remain intact while offline',
+		);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+Deno.test('QA-23: restoreTrashItem rejects bodyStripped binary items with EBODYSTRIPPED while normal items restore cleanly', async () => {
+	const h = createTestHarness();
+	await h.adaptor.deriveKeysFromBasebits(new Uint8Array(32).fill(29));
+
+	// 1. Seed a soft-deleted large binary tiddler whose body was stripped (>512 KiB trash cap)
+	const strippedTitle = 'HugeVideo.mp4';
+	const strippedThash = await h.adaptor.titlehash(strippedTitle);
+	const strippedB64 = await h.enc.b64enc(strippedThash);
+	const strippedEnc = await h.adaptor.encryptTiddlerFields(
+		{ title: strippedTitle, type: 'video/mp4', tags: 'Media' },
+		strippedThash,
+	);
+	h.idbStores.tiddlers.set(h.toKey(strippedThash), {
+		thash: strippedThash,
+		iv: strippedEnc.iv,
+		ct: strippedEnc.ct,
+		hasBlob: false,
+		blobSize: 0,
+		mtime: new Date(),
+		deleted: 1,
+		dirty: 0,
+		syncedSeq: 10,
+	});
+
+	// 2. Seed a normal soft-deleted text tiddler for contrast
+	const normalTitle = 'RecoverableNote';
+	const normalThash = await h.adaptor.titlehash(normalTitle);
+	const normalB64 = await h.enc.b64enc(normalThash);
+	const normalEnc = await h.adaptor.encryptTiddlerFields(
+		{ title: normalTitle, type: 'text/vnd.tiddlywiki', text: 'Still recoverable!' },
+		normalThash,
+	);
+	h.idbStores.tiddlers.set(h.toKey(normalThash), {
+		thash: normalThash,
+		iv: normalEnc.iv,
+		ct: normalEnc.ct,
+		hasBlob: false,
+		blobSize: 0,
+		mtime: new Date(),
+		deleted: 1,
+		dirty: 0,
+		syncedSeq: 11,
+	});
+
+	const trashList = await h.adaptor.listTrashItems();
+	const strippedEntry = trashList.find((item: any) => item.b64thash === strippedB64);
+	const normalEntry = trashList.find((item: any) => item.b64thash === normalB64);
+	assert(strippedEntry, 'Expected stripped binary entry in listTrashItems');
+	assertEquals(strippedEntry.bodyStripped, true);
+	assert(normalEntry, 'Expected normal text entry in listTrashItems');
+	assertEquals(normalEntry.bodyStripped, false);
+
+	// Attempting to restore stripped binary item (directly or as copy) must fail with EBODYSTRIPPED
+	const resDirect = await h.adaptor.restoreTrashItem(strippedB64, { asCopy: false });
+	assertEquals(resDirect, { ok: false, error: 'EBODYSTRIPPED' });
+	assertEquals(h.$tw.wiki.tiddlerExists(strippedTitle), false);
+
+	const resCopy = await h.adaptor.restoreTrashItem(strippedB64, { asCopy: true });
+	assertEquals(resCopy, { ok: false, error: 'EBODYSTRIPPED' });
+	assertEquals(h.$tw.wiki.tiddlerExists(`${strippedTitle} (Restored)`), false);
+
+	// Normal item restores cleanly
+	const resNormal = await h.adaptor.restoreTrashItem(normalB64, { asCopy: false });
+	assertEquals(resNormal.ok, true);
+	assertEquals(resNormal.restoredTitle, normalTitle);
+	assertEquals(h.$tw.wiki.getTiddler(normalTitle).fields.text, 'Still recoverable!');
 });

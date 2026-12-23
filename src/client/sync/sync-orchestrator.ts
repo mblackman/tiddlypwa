@@ -1388,6 +1388,21 @@ export async function syncOneUnlocked(
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASalt', text: await b64enc(host.salt) });
 		host.reflectCryptoStatus();
 		await host.reflectPrfSlots();
+	} else if (
+		!pullResult.keyEnvelope &&
+		(typeof pullResult.keyEnvelopeVersion !== 'number' || pullResult.keyEnvelopeVersion === 0) &&
+		host.keyEnvelope &&
+		host.basebits &&
+		host.mackey
+	) {
+		// Server key envelope was cleared (e.g. after admin op=reauth + ticket re-enrollment):
+		// re-upload the local v2 envelope with expectedVersion=0 so fresh devices can unlock as v2.
+		host.keyEnvelopeVersion = 0;
+		try {
+			await host.ensureInitialKeyEnvelopeUploaded(server);
+		} catch (_e) {
+			// Best-effort; next sync retries if transient.
+		}
 	}
 
 	if (autoMergedInPass) {

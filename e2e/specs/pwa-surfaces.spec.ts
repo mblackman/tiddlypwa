@@ -7,7 +7,6 @@ import {
 	getTiddler,
 	putTiddler,
 	test,
-	triggerSync,
 	unlockExistingWiki,
 	unlockFreshWiki,
 	unlockPrompt,
@@ -95,7 +94,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		expect(saved?.text).toBe('Encrypted payload verified after reload.');
 	});
 
-	test('remembered session reloads without prompt, forget restores prompt, and admin reauth resets server auth', async ({ page, browser, server }) => {
+	test('remembered session reloads without prompt, forget restores prompt, and admin reauth resets server auth', async ({ page, browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('auth-remember-reauth');
 		const passphrase = 'remember-flow-passphrase-42!';
 
@@ -148,15 +147,24 @@ test.describe('PWA surfaces & auth flows', () => {
 		await expect(page.locator('#tiddlypwa-password')).toBeVisible();
 		await unlockPrompt(page, passphrase);
 
-		// Admin reauth clears server authcode & salt so bootstrap returns state: 'fresh'
-		await server.reauthWiki(wiki.token);
+		// Admin reauth clears server authcode & salt, disconnects active SSE, and returns a one-time re-enrollment ticket
+		diagnostics.allowConsoleError(
+			/Failed to load resource: the server responded with a status of 403|EPAIRINGREQUIRED/i,
+		);
+		const reauthTicket = await server.reauthWikiWithTicket(wiki.token);
 		const bootstrapResp = await page.request.get(`${wiki.scopeUrl}bootstrap.json`);
 		expect(bootstrapResp.ok()).toBe(true);
 		const bootstrapData = await bootstrapResp.json();
 		expect(bootstrapData.state).toBe('fresh');
 
-		// Existing unlocked device can re-bind server authcode & salt by syncing again
-		await triggerSync(page);
+		// Existing device re-enrolls using the one-time reauth ticket and re-binds server authcode & salt
+		await page.goto('about:blank');
+		await page.goto(
+			`${wiki.url}#token=${encodeURIComponent(wiki.token)}&ticket=${encodeURIComponent(reauthTicket)}`,
+			{ waitUntil: 'domcontentloaded' },
+		);
+		await unlockPrompt(page, passphrase);
+		expect(await waitForSyncIdle(page)).toBe('synced');
 		const reboundBootstrap = await (await page.request.get(`${wiki.scopeUrl}bootstrap.json`)).json();
 		expect(reboundBootstrap.state).toBe('existing');
 		expect(reboundBootstrap.salt).toBeTruthy();

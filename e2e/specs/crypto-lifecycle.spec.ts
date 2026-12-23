@@ -71,7 +71,7 @@ async function findTidFileContainingTitle(dir: string, title: string): Promise<s
 }
 
 test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offline decrypt', () => {
-	test('rotates passphrase, generates recovery key, verifies fresh-context unlocks, and decrypts live backup offline', async ({ page, browser, server }) => {
+	test('rotates passphrase, generates recovery key, verifies fresh-context unlocks, and decrypts live backup offline', async ({ page, browser, server, diagnostics }) => {
 		test.setTimeout(120_000);
 
 		const wiki = await server.createWiki('crypto-lifecycle');
@@ -145,6 +145,7 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 			await expect(passInput).toBeEnabled();
 
 			// Old passphrase must be rejected
+			diagnostics.allowConsoleError(/Unlock failed:/);
 			await passInput.fill(oldPassphrase);
 			await submitBtn.click();
 			await expect(rotatedPage.locator('.tiddlypwa-form-error')).toBeVisible({ timeout: 30_000 });

@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import {
 	expect,
+	getTiddler,
 	putTiddler,
 	test,
+	triggerSync,
 	unlockFreshWiki,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
@@ -144,14 +146,32 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 		expect(savedRule['actions-json']).toContain('"snooze"');
 	});
 
-	test('SW notification click actions open target tiddler and trigger snooze scheduling', async ({ page, server }) => {
-		const wiki = await server.createWiki('push-sw-actions');
+	test('real server round-trips for sync_schedules, sync_watchers, run_watcher, pending_watcher_patches, and SW push-click/push-snooze messages', async ({ page, server }) => {
+		test.setTimeout(90_000);
+
+		const wiki = await server.createWiki('push-sw-watchers-e2e');
 		await unlockFreshWiki(page, wiki, 'push-sw-actions-passphrase-123!');
 		const swUrl = await waitForServiceWorkerControlled(page);
 		expect(swUrl).toBe(`${wiki.scopeUrl}sw.js`);
-		await waitForSyncIdle(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// Verify the live Service Worker script served for this wiki includes actionable click/snooze/dismiss handlers
+		// Record real /tid.dly ops + responses exchanged with the live Deno server
+		const observedServerOps: Array<{ op: string; status: number; body: Record<string, unknown> }> = [];
+		page.on('response', async (resp) => {
+			if (!resp.url().endsWith('/tid.dly')) return;
+			const reqBody = resp.request().postData();
+			if (!reqBody) return;
+			try {
+				const parsedReq = JSON.parse(reqBody) as { op?: string };
+				if (!parsedReq.op) return;
+				const parsedResp = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+				observedServerOps.push({ op: parsedReq.op, status: resp.status(), body: parsedResp });
+			} catch {
+				// ignore non-JSON payloads
+			}
+		});
+
+		// Verify live SW script serves actionable click/snooze handlers
 		const swResp = await page.request.get(swUrl);
 		expect(swResp.ok()).toBe(true);
 		const swSource = await swResp.text();
@@ -159,26 +179,87 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 		expect(swSource).toContain('push-snooze');
 		expect(swSource).toContain('pendingSnoozes');
 
+		// 1. Seed a watched target tiddler and a real signed pwa-watcher module that stages both patchTarget & createTiddler
 		await putTiddler(page, {
 			title: 'PushActionTarget',
-			text: 'Target tiddler navigated via Service Worker push action.',
+			tags: ['WatcherTarget'],
+			'due-date': '2020-01-01',
+			status: 'open',
+			text: 'Target tiddler monitored by live server watcher.',
 		});
-		await waitForSyncIdle(page);
+		await putTiddler(page, {
+			title: '$:/watchers/e2e-live-watcher',
+			type: 'application/javascript',
+			'module-type': 'pwa-watcher',
+			'watcher-id': 'e2e-live-watcher',
+			'target-filter': '[tag[WatcherTarget]]',
+			'watched-fields': 'due-date status',
+			'schedule-cron': '0 * * * *',
+			text: `export async function evaluate(items, host) {
+				const out = [];
+				for (const item of items || []) {
+					if (item.fields && item.fields.status === 'open') {
+						out.push({
+							itemTitle: item.title,
+							patchTarget: {
+								title: item.title,
+								fields: { 'watcher-verified': 'yes', 'watcher-note': 'patched-by-server' }
+							},
+							createTiddler: {
+								title: 'WatcherCreatedAlert:' + item.title,
+								fields: {
+									tags: 'WatcherAlert',
+									text: 'Staged by live server watcher for ' + item.title
+								}
+							}
+						});
+					}
+				}
+				await host.setState('lastCount', out.length);
+				return out;
+			}`,
+		});
+		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// Observe th-pwa-notification-action and tm-pwa-schedule-notification events in the active wiki tab
+		// Trigger real sync_watchers + run_watcher on the live Deno server via TW5 rootWidget command
 		await page.evaluate(() => {
-			const w = globalThis as unknown as Record<string, unknown>;
-			w.__observedPushActions = [];
-			w.__observedSchedules = [];
-			globalThis.$tw!.hooks.addHook('th-pwa-notification-action', (evt: unknown) => {
-				(w.__observedPushActions as unknown[]).push(evt);
-			});
-			globalThis.$tw!.rootWidget.addEventListener('tm-pwa-schedule-notification', (evt: { paramObject?: unknown }) => {
-				(w.__observedSchedules as unknown[]).push(evt.paramObject ?? evt);
+			globalThis.$tw!.rootWidget.dispatchEvent({
+				type: 'tm-pwa-run-watcher',
+				paramObject: { watcherId: 'e2e-live-watcher' },
 			});
 		});
 
-		// 1. Simulate SW 'open' click persisted in push IndexedDB + delivered via push-click bridge
+		// Assert real server sync_watchers and run_watcher round-trips succeeded with patchesStaged >= 1
+		await expect.poll(
+			() => observedServerOps.some((o) => o.op === 'sync_watchers' && o.status === 200 && o.body.ok === true),
+			{ timeout: 20_000 },
+		).toBe(true);
+		await expect.poll(
+			() =>
+				observedServerOps.some(
+					(o) =>
+						o.op === 'run_watcher' &&
+						o.status === 200 &&
+						o.body.ok === true &&
+						Number(o.body.patchesStaged ?? 0) >= 1,
+				),
+			{ timeout: 20_000 },
+		).toBe(true);
+
+		// Sync pulls pending_watcher_patches and applies both patchTarget & createTiddler into the live wiki
+		await triggerSync(page);
+		await expect.poll(async () => (await getTiddler(page, 'PushActionTarget'))?.['watcher-verified'] ?? '', {
+			timeout: 15_000,
+		}).toBe('yes');
+		expect((await getTiddler(page, 'PushActionTarget'))?.['watcher-note']).toBe('patched-by-server');
+		expect((await getTiddler(page, 'WatcherCreatedAlert:PushActionTarget'))?.text).toBe(
+			'Staged by live server watcher for PushActionTarget',
+		);
+		expect(await page.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAWatcherCount', ''))).toBe(
+			'1',
+		);
+
+		// 2. Real SW push-click message bridged through navigator.serviceWorker -> navigates to PushActionTarget
 		await page.evaluate(async () => {
 			const dbName = `tiddlypwa-push:${new URL('.', location.href).pathname}`;
 			const db = await new Promise<IDBDatabase>((resolveDb, rejectDb) => {
@@ -211,53 +292,42 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 			} finally {
 				db.close();
 			}
-			globalThis.$tw!.syncadaptor.handleServiceWorkerPushClick(clickEvent);
+			navigator.serviceWorker.dispatchEvent(
+				new MessageEvent('message', { data: { op: 'push-click', clickEvent } }),
+			);
 		});
 
-		// Assert 'open' navigated to PushActionTarget in the active wiki tab without leaking title in URL hash
-		await expect(page.locator('[data-tiddler-title="PushActionTarget"]')).toBeVisible();
+		await expect(page.locator('[data-tiddler-title="PushActionTarget"]')).toBeVisible({ timeout: 15_000 });
 		expect(await page.evaluate(() => globalThis.location.hash)).not.toContain('PushActionTarget');
 
-		const observedOpen = await page.evaluate(() => {
-			const w = globalThis as unknown as Record<string, unknown>;
-			return w.__observedPushActions as Array<{ action?: string; navigateTo?: string }>;
-		});
-		expect(observedOpen.some((e) => e.action === 'open' && e.navigateTo === 'PushActionTarget')).toBe(true);
-
-		// 2. Simulate 'snooze' intent scheduling a follow-up reminder via tm-pwa-schedule-notification
+		// 3. Real SW push-snooze message -> drains into real server sync_schedules round-trip (not tautological self-dispatch)
+		const schedulesBefore = observedServerOps.filter((o) => o.op === 'sync_schedules').length;
 		await page.evaluate(() => {
-			const snoozePayload = {
-				op: 'push-snooze',
-				intent: 'snooze',
-				message: 'tm-pwa-schedule-notification',
-				snoozeMinutes: 30,
-				triggerAt: Date.now() + 30 * 60 * 1000,
+			const snoozeEvent = {
+				id: 'e2e-snooze-click-1',
+				snoozedAt: Date.now(),
+				snoozeMinutes: 15,
+				triggerAt: Date.now() + 15 * 60 * 1000,
+				title: 'Snoozed: PushActionTarget',
+				body: 'Follow-up reminder from SW snooze action',
 				tiddlerTitle: 'PushActionTarget',
 				navigateTo: 'PushActionTarget',
 			};
-			globalThis.$tw!.rootWidget.dispatchEvent({
-				type: snoozePayload.message,
-				paramObject: {
-					id: `snooze:${snoozePayload.tiddlerTitle}`,
-					delaySeconds: String(snoozePayload.snoozeMinutes * 60),
-					title: `Snoozed: ${snoozePayload.tiddlerTitle}`,
-					navigateTo: snoozePayload.navigateTo,
-				},
-			});
+			navigator.serviceWorker.dispatchEvent(
+				new MessageEvent('message', {
+					data: {
+						op: 'push-snooze',
+						intent: 'snooze',
+						snoozeEvent,
+					},
+				}),
+			);
 		});
 
-		const observedSchedules = await page.evaluate(() => {
-			const w = globalThis as unknown as Record<string, unknown>;
-			return w.__observedSchedules as Array<{ id?: string; delaySeconds?: string; navigateTo?: string }>;
-		});
-		expect(
-			observedSchedules.some(
-				(s) =>
-					s.id === 'snooze:PushActionTarget' &&
-					s.delaySeconds === '1800' &&
-					s.navigateTo === 'PushActionTarget',
-			),
-		).toBe(true);
+		await expect.poll(
+			() => observedServerOps.filter((o) => o.op === 'sync_schedules' && o.status === 200 && o.body.ok === true).length,
+			{ timeout: 20_000 },
+		).toBeGreaterThan(schedulesBefore);
 	});
 
 	test('deno task test:watcher executes sample watcher cleanly and blocks sandbox violations', () => {

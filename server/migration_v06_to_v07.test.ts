@@ -32,7 +32,7 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 			PRAGMA foreign_keys = ON;
 
 			CREATE TABLE wikis (
-				token TEXT PRIMARY KEY,
+				token TEXT PRIMARY KEY NOT NULL,
 				authcode TEXT,
 				salt TEXT,
 				note TEXT,
@@ -41,7 +41,7 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 				tombstone_horizon INTEGER NOT NULL DEFAULT 0,
 				key_envelope TEXT,
 				key_envelope_version INTEGER NOT NULL DEFAULT 0
-			);
+			) STRICT;
 
 			CREATE TABLE tiddlers (
 				token TEXT NOT NULL,
@@ -54,7 +54,7 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 				deleted INTEGER NOT NULL DEFAULT 0,
 				PRIMARY KEY (token, thash),
 				FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE
-			);
+			) STRICT;
 
 			CREATE TABLE files (
 				etag BLOB PRIMARY KEY NOT NULL,
@@ -73,9 +73,9 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 			) STRICT;
 
 			CREATE TABLE server_config (
-				key TEXT PRIMARY KEY,
+				key TEXT PRIMARY KEY NOT NULL,
 				value TEXT NOT NULL
-			);
+			) STRICT;
 
 			CREATE TABLE push_subscriptions (
 				token TEXT NOT NULL,
@@ -86,19 +86,18 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 				created_at INTEGER NOT NULL,
 				PRIMARY KEY (token, endpoint),
 				FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE
-			);
+			) STRICT;
 
-			CREATE TABLE notification_schedules (
+			CREATE TABLE scheduled_notifications (
 				token TEXT NOT NULL,
-				sched_id TEXT NOT NULL,
-				fire_at INTEGER NOT NULL,
-				recurrence TEXT,
-				payload_iv BLOB NOT NULL,
-				payload_ct BLOB NOT NULL,
+				schedule_id TEXT NOT NULL,
+				trigger_at INTEGER NOT NULL,
+				payload_json TEXT NOT NULL,
+				target_endpoint TEXT,
 				created_at INTEGER NOT NULL,
-				PRIMARY KEY (token, sched_id),
+				PRIMARY KEY (token, schedule_id),
 				FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE
-			);
+			) STRICT;
 
 			CREATE TABLE watcher_modules (
 				token TEXT NOT NULL,
@@ -110,22 +109,22 @@ Deno.test('In-place SQLite upgrade from v0.5.0/v0.6.0 (user_version = 6) to v0.7
 				timezone TEXT NOT NULL DEFAULT 'UTC',
 				watched_items TEXT NOT NULL DEFAULT '[]',
 				signature TEXT NOT NULL,
-				state_json TEXT,
-				last_run_at INTEGER,
+				state_json TEXT NOT NULL DEFAULT '{}',
+				last_run_at INTEGER NOT NULL DEFAULT 0,
 				last_error TEXT,
 				PRIMARY KEY (token, watcher_id),
 				FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE
-			);
+			) STRICT;
 
-			CREATE TABLE pending_patches (
-				token TEXT NOT NULL,
+			CREATE TABLE pending_watcher_patches (
 				patch_id TEXT NOT NULL,
+				token TEXT NOT NULL,
 				watcher_id TEXT NOT NULL,
 				patch_json TEXT NOT NULL,
 				created_at INTEGER NOT NULL,
 				PRIMARY KEY (token, patch_id),
 				FOREIGN KEY (token) REFERENCES wikis(token) ON DELETE CASCADE
-			);
+			) STRICT;
 
 			PRAGMA user_version = 6;
 		`);

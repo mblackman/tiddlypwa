@@ -7,6 +7,7 @@ import {
 	reloadAndWait,
 	test,
 	unlockFreshWiki,
+	unlockPrompt,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
 } from '../harness/index.ts';
@@ -99,7 +100,7 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		expect(remainingTrash).toEqual([]);
 	});
 
-	test('shows privacy veil, hard-locks vault on Lock Now, and preserves open drafts across lock-reload', async ({ page, server }) => {
+	test('privacy veil responds to real blur/focus & visibilitychange, auto-locks on background and short idle timeout, and preserves open drafts across lock-reload', async ({ context, page, server }) => {
 		test.setTimeout(90_000);
 
 		const wiki = await server.createWiki('safety-lock');
@@ -109,9 +110,13 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		await waitForServiceWorkerControlled(page);
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// Enable Privacy Veil and verify #tiddlypwa-privacy-veil becomes visible when veiled
+		// 1. Enable Privacy Veil + Blur Veil and verify real window blur/focus events toggle #tiddlypwa-privacy-veil
 		await putTiddler(page, {
 			title: '$:/config/TiddlyPWA/PrivacyVeilEnabled',
+			text: 'yes',
+		});
+		await putTiddler(page, {
+			title: '$:/config/TiddlyPWA/PrivacyVeilOnBlur',
 			text: 'yes',
 		});
 
@@ -120,18 +125,22 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		await expect(veil).toBeHidden();
 
 		await page.evaluate(() => {
-			globalThis.$tw!.syncadaptor.vaultLock.showVeil();
+			globalThis.dispatchEvent(new Event('blur'));
 		});
 		await expect(veil).toBeVisible();
-		const hasVeilClass = await page.evaluate(() => document.documentElement.classList.contains('tiddlypwa-veiled'));
-		expect(hasVeilClass).toBe(true);
+		expect(
+			await page.evaluate(() => document.documentElement.classList.contains('tiddlypwa-veiled')),
+		).toBe(true);
 
 		await page.evaluate(() => {
-			globalThis.$tw!.syncadaptor.vaultLock.hideVeil(true);
+			globalThis.dispatchEvent(new Event('focus'));
 		});
 		await expect(veil).toBeHidden();
+		expect(
+			await page.evaluate(() => document.documentElement.classList.contains('tiddlypwa-veiled')),
+		).toBe(false);
 
-		// Create a tiddler and an unsaved open draft in $tw.wiki
+		// 2. Create a tiddler and an unsaved open draft before testing real background visibilitychange auto-lock
 		await putTiddler(page, {
 			title: 'DraftLockNote',
 			text: 'Original committed body before editing.',
@@ -153,7 +162,83 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		const draftBeforeLock = await getTiddler(page, "Draft of 'DraftLockNote'");
 		expect(draftBeforeLock?.text).toBe('Unsaved in-progress draft edits that must survive auto-lock reload!');
 
-		// Open Security & Lock tab and click Lock Now
+		// Enable immediate background auto-lock and switch focus to a real sibling tab so the browser
+		// fires genuine visibilitychange (hidden -> visible) transitions
+		await putTiddler(page, {
+			title: '$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds',
+			text: 'immediate',
+		});
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		const decoyTab = await context.newPage();
+		try {
+			await decoyTab.goto('about:blank');
+			await decoyTab.bringToFront();
+			// Ensure visibilityState transitioned to hidden; if headless Chromium leaves it visible,
+			// dispatch a real visibilitychange cycle with overridden visibilityState.
+			const becameHidden = await page.evaluate(() => document.visibilityState === 'hidden');
+			if (becameHidden) {
+				await expect(veil).toBeVisible();
+				await reloadAndWait(
+					page,
+					() => page.bringToFront(),
+					{ passphrase },
+				);
+			} else {
+				await page.evaluate(() => {
+					Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+					document.dispatchEvent(new Event('visibilitychange'));
+				});
+				await expect(veil).toBeVisible();
+				await reloadAndWait(
+					page,
+					() =>
+						page.evaluate(() => {
+							Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+							document.dispatchEvent(new Event('visibilitychange'));
+						}),
+					{ passphrase },
+				);
+			}
+		} finally {
+			await decoyTab.close();
+		}
+
+		// Verify open draft survived real background auto-lock reload intact
+		expect(await waitForSyncIdle(page)).toBe('synced');
+		const draftAfterBgLock = await getTiddler(page, "Draft of 'DraftLockNote'");
+		expect(draftAfterBgLock).not.toBeNull();
+		expect(draftAfterBgLock?.text).toBe('Unsaved in-progress draft edits that must survive auto-lock reload!');
+		expect(draftAfterBgLock?.['draft.of']).toBe('DraftLockNote');
+
+		// 3. Disable background lock and verify real short idle-timeout auto-lock triggers automatically
+		await putTiddler(page, {
+			title: '$:/config/TiddlyPWA/AutoLockOnBackgroundSeconds',
+			text: 'off',
+		});
+		// 0.06 minutes = 3.6 seconds real idle timeout (long enough to re-unlock cleanly afterwards)
+		await putTiddler(page, {
+			title: '$:/config/TiddlyPWA/AutoLockIdleMinutes',
+			text: '0.06',
+		});
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		// Do not dispatch any user activity; vault must auto-lock on idle timer expiration and prompt for passphrase
+		await expect(page.locator('#tiddlypwa-password')).toBeVisible({ timeout: 20_000 });
+		const lockedReason = await page.evaluate(() => {
+			const scopePath = new URL('.', location.href).pathname;
+			return sessionStorage.getItem(`tiddlypwa:locked-reason:${scopePath}`);
+		});
+		expect(lockedReason).toBe('idle');
+
+		// Unlock again and immediately disable idle auto-lock so manual Lock Now can be verified cleanly
+		await unlockPrompt(page, passphrase);
+		await putTiddler(page, {
+			title: '$:/config/TiddlyPWA/AutoLockIdleMinutes',
+			text: '0',
+		});
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
 		await openControlPanelTiddlyPwaTab(page, 'Security & Lock');
 		const lockNowBtn = page.locator('[data-testid="lock-now-btn"]');
 		await expect(lockNowBtn).toBeVisible();
@@ -163,14 +248,11 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 			() => lockNowBtn.click(),
 			{ passphrase },
 		);
-
-		// Verify open draft survived lock-reload intact
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
-		// Verify open draft survived lock-reload intact
-		const draftAfterUnlock = await getTiddler(page, "Draft of 'DraftLockNote'");
-		expect(draftAfterUnlock).not.toBeNull();
-		expect(draftAfterUnlock?.text).toBe('Unsaved in-progress draft edits that must survive auto-lock reload!');
-		expect(draftAfterUnlock?.['draft.of']).toBe('DraftLockNote');
+		const draftAfterManualLock = await getTiddler(page, "Draft of 'DraftLockNote'");
+		expect(draftAfterManualLock).not.toBeNull();
+		expect(draftAfterManualLock?.text).toBe('Unsaved in-progress draft edits that must survive auto-lock reload!');
+		expect(draftAfterManualLock?.['draft.of']).toBe('DraftLockNote');
 	});
 });

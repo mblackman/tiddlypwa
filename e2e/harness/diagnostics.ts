@@ -97,32 +97,36 @@ const SW_INIT_SCRIPT = () => {
 		log.push({ ts: Date.now(), event, detail });
 		if (log.length > 200) log.shift();
 	};
-	if ('serviceWorker' in navigator) {
-		navigator.serviceWorker.addEventListener('controllerchange', () => {
-			push('controllerchange', navigator.serviceWorker.controller?.scriptURL || 'none');
-		});
-		navigator.serviceWorker.addEventListener('message', (evt) => {
-			try {
-				push('message', JSON.stringify(evt.data).slice(0, 300));
-			} catch {
-				push('message', '[unserializable]');
-			}
-		});
-		navigator.serviceWorker.getRegistrations().then((regs) => {
-			for (const reg of regs) {
-				const watch = (label: string, sw: ServiceWorker | null) => {
-					if (!sw) return;
-					push(`reg:${label}:${sw.state}`, sw.scriptURL);
-					sw.addEventListener('statechange', () => {
-						push(`statechange:${sw.state}`, sw.scriptURL);
-					});
-				};
-				watch('installing', reg.installing);
-				watch('waiting', reg.waiting);
-				watch('active', reg.active);
-				reg.addEventListener('updatefound', () => watch('updatefound', reg.installing));
-			}
-		}).catch(() => {});
+	try {
+		if ('serviceWorker' in navigator && navigator.serviceWorker) {
+			navigator.serviceWorker.addEventListener('controllerchange', () => {
+				push('controllerchange', navigator.serviceWorker.controller?.scriptURL || 'none');
+			});
+			navigator.serviceWorker.addEventListener('message', (evt) => {
+				try {
+					push('message', JSON.stringify(evt.data).slice(0, 300));
+				} catch {
+					push('message', '[unserializable]');
+				}
+			});
+			navigator.serviceWorker.getRegistrations().then((regs) => {
+				for (const reg of regs) {
+					const watch = (label: string, sw: ServiceWorker | null) => {
+						if (!sw) return;
+						push(`reg:${label}:${sw.state}`, sw.scriptURL);
+						sw.addEventListener('statechange', () => {
+							push(`statechange:${sw.state}`, sw.scriptURL);
+						});
+					};
+					watch('installing', reg.installing);
+					watch('waiting', reg.waiting);
+					watch('active', reg.active);
+					reg.addEventListener('updatefound', () => watch('updatefound', reg.installing));
+				}
+			}).catch(() => {});
+		}
+	} catch {
+		// Sandboxed iframes (e.g. ZK share viewer) throw SecurityError when accessing navigator.serviceWorker.
 	}
 };
 

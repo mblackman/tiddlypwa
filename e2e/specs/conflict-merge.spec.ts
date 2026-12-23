@@ -106,7 +106,7 @@ async function waitForTiddlerText(
 }
 
 test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conflicts', () => {
-	test('auto-merges disjoint tag and text edits across devices without raising a conflict', async ({ browser, server }) => {
+	test('auto-merges disjoint tag and text edits across devices without raising a conflict @smoke', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('conflict-merge-disjoint');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -128,6 +128,12 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 			expect((await getTiddlerTags(deviceB.page, title))?.list).toEqual(['baseline-tag']);
 
 			// Take Device B offline
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 
@@ -180,7 +186,7 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 		}
 	});
 
-	test('surfaces inline visual diff for colliding text edits and converges on saved merged resolution', async ({ browser, server }) => {
+	test('surfaces inline visual diff for colliding text edits and converges on saved merged resolution @smoke', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('conflict-merge-visual-diff');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -218,6 +224,12 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 			await waitForTiddlerText(deviceB.page, title, baselineText);
 
 			// Take Device B offline
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 
@@ -285,7 +297,7 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 		}
 	});
 
-	test('escalates delete-vs-edit conflicts without silent data loss and restores edited tiddler via Keep Edited', async ({ browser, server }) => {
+	test('escalates delete-vs-edit conflicts without silent data loss and restores edited tiddler via Keep Edited', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('conflict-merge-delete-vs-edit');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -305,6 +317,12 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 			await waitForTiddlerText(deviceB.page, title, baselineText);
 
 			// Take Device B offline
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 
@@ -363,7 +381,7 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 		}
 	});
 
-	test('supports per-hunk Use Local / Use Remote quick-pick chips and sticky mobile action footer', async ({ browser, server }) => {
+	test('supports per-hunk Use Local / Use Remote quick-pick chips and sticky mobile action footer', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('conflict-merge-mobile-hunk-pick');
 		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
 
@@ -405,6 +423,12 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 			await waitForTiddlerText(deviceB.page, title, baselineText);
 
 			// Take Device B offline and create a two-hunk colliding edit
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
 
@@ -467,6 +491,126 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			await waitForTiddlerText(deviceB.page, title, expectedMergedText);
 			await waitForTiddlerText(deviceA.page, title, expectedMergedText);
+		} finally {
+			await closeAll();
+		}
+	});
+
+	test('QA-02, QA-14, QA-27: stale Keep Current protects newer v2 remote edits, non-originating peer labels correctly, and conflict badge syncs on pull and resolution', async ({ browser, server, diagnostics }) => {
+		const wiki = await server.createWiki('conflict-stale-peer-badge');
+		const { deviceA, deviceB, closeAll } = await openPairedDevices(browser, wiki);
+
+		try {
+			const title = 'SharedStaleConflictNote';
+			const baselineText = 'v0 baseline body';
+			const v1RemoteText = 'v1 remote edit from Device A';
+			const v1LocalText = 'v1 offline edit from Device B';
+			const v2NewerRemoteText = 'v2 newer remote edit that MUST NOT be clobbered by stale Keep Remote';
+
+			await putTiddler(deviceA.page, { title, text: baselineText });
+			expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+			await triggerSync(deviceB.page);
+			await waitForTiddlerText(deviceB.page, title, baselineText);
+
+			// Take Device B offline and create colliding edits on Device A (v1Remote) and Device B (v1Local)
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+			);
+			await deviceB.context.setOffline(true);
+			await waitForOnlineStatus(deviceB.page, false);
+
+			await putTiddler(deviceA.page, { title, text: v1RemoteText });
+			expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+
+			await putTiddler(deviceB.page, { title, text: v1LocalText });
+			expect(await waitForSyncIdle(deviceB.page, { allowOffline: true })).toBe('offline');
+
+			// Reconnect Device B so conflict is recorded and synced to the server
+			await deviceB.context.setOffline(false);
+			await waitForOnlineStatus(deviceB.page, true);
+			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
+			await triggerSync(deviceB.page);
+
+			// QA-27: Device B's conflict badge is 1; when Device A pulls the conflict tiddler, Device A's badge MUST also update to 1
+			await expect.poll(
+				async () =>
+					await deviceB.page.evaluate(() =>
+						globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount', '0')
+					),
+				{ timeout: 15_000 },
+			).toBe('1');
+
+			await triggerSync(deviceA.page);
+			await expect.poll(
+				async () =>
+					await deviceA.page.evaluate(() =>
+						globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount', '0')
+					),
+				{ timeout: 15_000 },
+			).toBe('1');
+			await expect(deviceA.page.locator('.tiddlypwa-banner-warning')).toBeVisible();
+
+			// QA-14: On Device A (non-originating peer), conflict card must NOT mislabel Device B's conflict copy as "This device"
+			await deviceA.page.locator('.tiddlypwa-banner-warning').getByRole('button', { name: 'Review Conflicts' }).click();
+			const peerConflictCard = deviceA.page.locator('.tiddlypwa-conflict-card');
+			await expect(peerConflictCard).toBeVisible();
+			await expect(peerConflictCard).toContainText('Synced version');
+			await expect(peerConflictCard).not.toContainText('Origin: This device');
+			await expect(peerConflictCard.locator('button.tiddlypwa-btn-keep-local')).not.toHaveText('Keep This device');
+
+			// QA-02: Before resolving, Device A publishes a NEWER v2 edit to the canonical tiddler; Device B pulls it
+			await putTiddler(deviceA.page, { title, text: v2NewerRemoteText });
+			expect(await waitForSyncIdle(deviceA.page)).toBe('synced');
+
+			await triggerSync(deviceB.page);
+			await waitForTiddlerText(deviceB.page, title, v2NewerRemoteText);
+
+			// Open conflict resolver on Device B (originating peer): must show "Keep Current" with diverged warning
+			const bannerB = deviceB.page.locator('.tiddlypwa-banner-warning');
+			await expect(bannerB).toBeVisible();
+			await bannerB.getByRole('button', { name: 'Review Conflicts' }).click();
+
+			const cardB = deviceB.page.locator('.tiddlypwa-conflict-card');
+			await expect(cardB).toBeVisible();
+			await expect(cardB).toContainText('Origin: This device');
+			await expect(cardB).toContainText('has been updated since this conflict was recorded');
+
+			const keepCurrentBtn = cardB.locator('button.tiddlypwa-btn-keep-remote[data-canonical-diverged="true"]');
+			await expect(keepCurrentBtn).toBeVisible();
+			await expect(keepCurrentBtn).toHaveText('Keep Current');
+			await keepCurrentBtn.click();
+
+			// Conflict clears, canonical tiddler MUST preserve v2NewerRemoteText (never reverted to stale v1RemoteText)
+			await expect(bannerB).toBeHidden();
+			await expect(cardB).toBeHidden();
+			expect(await getConflictTiddlers(deviceB.page)).toHaveLength(0);
+			expect((await getTiddler(deviceB.page, title))?.text).toBe(v2NewerRemoteText);
+			await expect.poll(
+				async () =>
+					await deviceB.page.evaluate(() =>
+						globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount', '0')
+					),
+				{ timeout: 15_000 },
+			).toBe('0');
+
+			// QA-27: Sync resolution back to Device A -> Device A's badge drops to 0 and v2NewerRemoteText remains intact
+			expect(await waitForSyncIdle(deviceB.page)).toBe('synced');
+			await triggerSync(deviceB.page);
+			await triggerSync(deviceA.page);
+
+			await waitForTiddlerText(deviceA.page, title, v2NewerRemoteText);
+			await expect.poll(
+				async () =>
+					await deviceA.page.evaluate(() =>
+						globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount', '0')
+					),
+				{ timeout: 15_000 },
+			).toBe('0');
+			await expect(deviceA.page.locator('.tiddlypwa-banner-warning')).toBeHidden();
+			expect(await getConflictTiddlers(deviceA.page)).toHaveLength(0);
 		} finally {
 			await closeAll();
 		}

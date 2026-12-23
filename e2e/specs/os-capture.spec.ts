@@ -2,10 +2,15 @@ import { deflateRawSync } from 'node:zlib';
 import {
 	expect,
 	getTiddler,
+	openWikiSession,
 	putTiddler,
+	startTestServer,
 	test,
 	unlockFreshWiki,
 	unlockPrompt,
+	verifyTiddlerCommittedInIdb,
+	waitForAppCached,
+	waitForLocalWriteCommitted,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
 	waitForWikiReady,
@@ -30,7 +35,7 @@ const SAMPLE_PNG_BASE64 =
 	'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture', () => {
-	test('serves generic ZK manifest.webmanifest from server and personalized SW-cached override after unlock', async ({ page, server }) => {
+	test('serves generic ZK manifest.webmanifest from server and personalized SW-cached override after unlock @smoke', async ({ page, server }) => {
 		test.setTimeout(90_000);
 
 		const wiki = await server.createWiki('os-manifest');
@@ -78,7 +83,7 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 		expect(serverManifestAfter.name).toBe('TiddlyPWA');
 	});
 
-	test('POST Share Target v2 stages image blob across locked boot and drains binary blob after unlock', async ({ page, server }) => {
+	test('POST Share Target v2 stages image blob across locked boot and drains binary blob after unlock @smoke', async ({ page, server }) => {
 		test.setTimeout(90_000);
 
 		const wiki = await server.createWiki('os-share-v2');
@@ -263,5 +268,124 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 		const drained = await getTiddler(page, 'Locked Fleeting Thought');
 		expect(drained?.['capture-source']).toBe('scratchpad');
 		expect(drained?.tags).toEqual(expect.arrayContaining(['Fleeting', 'QuickNote']));
+	});
+
+	test('QA-01 & QA-29: offline unlocked POST ./share-target survives 303 redirect in IDB and offline manifest fetch succeeds with no-store', async ({ browser, diagnostics }) => {
+		test.setTimeout(90_000);
+
+		const server = await startTestServer({ enableFaultProxy: true });
+		const session = await openWikiSession(browser, { diagnostics });
+		try {
+			const wiki = await server.createWiki('os-offline-share-manifest');
+			const passphrase = 'os-offline-share-passphrase-2026!';
+			const page = session.page;
+
+			await unlockFreshWiki(page, wiki, passphrase, { remember: true });
+			await waitForServiceWorkerControlled(page);
+			await waitForAppCached(page, wiki.url);
+			expect(await waitForSyncIdle(page)).toBe('synced');
+
+			// Customize $:/SiteTitle so SW caches a personalized manifest.webmanifest
+			await putTiddler(page, {
+				title: '$:/SiteTitle',
+				text: 'Offline Capture Vault',
+			});
+			await expect.poll(async () => {
+				return await page.evaluate(async () => {
+					const res = await fetch('./manifest.webmanifest', { cache: 'no-store' });
+					if (!res.ok) return '';
+					return (await res.json())?.name ?? '';
+				});
+			}).toBe('Offline Capture Vault');
+			expect(await waitForSyncIdle(page)).toBe('synced');
+
+			// Cut network completely via TCP fault proxy (blocks all page & SW network I/O on Chromium, Firefox, and WebKit).
+			// Note: Firefox's Playwright setOffline(true) short-circuits fetch(..., { cache: 'no-store' }) before SW interception,
+			// so verify zero server traffic via TCP cut + request counter, then also assert offline durability for POST share-target.
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
+			server.setNetworkCut(true);
+			server.resetRequestCounters();
+
+			// QA-29: Offline fetch('./manifest.webmanifest', { cache: 'no-store' }) must return 200 with personalized name
+			const offlineManifest = await page.evaluate(async () => {
+				const res = await fetch('./manifest.webmanifest', { cache: 'no-store' });
+				const body = res.ok ? await res.json() : null;
+				return { status: res.status, name: body?.name ?? '' };
+			});
+			expect(offlineManifest.status).toBe(200);
+			expect(offlineManifest.name).toBe('Offline Capture Vault');
+			expect(server.getRequestCount()).toBe(0);
+
+			// Enable browser-level offline mode too before submitting POST ./share-target
+			await session.context.setOffline(true);
+
+			// QA-01: Submit a real multipart POST ./share-target while OFFLINE and UNLOCKED (remembered session).
+			// SW intercepts POST, stages note + PNG into IDB, returns 303 redirect to app.html?share-target=2&captureId=...,
+			// and the app reloads from SW cache, drains both note and PNG, and commits them durably to IDB.
+			await page.evaluate((pngBase64) => {
+				const bin = atob(pngBase64);
+				const bytes = new Uint8Array(bin.length);
+				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+				const file = new File([bytes], 'offline-photo.png', { type: 'image/png' });
+				const dt = new DataTransfer();
+				dt.items.add(file);
+
+				const form = document.createElement('form');
+				form.method = 'POST';
+				form.action = './share-target';
+				form.enctype = 'multipart/form-data';
+
+				const addField = (name: string, value: string) => {
+					const input = document.createElement('input');
+					input.type = 'hidden';
+					input.name = name;
+					input.value = value;
+					form.appendChild(input);
+				};
+				addField('title', 'Offline Shared Note');
+				addField('text', 'Captured offline via unlocked POST share-target.');
+				addField('url', 'https://example.org/offline-share');
+
+				const fileInput = document.createElement('input');
+				fileInput.type = 'file';
+				fileInput.name = 'media';
+				fileInput.files = dt.files;
+				form.appendChild(fileInput);
+
+				document.body.appendChild(form);
+				form.submit();
+			}, SAMPLE_PNG_BASE64);
+
+			await waitForWikiReady(page, { timeout: 30_000 });
+			await expect.poll(async () => (await getTiddler(page, 'Offline Shared Note'))?.text ?? '', {
+				timeout: 20_000,
+			}).toContain('Captured offline via unlocked POST share-target.');
+
+			const noteTid = await getTiddler(page, 'Offline Shared Note');
+			expect(noteTid?.text).toContain('https://example.org/offline-share');
+			expect(noteTid?.text).toContain('[img[Shared/Attachments/offline-photo.png]]');
+
+			const attTid = await getTiddler(page, 'Shared/Attachments/offline-photo.png');
+			expect(attTid).not.toBeNull();
+			expect(attTid?.type).toBe('image/png');
+
+			await waitForLocalWriteCommitted(page, { flush: true });
+
+			// Verify both drained tiddlers are durably encrypted in IndexedDB
+			const noteCommit = await verifyTiddlerCommittedInIdb(page, 'Offline Shared Note');
+			const attCommit = await verifyTiddlerCommittedInIdb(page, 'Shared/Attachments/offline-photo.png');
+			expect(noteCommit.exists).toBe(true);
+			expect(noteCommit.hasCiphertext).toBe(true);
+			expect(attCommit.exists).toBe(true);
+			expect(attCommit.hasCiphertext).toBe(true);
+		} finally {
+			await session.close();
+			await server.stop();
+		}
 	});
 });

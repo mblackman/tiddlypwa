@@ -1015,6 +1015,10 @@ export function loadTiddler(
 			syncerExt.filterFn = host.wiki.compileFilter?.(String(tid.text));
 		}
 	}).catch((e) => {
+		const syncerExt = $tw.syncer as unknown as { titlesHaveBeenLazyLoaded?: Record<string, boolean> } | undefined;
+		if (syncerExt?.titlesHaveBeenLazyLoaded) {
+			delete syncerExt.titlesHaveBeenLazyLoaded[title];
+		}
 		console.error(e);
 		cb(e);
 	});

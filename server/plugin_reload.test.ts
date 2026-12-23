@@ -1,65 +1,25 @@
 import { assertEquals } from '@std/assert';
 import tiddlywiki from 'tiddlywiki/boot/boot.js';
+import { installTw5CorePatches, type PluginManagerClassifier, type Tw5Global } from '../src/client/tw5/tw5-bridge.ts';
+import * as pluginManager from '../src/client/shared/plugin_manager.ts';
 
-function setupTiddlyWiki() {
+function setupTiddlyWiki(classifier: PluginManagerClassifier | null = null) {
 	Deno.env.set('TIDDLYWIKI_PLUGIN_PATH', 'output/plugins');
 	Deno.env.set('TIDDLYWIKI_THEME_PATH', 'themes');
 	const $tw = tiddlywiki.TiddlyWiki();
 	$tw.boot.argv = ['.'];
 	$tw.boot.boot();
 
-	if ($tw.modules?.titles?.['$:/core/modules/upgraders/plugins.js']) {
-		const pluginUpgrader = $tw.modules.execute('$:/core/modules/upgraders/plugins.js');
-		const origUpgrade = pluginUpgrader.upgrade;
-		if (typeof origUpgrade === 'function') {
-			pluginUpgrader.upgrade = function (
-				wiki: unknown,
-				titles: string[],
-				tiddlers: Record<string, Record<string, unknown>>,
-			) {
-				const origCheckVersions = $tw.utils.checkVersions;
-				$tw.utils.checkVersions = (vA: string, vB: string) => $tw.utils.compareVersions(vA, vB) === 1;
-				try {
-					return origUpgrade.call(this, wiki, titles, tiddlers);
-				} finally {
-					$tw.utils.checkVersions = origCheckVersions;
-				}
-			};
-		}
-	}
-
-	const origDoesPluginRequireReload = $tw.wiki.doesPluginRequireReload;
-	$tw.wiki.doesPluginRequireReload = function (title: string) {
-		if (title === '$:/temp/info-plugin' || (typeof title === 'string' && title.startsWith('$:/temp/'))) {
-			return false;
-		}
-		const tiddler = this.getTiddler(title);
-		if (tiddler && tiddler.fields.type === 'application/json' && tiddler.fields['plugin-type']) {
-			if (tiddler.fields['plugin-type'] === 'import' || tiddler.fields['plugin-type'] === 'info') {
-				return false;
-			}
-			return true;
-		}
-		if (tiddler && tiddler.fields.type === 'application/javascript' && tiddler.fields['module-type']) {
-			if (tiddler.fields['module-type'] === 'pwa-watcher') {
-				return false;
-			}
-			return true;
-		}
-		return origDoesPluginRequireReload ? origDoesPluginRequireReload.call(this, title) : false;
-	};
-
-	$tw.wiki.doesPluginInfoRequireReload = (x: Record<string, unknown> | null) => {
-		if (!x || typeof x !== 'object' || !('tiddlers' in x)) return false;
-		if (x['plugin-type'] === 'import' || x['plugin-type'] === 'info') return false;
-		return true;
-	};
+	installTw5CorePatches($tw as unknown as Tw5Global, {
+		requireFn: (id: string) => $tw.modules.execute(id),
+		pluginManager: classifier,
+	});
 
 	return $tw;
 }
 
 Deno.test('Plugin Reload Detection: $:/temp/info-plugin updates do NOT trigger reload warning', async () => {
-	const $tw = setupTiddlyWiki();
+	const $tw = setupTiddlyWiki(null);
 
 	// Reset status tiddler to "no" as core startup does
 	$tw.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'no' });
@@ -111,7 +71,7 @@ Deno.test('Plugin Reload Detection: $:/temp/info-plugin updates do NOT trigger r
 	assertEquals($tw.wiki.doesPluginRequireReload('$:/config/push-test/hn-rss-watcher.js'), false);
 	assertEquals($tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange'), 'no');
 
-	// 4. Real plugin addition triggers reload warning
+	// 4. Real plugin addition triggers reload warning when no live classifier is provided
 	$tw.wiki.addTiddler(
 		new $tw.Tiddler({
 			title: '$:/plugins/example/testplugin',
@@ -126,9 +86,9 @@ Deno.test('Plugin Reload Detection: $:/temp/info-plugin updates do NOT trigger r
 });
 
 Deno.test('Plugin Reload Detection: Themes, JS modules, and plugin deletions trigger reload warning', async () => {
-	const $tw = setupTiddlyWiki();
+	const $tw = setupTiddlyWiki(null);
 
-	// 1. Theme tiddler triggers reload
+	// 1. Theme tiddler triggers reload when no live classifier is provided
 	const themeTid = new $tw.Tiddler({
 		title: '$:/themes/example/cooltheme',
 		type: 'application/json',
@@ -151,7 +111,10 @@ Deno.test('Plugin Reload Detection: Themes, JS modules, and plugin deletions tri
 	// 3. Deleting $:/temp/info-plugin does NOT trigger reload
 	assertEquals($tw.wiki.doesPluginRequireReload('$:/temp/info-plugin'), false);
 
-	// 4. Deleting a real plugin triggers reload
+	// 4. Disabling a plugin via $:/config/Plugins/Disabled/ requires reload
+	assertEquals($tw.wiki.doesPluginRequireReload('$:/config/Plugins/Disabled/$:/plugins/example/test'), true);
+
+	// 5. Deleting a real plugin triggers reload
 	const realPlugin = new $tw.Tiddler({
 		title: '$:/plugins/test/installed',
 		type: 'application/json',
@@ -168,8 +131,64 @@ Deno.test('Plugin Reload Detection: Themes, JS modules, and plugin deletions tri
 	assertEquals($tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange'), 'yes');
 });
 
+Deno.test('Plugin Reload Detection: Real pluginManager classifier separates tier1-live from tier2-boot', () => {
+	const $tw = setupTiddlyWiki(pluginManager);
+
+	// Pure WikiText UI plugin is tier1-live (no reload required)
+	$tw.wiki.addTiddler(
+		new $tw.Tiddler({
+			title: '$:/plugins/example/liveui',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			text: JSON.stringify({
+				tiddlers: {
+					'$:/plugins/example/liveui/styles': { text: '.foo { color: red; }', tags: '$:/tags/Stylesheet' },
+				},
+			}),
+		}),
+	);
+	assertEquals($tw.wiki.doesPluginRequireReload('$:/plugins/example/liveui'), false);
+
+	// Plugin containing a JS module is tier2-boot (reload required)
+	$tw.wiki.addTiddler(
+		new $tw.Tiddler({
+			title: '$:/plugins/example/bootjs',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			text: JSON.stringify({
+				tiddlers: {
+					'$:/plugins/example/bootjs/widget.js': {
+						type: 'application/javascript',
+						'module-type': 'widget',
+						text: 'exports.name = "bootjs";',
+					},
+				},
+			}),
+		}),
+	);
+	assertEquals($tw.wiki.doesPluginRequireReload('$:/plugins/example/bootjs'), true);
+
+	// doesPluginInfoRequireReload mirrors the same classification
+	assertEquals(
+		$tw.wiki.doesPluginInfoRequireReload({
+			'plugin-type': 'plugin',
+			tiddlers: { '$:/plugins/example/liveui/styles': { text: '.a{}', tags: '$:/tags/Stylesheet' } },
+		}),
+		false,
+	);
+	assertEquals(
+		$tw.wiki.doesPluginInfoRequireReload({
+			'plugin-type': 'plugin',
+			tiddlers: {
+				'$:/plugins/example/bootraw/head': { tags: '$:/tags/RawMarkup', text: '<!-- raw -->' },
+			},
+		}),
+		true,
+	);
+});
+
 Deno.test('Plugin Upgrade Flow: same-version plugin re-import is allowed while older version is blocked', () => {
-	const $tw = setupTiddlyWiki();
+	const $tw = setupTiddlyWiki(pluginManager);
 
 	const existingPlugin = $tw.wiki.getTiddler('$:/plugins/mblackman/tiddlypwa');
 	const currentVersion = existingPlugin.fields.version;
@@ -200,7 +219,7 @@ Deno.test('Plugin Upgrade Flow: same-version plugin re-import is allowed while o
 });
 
 Deno.test('Plugin Deletion Flow: unregisterPluginTiddlers removes deleted plugin shadows before first render', () => {
-	const $tw = setupTiddlyWiki();
+	const $tw = setupTiddlyWiki(pluginManager);
 
 	// 1. Install a plugin with a shadow tiddler and RawMarkup injection
 	const customPluginTitle = '$:/plugins/test/deleteme';

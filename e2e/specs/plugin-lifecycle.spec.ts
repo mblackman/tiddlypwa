@@ -282,6 +282,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 
 	test('Stage B crash-recovery watchdog catches throwing boot plugin and ?safe=1 skips user plugins', async ({ page, server, diagnostics }) => {
 		diagnostics.allowPageError(/E2E_SIMULATED_BOOT_CRASH/);
+		diagnostics.allowConsoleError(/E2E_SIMULATED_BOOT_CRASH/);
 		const wiki = await server.createWiki('plugin-crash-watchdog');
 		await unlockFreshWiki(page, wiki, PASSPHRASE);
 		await waitForServiceWorkerControlled(page);
@@ -455,17 +456,19 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		expect(afterFirstReload.reloadRequired).not.toBe('yes');
 
 		// reflectPluginStatus() decrypts and hydrates $:/status/TiddlyPWAPluginSnapshots asynchronously
-		// after host.ready = true, so poll until the coalesced snapshot summary appears (WebKit CI).
+		// after host.ready = true. QA-11 seeds a pre-install baseline snapshot before the first install
+		// batch, so one coalesced install produces 2 snapshots (baseline + post-install).
 		await expect(async () => {
-			const count = await page.evaluate(() => {
+			const snapshots = await page.evaluate(() => {
 				const raw = globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
 				try {
-					return JSON.parse(raw).length;
+					return JSON.parse(raw) as Array<{ reason?: string }>;
 				} catch {
-					return -1;
+					return [];
 				}
 			});
-			expect(count).toBe(1);
+			expect(snapshots).toHaveLength(2);
+			expect(snapshots.map((s) => s.reason)).toContain('Pre-install baseline');
 		}).toPass({ timeout: 15_000 });
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
@@ -517,5 +520,170 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		expect(afterHealReload.bootedCount).toBe(12);
 		expect(afterHealReload.reloadRequired).not.toBe('yes');
 		expect(await waitForSyncIdle(page)).toBe('synced');
+	});
+
+	test('QA-12 & QA-11: module-type startup synchronous crash populates bootState.lastError and Roll Back removes very first installed plugin', async ({ page, server, diagnostics }) => {
+		diagnostics.allowPageError(/E2E_SYNC_STARTUP_CRASH/);
+		diagnostics.allowConsoleError(/E2E_SYNC_STARTUP_CRASH/);
+
+		const wiki = await server.createWiki('plugin-sync-startup-rollback');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		// Remember session so reload boots the crashing plugin directly through preboot
+		page.once('dialog', (d) => d.accept());
+		await page.evaluate(() => {
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
+		});
+		await expect
+			.poll(
+				async () => await page.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWARemembered', '')),
+				{ timeout: 10_000 },
+			)
+			.toBe('yes');
+
+		// Install a crashing module-type: startup synchronous plugin as the VERY FIRST user plugin
+		const syncCrashPlugin: Record<string, unknown> = {
+			title: '$:/plugins/e2e/sync-startup-crash',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			version: '1.0.0',
+			text: JSON.stringify({
+				tiddlers: {
+					'$:/plugins/e2e/sync-startup-crash/startup.js': {
+						title: '$:/plugins/e2e/sync-startup-crash/startup.js',
+						type: 'application/javascript',
+						'module-type': 'startup',
+						text: 'exports.name="e2e-sync-startup-crash";exports.synchronous=true;' +
+							'exports.before=["startup"];' +
+							'exports.startup=function(){throw new Error("E2E_SYNC_STARTUP_CRASH");};',
+					},
+				},
+			}),
+		};
+		await importTiddlersViaUi(page, [syncCrashPlugin], 'sync-startup-crash.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		// Reload -> synchronous startup crash must populate bootState.lastError instead of silently bricking
+		await page.evaluate(() => {
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		});
+		await page.waitForFunction(
+			() => {
+				try {
+					const scopePath = new URL('.', location.href).pathname;
+					const raw = localStorage.getItem(`tiddlypwa:bootState:${scopePath}`);
+					if (!raw) return false;
+					const parsed = JSON.parse(raw) as { status?: string; lastError?: string };
+					return parsed.status === 'booting' && Boolean(parsed.lastError?.includes('E2E_SYNC_STARTUP_CRASH'));
+				} catch {
+					return false;
+				}
+			},
+			undefined,
+			{ timeout: 20_000 },
+		);
+
+		// Reloading shows the Crash Recovery Overlay with Roll Back Last Plugin Snapshot
+		await page.reload({ waitUntil: 'domcontentloaded' });
+		const recoveryOverlay = page.locator('.tiddlypwa-preboot-recovery[role="alertdialog"]');
+		await expect(recoveryOverlay).toBeVisible({ timeout: 20_000 });
+		await expect(recoveryOverlay).toContainText('E2E_SYNC_STARTUP_CRASH');
+
+		// QA-11: Click primary "Roll Back Last Plugin Snapshot" on the very first installed plugin
+		const rollbackBtn = recoveryOverlay.locator('[data-recovery-action="rollback"]');
+		await expect(rollbackBtn).toBeVisible();
+		await rollbackBtn.click();
+
+		// Wiki must boot cleanly, remove the crashing plugin, and NOT crash-loop on subsequent reload
+		await waitForWikiReady(page);
+		await waitForLocalWriteCommitted(page, { flush: true });
+		expect(
+			await page.evaluate(() => Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/sync-startup-crash'))),
+		).toBe(false);
+
+		await reloadAndWait(page, () => page.reload({ waitUntil: 'domcontentloaded' }), { passphrase: PASSPHRASE });
+		await expect(page.locator('.tiddlypwa-preboot-recovery')).toHaveCount(0);
+		expect(
+			await page.evaluate(() => Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/sync-startup-crash'))),
+		).toBe(false);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+	});
+
+	test('QA-03: async rejecting startup plugin records bootState.lastError and surfaces Crash Recovery Overlay', async ({ page, server, diagnostics }) => {
+		diagnostics.allowPageError(/E2E_ASYNC_STARTUP_REJECTION/);
+		diagnostics.allowConsoleError(/E2E_ASYNC_STARTUP_REJECTION/);
+
+		const wiki = await server.createWiki('plugin-async-startup-crash');
+		await unlockFreshWiki(page, wiki, PASSPHRASE);
+		await waitForServiceWorkerControlled(page);
+		expect(await waitForSyncIdle(page)).toBe('synced');
+
+		page.once('dialog', (d) => d.accept());
+		await page.evaluate(() => {
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
+		});
+		await expect
+			.poll(
+				async () => await page.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWARemembered', '')),
+				{ timeout: 10_000 },
+			)
+			.toBe('yes');
+
+		// Install an async startup plugin that never invokes callback and rejects a Promise (hangs boot)
+		const asyncCrashPlugin: Record<string, unknown> = {
+			title: '$:/plugins/e2e/async-startup-crash',
+			type: 'application/json',
+			'plugin-type': 'plugin',
+			version: '1.0.0',
+			text: JSON.stringify({
+				tiddlers: {
+					'$:/plugins/e2e/async-startup-crash/startup.js': {
+						title: '$:/plugins/e2e/async-startup-crash/startup.js',
+						type: 'application/javascript',
+						'module-type': 'startup',
+						text: 'exports.name="e2e-async-startup-crash";exports.synchronous=false;' +
+							'exports.before=["startup"];' +
+							'exports.startup=function(_callback){Promise.reject(new Error("E2E_ASYNC_STARTUP_REJECTION"));};',
+					},
+				},
+			}),
+		};
+		await importTiddlersViaUi(page, [asyncCrashPlugin], 'async-startup-crash.json');
+		await waitForLocalWriteCommitted(page, { flush: true });
+
+		// Reload -> unhandled rejection during async startup is captured into bootState.lastError
+		await page.evaluate(() => {
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+		});
+		await page.waitForFunction(
+			() => {
+				try {
+					const scopePath = new URL('.', location.href).pathname;
+					const raw = localStorage.getItem(`tiddlypwa:bootState:${scopePath}`);
+					if (!raw) return false;
+					const parsed = JSON.parse(raw) as { status?: string; lastError?: string };
+					return parsed.status === 'booting' && Boolean(parsed.lastError?.includes('E2E_ASYNC_STARTUP_REJECTION'));
+				} catch {
+					return false;
+				}
+			},
+			undefined,
+			{ timeout: 20_000 },
+		);
+
+		// Reloading shows the Crash Recovery Overlay (not a blank white screen brick) and rollback recovers cleanly
+		await page.reload({ waitUntil: 'domcontentloaded' });
+		const recoveryOverlay = page.locator('.tiddlypwa-preboot-recovery[role="alertdialog"]');
+		await expect(recoveryOverlay).toBeVisible({ timeout: 20_000 });
+		await expect(recoveryOverlay).toContainText('E2E_ASYNC_STARTUP_REJECTION');
+
+		await recoveryOverlay.locator('[data-recovery-action="rollback"]').click();
+		await waitForWikiReady(page);
+		await waitForLocalWriteCommitted(page, { flush: true });
+		expect(
+			await page.evaluate(() => Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/async-startup-crash'))),
+		).toBe(false);
 	});
 });
