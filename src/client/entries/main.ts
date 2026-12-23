@@ -395,7 +395,6 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				this.wakeLock = null;
 			};
 			globalThis.addEventListener('pagehide', cleanupOnUnload);
-			globalThis.addEventListener('unload', cleanupOnUnload);
 		}
 
 		private _registerWidgetEventListeners(): void {
@@ -499,10 +498,25 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				safeUrl.searchParams.set('safe', '1');
 				location.href = safeUrl.href;
 			});
-			on('tm-browser-refresh', () => {
+			const rootWidget = $tw.rootWidget as Tw5Runtime['rootWidget'] & {
+				eventListeners?: Record<string, unknown>;
+				__tiddlypwaOrigAddEventListener?: Tw5Runtime['rootWidget']['addEventListener'];
+			};
+			const browserRefreshHandler = () => {
 				void this._reloadAfterFlush(60_000);
 				return false;
-			});
+			};
+			if (rootWidget.eventListeners && typeof rootWidget.eventListeners === 'object') {
+				delete rootWidget.eventListeners['tm-browser-refresh'];
+			}
+			const origRootAddEventListener = rootWidget.__tiddlypwaOrigAddEventListener ??
+				rootWidget.addEventListener.bind(rootWidget);
+			rootWidget.__tiddlypwaOrigAddEventListener = origRootAddEventListener;
+			origRootAddEventListener('tm-browser-refresh', browserRefreshHandler);
+			rootWidget.addEventListener = (type: string, listener: (evt: Record<string, unknown>) => void) => {
+				if (type === 'tm-browser-refresh') return;
+				origRootAddEventListener(type, listener);
+			};
 			on('tiddlypwa-browser-refresh', () => this._reloadAfterFlush(60_000));
 			on('tiddlypwa-sync-cancel', () => this.syncAbort?.abort());
 			on('tiddlypwa-sync-all', () => this.sync(true));
