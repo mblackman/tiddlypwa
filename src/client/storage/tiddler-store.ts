@@ -24,6 +24,7 @@ import {
 } from '../shared/runtime.ts';
 import { suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
 import type { Tw5Tiddler } from '../tw5/tw5-bridge.ts';
+import { SKINNY_IMAGE_PLACEHOLDER_URI } from '../blobs/blob-manager.ts';
 import { type PrimarySyncServerRecord, upgradeWikiDb } from './idb-store.ts';
 
 export async function getPrimarySyncServer(host: PwaStorageHost): Promise<PrimarySyncServerRecord | null> {
@@ -171,13 +172,14 @@ export async function encryptTiddlerFields(
 	const isSepBody = Boolean(textVal) && (isBin || textVal.length > 256);
 	const uri = tiddler.fields._canonical_uri;
 	const isBlobUrl = typeof uri === 'string' && uri.startsWith('blob:');
+	const isPlaceholderUri = uri === SKINNY_IMAGE_PLACEHOLDER_URI;
 	const blobEntry = isBlobUrl ? host.blobRegistry.get(uri) : null;
 	const fieldObj = Object.create(null) as Record<string, string>;
 	for (const k of Object.keys(tiddler.fields)) {
 		if (tiddler.fields[k] === undefined || tiddler.fields[k] === null) continue;
 		if (k === '_is_skinny' || k === '_blob_size') continue;
 		if (k === 'text' && isSepBody) continue;
-		if (k === '_canonical_uri' && isBlobUrl) continue;
+		if (k === '_canonical_uri' && (isBlobUrl || isPlaceholderUri)) continue;
 		fieldObj[k] = typeof tiddler.getFieldString === 'function' ? tiddler.getFieldString(k) : String(tiddler.fields[k]);
 	}
 	const json = JSON.stringify(fieldObj);
@@ -336,6 +338,9 @@ export async function initialRead(host: PwaStorageHost): Promise<boolean> {
 					: host.estimateRecordBodyBytes(tid, lazyProbe as Record<string, unknown>);
 				tid._is_skinny = '';
 				tid._blob_size = String(estBytes);
+				if (typeof tid.type === 'string' && tid.type.toLowerCase().startsWith('image/') && !tid._canonical_uri) {
+					tid._canonical_uri = SKINNY_IMAGE_PLACEHOLDER_URI;
+				}
 				if (typeof tid.title === 'string' && tid.title) {
 					host.binaryByteSizes.set(tid.title, estBytes);
 				}
@@ -693,12 +698,13 @@ export async function saveTiddlerImpl(
 	const isSepBody = Boolean(textVal) && (isBin || textVal.length > 256);
 	const uri = tiddler.fields._canonical_uri;
 	const isBlobUrl = typeof uri === 'string' && uri.startsWith('blob:');
+	const isPlaceholderUri = uri === SKINNY_IMAGE_PLACEHOLDER_URI;
 	const blobEntry = isBlobUrl ? host.blobRegistry.get(uri) : null;
 	const fieldObj = Object.create(null) as Record<string, string>;
 	for (const k of Object.keys(tiddler.fields)) {
 		if (k === '_is_skinny' || k === '_blob_size') continue;
 		if (k === 'text' && isSepBody) continue;
-		if (k === '_canonical_uri' && isBlobUrl) continue;
+		if (k === '_canonical_uri' && (isBlobUrl || isPlaceholderUri)) continue;
 		fieldObj[k] = typeof tiddler.getFieldString === 'function' ? tiddler.getFieldString(k) : String(tiddler.fields[k]);
 	}
 	const json = JSON.stringify(fieldObj);
@@ -758,7 +764,7 @@ export async function saveTiddlerImpl(
 			let finalSbiv = sbiv;
 			let finalSbct = sbct;
 			let keptExistingBlob = false;
-			if (!isSepBody && !finalSbiv && isBlobUrl && existing) {
+			if (!isSepBody && !finalSbiv && (isBlobUrl || isPlaceholderUri) && existing) {
 				if (existingBlob && existingBlob.sbiv && existingBlob.sbct) {
 					finalSbiv = existingBlob.sbiv;
 					finalSbct = existingBlob.sbct;
@@ -953,7 +959,8 @@ export async function loadTiddlerImpl(
 		}
 	}
 
-	if ((!sbiv || !sbct) && (obj.hasBlob || (isBinary && !tid.text && !tid._canonical_uri))) {
+	const hasRealCanonicalUri = Boolean(tid._canonical_uri && tid._canonical_uri !== SKINNY_IMAGE_PLACEHOLDER_URI);
+	if ((!sbiv || !sbct) && (obj.hasBlob || (isBinary && !tid.text && !hasRealCanonicalUri))) {
 		const fetched = await host._fetchMissingBodyFromServer(thash, b64thash);
 		if (fetched) {
 			sbiv = fetched.sbiv;

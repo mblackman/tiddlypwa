@@ -210,12 +210,8 @@ function toUint8Array(val: Uint8Array | ArrayBuffer): Uint8Array {
 	return val instanceof Uint8Array ? val : new Uint8Array(val);
 }
 
-function isV1RecordDirty(rec: Record<string, unknown>): boolean {
+export function isV1RecordDirty(rec: Record<string, unknown>): boolean {
 	const mtime = toDate(rec.mtime).getTime();
-	const baseMtimeRaw = rec.baseMtime;
-	if (baseMtimeRaw === null || baseMtimeRaw === undefined) return true;
-	const baseMs = toDate(baseMtimeRaw).getTime();
-	if (mtime !== baseMs) return true;
 	const stateMap = rec.serverSyncState as Record<string, { syncedLocalMtime?: number | null }> | undefined;
 	if (stateMap && typeof stateMap === 'object') {
 		const entries = Object.values(stateMap);
@@ -223,7 +219,10 @@ function isV1RecordDirty(rec: Record<string, unknown>): boolean {
 			return entries.some((entry) => entry?.syncedLocalMtime !== mtime);
 		}
 	}
-	return false;
+	const baseMtimeRaw = rec.baseMtime;
+	if (baseMtimeRaw === null || baseMtimeRaw === undefined) return true;
+	const baseMs = toDate(baseMtimeRaw).getTime();
+	return mtime !== baseMs;
 }
 
 function isTrashRecord(rec: TiddlerIdbRecord | null | undefined): boolean {

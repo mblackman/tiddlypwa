@@ -14,6 +14,9 @@ import { b64dec, b64enc, b64encSync, decodeDataToBytes } from '../shared/encodin
 import { formatBytes, getTw, isDraftTiddler, isSkinnyFields, type PwaStorageHost, utfenc } from '../shared/runtime.ts';
 import { wrapSaverHandlerForDownloadHydration } from '../tw5/tw5-bridge.ts';
 
+export const SKINNY_IMAGE_PLACEHOLDER_URI =
+	'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
 export function isBinaryContentType(type: unknown): boolean {
 	const $tw = getTw();
 	return Boolean(typeof type === 'string' && $tw.config?.contentTypeInfo?.[type]?.encoding === 'base64');
@@ -151,7 +154,7 @@ export async function getStorageStats(host: PwaStorageHost): Promise<Record<stri
 		if (!tid || !tid.fields || tid.fields['plugin-type']) continue;
 		const type = typeof tid.fields.type === 'string' && tid.fields.type ? tid.fields.type : 'text/vnd.tiddlywiki';
 		const isBinary = isBinaryContentType(type) || isBinaryMimeType(type);
-		const isSkinny = isSkinnyFields(tid.fields);
+		const isSkinny = isSkinnyFields(tid.fields) || tid.fields._canonical_uri === SKINNY_IMAGE_PLACEHOLDER_URI;
 		let bytes = 0;
 		if (isBinary) {
 			const uri = tid.fields._canonical_uri;
@@ -264,6 +267,9 @@ export function purgeBlobCache(host: PwaStorageHost): { clearedEntries: number; 
 		delete skinnyFields._canonical_uri;
 		skinnyFields._is_skinny = '';
 		skinnyFields._blob_size = String(byteSize);
+		if (typeof skinnyFields.type === 'string' && skinnyFields.type.toLowerCase().startsWith('image/')) {
+			skinnyFields._canonical_uri = SKINNY_IMAGE_PLACEHOLDER_URI;
+		}
 		host.binaryByteSizes.set(title, byteSize);
 		releaseBlobForTitle(host, title);
 		if ($tw.syncer?.titlesHaveBeenLazyLoaded) {
@@ -297,7 +303,7 @@ export async function hydrateAllSkinnyBlobs(
 	const skinnyTitles: string[] = [];
 	for (const title of candidateTitles) {
 		const tid = host.wiki.getTiddler(title);
-		if (tid && isSkinnyFields(tid.fields)) {
+		if (tid && (isSkinnyFields(tid.fields) || tid.fields._canonical_uri === SKINNY_IMAGE_PLACEHOLDER_URI)) {
 			skinnyTitles.push(title);
 		}
 	}

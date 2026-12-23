@@ -1,5 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { SKINNY_IMAGE_PLACEHOLDER_URI } from '../../src/client/blobs/blob-manager.ts';
 import * as encodingMod from '../../src/client/shared/encoding.ts';
 
 const encodingTsSource = Deno.readTextFileSync('./src/client/shared/encoding.ts');
@@ -387,10 +388,10 @@ Deno.test('Lazy binary hydration: boot keeps >64 KiB binary skinny, text eager, 
 		const ok = await h.adaptor.initialRead();
 		assertEquals(ok, true);
 
-		// Large binary must be skinny (_is_skinny: '') with size hint and no eager blob URL
+		// Large binary must be skinny (_is_skinny: '') with size hint and placeholder data URI (no eager blob URL)
 		const skinnyTid = h.$tw.wiki.getTiddler('LargePhoto.png');
 		assertEquals(skinnyTid.fields._is_skinny, '');
-		assertEquals(skinnyTid.fields._canonical_uri, undefined);
+		assertEquals(skinnyTid.fields._canonical_uri, SKINNY_IMAGE_PLACEHOLDER_URI);
 		assertEquals(skinnyTid.fields.text, undefined);
 		assert(Number(skinnyTid.fields._blob_size) >= 80 * 1024);
 
