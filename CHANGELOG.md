@@ -2,6 +2,26 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.9.0] - 2026-12-22
+
+### Added
+
+- **Passwordless & Trusted-Device Authentication (ECDSA P-256 PoP):**
+  - Replaced legacy `localStorage` `deviceSecret` headers with non-extractable ECDSA P-256 device keypairs stored in a dedicated IndexedDB v3 `device` object store (cached in RAM at boot for teardown `keepalive` sync) and 1-RTT body-bound `X-TiddlyPWA-Device-Proof` signing with clock-skew sync (`ETIMESYNC`) and replay protection (`EREPLAY`).
+  - Added server-enforced cryptographic step-up (`X-TiddlyPWA-Vault-Admin-Proof` derived transiently from `basebits`, never persisted) guarding `update_key_envelope`, DEK-handoff pairing approval, and **Revoke & Remote Wipe**.
+  - Added HTTP `426 Upgrade Required` (`EUPGRADEREQUIRED`) handling and bumped `SW_PROTOCOL_VERSION` to `3` so cached PWAs prompt cleanly to update on cutover.
+- **E2EE Ephemeral ECDH Device-to-Device Pairing:**
+  - Replaced legacy `#key=<basebits>` QR sharing with E2EE ephemeral ECDH P-256 pairing (`pairing_sessions` SQLite table, Flow A QR + 8-char code with SSE notifications and 6-digit SAS verification, plus Flow B pull-only code entry from unpaired devices).
+- **Split Revocation & Devices Visibility:**
+  - Split server `403` responses into `EDEVICEUNREGISTERED` (preserves local encrypted data) vs `EDEVICEREVOKED` (`wipeRequested: boolean`), offering 1-click **Revoke & Lock** and step-up **Revoke & Remote Wipe**, plus Unlock Mode, `ECDSA P-256 PoP`, and **Inactive >90d** badges in the **Devices** tab.
+- **Admin Panel WebAuthn Passkeys:**
+  - Added WebAuthn Passkey login for the Sync Server Control Panel (`/`) backed by `@simplewebauthn/server` and SQLite v12 `admin_passkeys`, issuing a 30-minute sliding idle in-memory JS bearer token (zero cookies) while retaining `atoken` as bootstrap, recovery, and raw-IP fallback.
+
+### Changed
+
+- **Streamlined Initial Setup & Trusted Device UX:**
+  - Made **Trust this device** a first-class default opt-in on initial setup with a compact modal layout that fits vertically without scrolling, fixed synced WebAuthn PRF hydration and Auto-Lock interaction, and added an inline Step-Up Unlock modal.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added
