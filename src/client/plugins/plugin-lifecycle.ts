@@ -695,3 +695,190 @@ export async function reflectPluginStatus(
 		});
 	}
 }
+
+export interface LegacyPluginMigrationResult {
+	migrated: number;
+	requiresReload: boolean;
+	cleared: boolean;
+}
+
+const LEGACY_SERVER_PLUGINS_META_KEY = 'legacy_server_plugins_migrated';
+const legacyMigrationInFlightByHost = new WeakMap<PwaStorageHost, Promise<LegacyPluginMigrationResult>>();
+
+async function hasMigratedLegacyServerPlugins(host: PwaStorageHost, serverUrl: string): Promise<boolean> {
+	const pluginsDb = await openPluginsDb(host);
+	if (!pluginsDb) return false;
+	try {
+		const rec = (await adb(
+			pluginsDb.transaction('meta', 'readonly').objectStore('meta').get(LEGACY_SERVER_PLUGINS_META_KEY),
+		)) as { serverUrl?: string } | undefined;
+		return Boolean(rec && rec.serverUrl === serverUrl);
+	} catch (_e) {
+		return false;
+	} finally {
+		pluginsDb.close();
+	}
+}
+
+async function markMigratedLegacyServerPlugins(
+	host: PwaStorageHost,
+	serverUrl: string,
+	migratedCount: number,
+): Promise<void> {
+	const pluginsDb = await openPluginsDb(host);
+	if (!pluginsDb) return;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const txn = pluginsDb.transaction('meta', 'readwrite');
+			txn.objectStore('meta').put({
+				key: LEGACY_SERVER_PLUGINS_META_KEY,
+				serverUrl,
+				migratedCount,
+				checkedAt: Date.now(),
+			});
+			txn.oncomplete = () => resolve();
+			txn.onerror = () => reject(txn.error);
+		});
+	} catch (_e) {
+		// Best-effort marker only
+	} finally {
+		pluginsDb.close();
+	}
+}
+
+async function migrateLegacyServerPluginsInternal(host: PwaStorageHost): Promise<LegacyPluginMigrationResult> {
+	const empty: LegacyPluginMigrationResult = { migrated: 0, requiresReload: false, cleared: false };
+	if (!host.db || !host.enckeys || host.deviceRevoked) return empty;
+	if (typeof navigator !== 'undefined' && navigator.onLine === false) return empty;
+
+	const server = await host.getPrimarySyncServer();
+	if (!server || !server.url) return empty;
+
+	if (await hasMigratedLegacyServerPlugins(host, server.url)) {
+		return empty;
+	}
+
+	let res: Record<string, unknown>;
+	try {
+		res = await host.rpcToServer(server, { op: 'get_legacy_plugins' });
+	} catch (e) {
+		const rpcErr = e as { status?: number; code?: string; data?: { error?: string } } | null;
+		const errCode = rpcErr?.code || rpcErr?.data?.error;
+		if (rpcErr?.status === 400 && (!errCode || errCode === 'EPROTO')) {
+			// Older sync server without get_legacy_plugins support
+			return empty;
+		}
+		console.warn('Failed to query legacy server plugins:', e);
+		return empty;
+	}
+
+	const rawPlugins = Array.isArray(res?.plugins) ? (res.plugins as unknown[]) : [];
+	if (rawPlugins.length === 0) {
+		await markMigratedLegacyServerPlugins(host, server.url, 0);
+		return empty;
+	}
+
+	const $tw = getTw();
+	const importedTitles: string[] = [];
+	let requiresReload = false;
+
+	try {
+		for (const item of rawPlugins) {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+			const rawFields = item as Record<string, unknown>;
+			const title = typeof rawFields.title === 'string' ? rawFields.title.trim() : '';
+			if (!title || PROTECTED_APP_PLUGIN_TITLES.has(title)) continue;
+
+			const sanitized: Record<string, unknown> = Object.create(null);
+			for (const key of Object.keys(rawFields)) {
+				if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+				const val = rawFields[key];
+				if (val === undefined || val === null) continue;
+				sanitized[key] = val;
+			}
+			sanitized.title = title;
+
+			const tiddler = typeof $tw?.Tiddler === 'function' ? new $tw.Tiddler(sanitized) : ({
+				fields: sanitized,
+				getFieldString: (
+					k: string,
+				) => (sanitized[k] === undefined || sanitized[k] === null ? '' : String(sanitized[k])),
+			} as unknown as Tw5Tiddler);
+
+			host.wiki.addTiddler(tiddler);
+			const savedRecord = await host._saveTiddler(tiddler);
+			if (!savedRecord || typeof savedRecord !== 'object') {
+				throw new Error(`Failed to persist migrated legacy plugin: ${title}`);
+			}
+
+			const tier = classifyPluginTiddler(sanitized);
+			if (tier === 'tier2-boot') {
+				requiresReload = true;
+				await host.mirrorBootPluginRecord(savedRecord as Record<string, unknown>, title, { skipSnapshot: true });
+			} else if (tier === 'tier1-live' && typeof sanitized['plugin-type'] === 'string') {
+				host.wiki.readPluginInfo?.([title]);
+				host.wiki.registerPluginTiddlers?.(String(sanitized['plugin-type']), [title]);
+				host.wiki.unpackPluginTiddlers?.();
+			}
+
+			importedTitles.push(title);
+		}
+
+		if (requiresReload) {
+			if (host.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/RequireReloadDueToPluginChange', text: 'yes' });
+			}
+			if (host.wiki.getTiddlerText('$:/status/TiddlyPWALocalPluginReloadPending', '') !== 'yes') {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
+			}
+			await capturePluginSnapshot(
+				host,
+				`Migrated ${importedTitles.length} legacy plugin${importedTitles.length === 1 ? '' : 's'}`,
+			);
+			await reflectPluginStatus(host);
+			host.broadcastTabEvent({ type: 'plugins-updated', titles: importedTitles });
+		}
+
+		if (typeof host.flushLocalWrites === 'function') {
+			await host.flushLocalWrites();
+		} else {
+			await host.drainPendingWrites();
+		}
+	} catch (e) {
+		console.warn('Failed to persist migrated legacy server plugins locally; retaining server copy:', e);
+		return empty;
+	}
+
+	let cleared = false;
+	try {
+		const clearRes = await host.rpcToServer(server, { op: 'clear_legacy_plugins' });
+		cleared = Boolean(clearRes?.ok ?? true);
+	} catch (e) {
+		console.warn('Migrated legacy server plugins locally, but failed to clear server copy:', e);
+	}
+
+	if (cleared) {
+		await markMigratedLegacyServerPlugins(host, server.url, importedTitles.length);
+	}
+	if (importedTitles.length > 0) {
+		host.backgroundSync();
+	}
+
+	return {
+		migrated: importedTitles.length,
+		requiresReload,
+		cleared,
+	};
+}
+
+export function migrateLegacyServerPlugins(host: PwaStorageHost): Promise<LegacyPluginMigrationResult> {
+	const existing = legacyMigrationInFlightByHost.get(host);
+	if (existing) return existing;
+	const run = migrateLegacyServerPluginsInternal(host).finally(() => {
+		if (legacyMigrationInFlightByHost.get(host) === run) {
+			legacyMigrationInFlightByHost.delete(host);
+		}
+	});
+	legacyMigrationInFlightByHost.set(host, run);
+	return run;
+}

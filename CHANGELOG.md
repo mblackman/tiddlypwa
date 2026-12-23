@@ -6,6 +6,8 @@ All notable changes to TiddlyPWA are documented in this file.
 
 ### Fixed
 
+- **Seamless Legacy v1 Wiki Auto-Upgrade on Unlock:** Restored v1 Argon2id passphrase derivation in `src/client/crypto/bootstrap-flow.ts` so existing v1-encrypted wikis unlock seamlessly and automatically wrap their verified DEK into a v2 `keyEnvelope`, persist it locally, and upload it to the sync server (handling concurrent `409` conflicts cleanly without saving or uploading on wrong passphrases).
+- **Automatic Migration of Preserved v0.8.0 `wiki_plugins`:** Added `migrateLegacyServerPlugins()` in `src/client/plugins/plugin-lifecycle.ts` (invoked on unlock) to fetch preserved v0.8.0 server-side plugins via `get_legacy_plugins`, import and encrypt them into IndexedDB and `tiddlypwa-plugins` `boot_records`, flag reload when JS/Tier-2 plugins are imported, and clear the legacy server copy via `clear_legacy_plugins` only after local persistence succeeds.
 - **Concurrent Gzip UTF-8 Decompression Corruption:** Replaced shared module-level streaming `TextDecoder` instances with per-stream decoders in `src/client/shared/encoding.ts`, `plugins/tiddlypwa/share_link.js`, `scripts/decrypt_backup.ts`, and `scripts/bench_scale.ts`, preventing cross-stream UTF-8 byte corruption when decrypting multiple large plugins or snapshots concurrently.
 - **Bulk Plugin Import Persistence & Self-Healing Preboot:**
   - Debounced and coalesced `capturePluginSnapshot()` during bulk plugin imports so large bundles no longer trigger redundant multi-megabyte snapshot storms, with automatic oldest-snapshot trimming on `QuotaExceededError`.

@@ -5,6 +5,7 @@
  * and post-unlock initialization (`src/client/crypto/bootstrap-flow.ts`).
  */
 
+import { migrateLegacyServerPlugins } from '../plugins/plugin-lifecycle.ts';
 import { extractHalftokenFromPathname, runNewDevicePairingFlow } from '../pwa/pairing-client.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
@@ -20,6 +21,9 @@ import {
 } from '../shared/runtime.ts';
 import { IdbStore } from '../storage/idb-store.ts';
 import { clearTwLocationHash, isSafariNonStandalone, suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
+import { pushKeyEnvelopeToServers } from './session.ts';
+
+const V1_ARGON2_PARAMS = { m: 1 << 17, t: 2, p: 1 } as const;
 
 interface ArgonWorkerClass {
 	hashOnce: (pw: Uint8Array, salt: Uint8Array, opts: Record<string, number>) => Promise<Uint8Array<ArrayBuffer>>;
@@ -738,11 +742,17 @@ export async function runGetStatus(
 
 		host.releaseBoot();
 		const AW = getArgonWorker();
+		let checked = false;
+		let upgradedLegacyV1 = false;
 		try {
-			let checked = false;
 			let createdNewV2 = false;
+			let unlockedFromLegacyV1 = false;
+			let legacyV1Secret: string | null = null;
 			while (!checked && host.modal) {
 				const secret = await host.modal.formSubmitted();
+				if (!host.modal) break;
+				unlockedFromLegacyV1 = false;
+				legacyV1Secret = null;
 				const usingRecovery = typeof host.modal.isRecoveryMode === 'function' && host.modal.isRecoveryMode();
 				host.modal.setProgress(null, usingRecovery ? 'Unwrapping recovery key…' : 'Deriving encryption keys…');
 				if (!host.salt) {
@@ -796,8 +806,21 @@ export async function runGetStatus(
 							kdfParams: kdf,
 						});
 						host.keyEnvelopeVersion = 0;
+					} else if (!usingRecovery && host.salt) {
+						// Legacy v1 wiki (salt without keyEnvelope): derive basebits using v0.8.0 Argon2id params
+						console.time('hash');
+						basebits = await AW.hashOnce(utfenc.encode(secret), host.salt, {
+							m: V1_ARGON2_PARAMS.m,
+							t: V1_ARGON2_PARAMS.t,
+							p: V1_ARGON2_PARAMS.p,
+						});
+						console.timeEnd('hash');
+						unlockedFromLegacyV1 = true;
+						legacyV1Secret = secret;
+					} else if (usingRecovery) {
+						throw new Error('Recovery keys are not supported for legacy v1 wikis.');
 					} else {
-						throw new Error('Unsupported legacy v1 wiki format (v2 key envelope required).');
+						throw new Error('Missing wiki salt for key derivation.');
 					}
 					host.basebits = basebits;
 					await host.deriveKeysFromBasebits(host.basebits);
@@ -808,6 +831,8 @@ export async function runGetStatus(
 							host.enckeys = undefined;
 							host.mackey = undefined;
 							host.basebits = undefined;
+							unlockedFromLegacyV1 = false;
+							legacyV1Secret = null;
 							if (createdNewV2) {
 								host.keyEnvelope = null;
 								host.keyEnvelopeVersion = 0;
@@ -829,6 +854,8 @@ export async function runGetStatus(
 						host.enckeys = undefined;
 						host.mackey = undefined;
 						host.basebits = undefined;
+						unlockedFromLegacyV1 = false;
+						legacyV1Secret = null;
 						if (createdNewV2) {
 							host.keyEnvelope = null;
 							host.keyEnvelopeVersion = 0;
@@ -845,6 +872,8 @@ export async function runGetStatus(
 					host.enckeys = undefined;
 					host.mackey = undefined;
 					host.basebits = undefined;
+					unlockedFromLegacyV1 = false;
+					legacyV1Secret = null;
 					if (createdNewV2) {
 						host.keyEnvelope = null;
 						host.keyEnvelopeVersion = 0;
@@ -863,12 +892,38 @@ export async function runGetStatus(
 					checked = false;
 				}
 			}
+			if (checked && unlockedFromLegacyV1 && legacyV1Secret && host.basebits && !host.keyEnvelope) {
+				try {
+					host.modal?.setProgress(null, 'Upgrading encryption envelope…');
+					const kdf = cryptoEnvelope.DEFAULT_KDF_PARAMS;
+					const v2Salt = crypto.getRandomValues(new Uint8Array(32));
+					const kekBytes = await AW.hashOnce(utfenc.encode(legacyV1Secret), v2Salt, {
+						m: kdf.m,
+						t: kdf.t,
+						p: kdf.p,
+					});
+					host.keyEnvelope = await cryptoEnvelope.createV2Envelope({
+						dek: host.basebits,
+						kekBytes,
+						passphraseSalt: v2Salt,
+						kdfParams: kdf,
+					});
+					host.keyEnvelopeVersion = 0;
+					host.salt = v2Salt;
+					upgradedLegacyV1 = true;
+				} catch (upgradeErr) {
+					console.warn('Auto-upgrade from legacy v1 to v2 key envelope failed:', upgradeErr);
+				} finally {
+					legacyV1Secret = null;
+				}
+			}
 		} finally {
 			AW.disposePrewarmed?.();
 		}
+		if (!checked) return;
 		clearManualLockFlag(host);
 		const wantTrustDevice = Boolean(host.modal?.isTrustDeviceChecked?.());
-		if (freshDb || envelopeUpdatedFromBootstrap) {
+		if (freshDb || envelopeUpdatedFromBootstrap || upgradedLegacyV1) {
 			await host.saveMetadata();
 		}
 		if (wantTrustDevice && !host.biometricSession && host.persistTrustedDeviceSession) {
@@ -888,6 +943,8 @@ export async function runGetStatus(
 			});
 			host.backgroundSync();
 		}
+		afterUnlock(host, freshDb, { upgradedLegacyV1 });
+		return;
 	} else {
 		host.modal?.setProgress(0, 'Unlocking your wiki…');
 		await host.initialRead();
@@ -895,7 +952,11 @@ export async function runGetStatus(
 	afterUnlock(host, freshDb);
 }
 
-export function afterUnlock(host: PwaStorageHost, freshDb: boolean): void {
+export function afterUnlock(
+	host: PwaStorageHost,
+	freshDb: boolean,
+	opts: { upgradedLegacyV1?: boolean } = {},
+): void {
 	const $tw = getTw();
 	host.reflectSplashCache();
 	if (host.modal) {
@@ -921,6 +982,27 @@ export function afterUnlock(host: PwaStorageHost, freshDb: boolean): void {
 		await host.stripExpiredLocalTrashPayloads();
 		await host.updateTrashCount();
 		await host.reflectSyncServers();
+		if (
+			opts.upgradedLegacyV1 &&
+			host.keyEnvelope &&
+			!host.keyEnvelopeVersion &&
+			host.basebits &&
+			!host.deviceRevoked
+		) {
+			try {
+				const servers = host.db ? await host.getSyncServers() : [];
+				const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+				if (servers.length > 0 && online) {
+					const confirmedVersion = await pushKeyEnvelopeToServers(host, host.keyEnvelope, host.basebits);
+					host.keyEnvelopeVersion = confirmedVersion;
+					await host.saveMetadata();
+					host.reflectCryptoStatus();
+				}
+			} catch (e) {
+				console.warn('Failed to upload auto-upgraded v2 key envelope:', e);
+			}
+		}
+		await migrateLegacyServerPlugins(host).catch((e) => console.warn('Legacy server plugin migration failed:', e));
 		host.reflectStorageInfo();
 		if (host.salt) {
 			host.wiki.addTiddler({
