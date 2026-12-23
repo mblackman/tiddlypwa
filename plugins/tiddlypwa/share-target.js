@@ -49,6 +49,14 @@ Formatted with `deno fmt`.
 	}
 
 	/**
+	 * @typedef {Object} WikiLike
+	 * @property {(title: string, defaultText?: string) => string | undefined} [getTiddlerText]
+	 * @property {(title: string) => { fields?: Record<string, unknown> } | Record<string, unknown> | null | undefined} [getTiddler]
+	 * @property {(tiddler: $tw.Tiddler | Record<string, unknown>) => void} [addTiddler]
+	 * @property {(baseTitle: string) => string} [generateNewTitle]
+	 */
+
+	/**
 	 * Formats a Date using `$tw.utils.formatDateString` with an ISO-like fallback.
 	 * @param {Date} date
 	 * @param {string} template
@@ -58,6 +66,7 @@ Formatted with `deno fmt`.
 		if (typeof $tw !== 'undefined' && $tw.utils && typeof $tw.utils.formatDateString === 'function') {
 			return $tw.utils.formatDateString(date, template);
 		}
+		/** @param {number} n */
 		const pad = (n) => String(n).padStart(2, '0');
 		return template
 			.replace(/YYYY/g, String(date.getFullYear()))
@@ -70,10 +79,15 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Reads capture routing configuration tiddlers from a wiki instance.
-	 * @param {Record<string, unknown>} wiki
+	 * @param {WikiLike | null | undefined} wiki
 	 * @returns {{ mode: 'inbox-tiddler' | 'append-journal', defaultTags: string[], titleTemplate: string, journalFormat: string, journalTags: string[], allowLockedCapture: boolean }}
 	 */
 	function readCaptureConfig(wiki) {
+		/**
+		 * @param {string} title
+		 * @param {string} fallback
+		 * @returns {string}
+		 */
 		const getText = (title, fallback) => {
 			if (wiki && typeof wiki.getTiddlerText === 'function') {
 				const val = wiki.getTiddlerText(title);
@@ -177,7 +191,7 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Generates a unique tiddler title using `$tw.wiki.generateNewTitle` when available.
-	 * @param {Record<string, unknown>} wiki
+	 * @param {WikiLike | null | undefined} wiki
 	 * @param {string} baseTitle
 	 * @returns {string}
 	 */
@@ -192,8 +206,8 @@ Formatted with `deno fmt`.
 	 * Materializes a single staged capture item into TiddlyWiki tiddlers (and lazy binary blobs).
 	 * @param {Record<string, unknown>} item
 	 * @param {{
-	 *   wiki?: Record<string, unknown>,
-	 *   Tiddler?: new (fields: Record<string, unknown>) => unknown,
+	 *   wiki?: WikiLike,
+	 *   Tiddler?: new (fields: Record<string, unknown>) => $tw.Tiddler | Record<string, unknown>,
 	 *   registerBinaryBlob?: (title: string, bytes: Uint8Array, mimeType: string) => Promise<string>,
 	 *   navigate?: boolean,
 	 * }} [options]
@@ -208,7 +222,10 @@ Formatted with `deno fmt`.
 		}
 
 		const config = readCaptureConfig(wiki);
-		const now = item.createdAt ? new Date(item.createdAt) : new Date();
+		const rawCreatedAt = item.createdAt;
+		const now = (typeof rawCreatedAt === 'number' || typeof rawCreatedAt === 'string' || rawCreatedAt instanceof Date)
+			? new Date(rawCreatedAt)
+			: new Date();
 		const isoNow = now.toISOString();
 		const itemTags = Array.isArray(item.tags) ? item.tags : [];
 		const mergedTags = Array.from(new Set([...config.defaultTags, ...itemTags]));
@@ -231,6 +248,7 @@ Formatted with `deno fmt`.
 			const attachmentTitle = uniqueTitle(wiki, `Shared/Attachments/${safeName}`);
 			const bytes = await extractFileBytes(file);
 
+			/** @type {Record<string, unknown>} */
 			const tiddlerFields = {
 				title: attachmentTitle,
 				type: mime,
@@ -295,7 +313,11 @@ Formatted with `deno fmt`.
 		if (effectiveMode === 'append-journal') {
 			primaryTitle = formatDate(now, config.journalFormat);
 			const existingTiddler = typeof wiki.getTiddler === 'function' ? wiki.getTiddler(primaryTitle) : null;
-			const existingFields = existingTiddler && existingTiddler.fields ? existingTiddler.fields : existingTiddler;
+			const existingFields = /** @type {Record<string, unknown> | null} */ (
+				existingTiddler && typeof existingTiddler === 'object' && 'fields' in existingTiddler && existingTiddler.fields
+					? existingTiddler.fields
+					: existingTiddler
+			);
 			const heading = (typeof item.title === 'string' && item.title.trim()) ? `!! ${item.title.trim()}\n\n` : '';
 			const entryBlock = `${heading}${content}`.trim();
 			if (existingFields && typeof existingFields === 'object') {
@@ -323,6 +345,7 @@ Formatted with `deno fmt`.
 			const trimmedTitle = typeof item.title === 'string' ? item.title.trim() : '';
 			const baseTitle = trimmedTitle || formatDate(now, config.titleTemplate);
 			primaryTitle = uniqueTitle(wiki, baseTitle);
+			/** @type {Record<string, unknown>} */
 			const noteFields = {
 				...(item.fields && typeof item.fields === 'object' ? item.fields : {}),
 				title: primaryTitle,
@@ -340,7 +363,7 @@ Formatted with `deno fmt`.
 		}
 
 		if (opts.navigate !== false && typeof $tw !== 'undefined' && typeof $tw.Story === 'function') {
-			const story = new $tw.Story({ wiki });
+			const story = new $tw.Story({ wiki: /** @type {$tw.Wiki} */ (wiki) });
 			if (typeof story.navigateTiddler === 'function') {
 				story.navigateTiddler(primaryTitle);
 			}
@@ -356,8 +379,8 @@ Formatted with `deno fmt`.
 	 * @param {{
 	 *   captureStore?: Record<string, unknown>,
 	 *   storeOptions?: Record<string, unknown>,
-	 *   wiki?: Record<string, unknown>,
-	 *   Tiddler?: new (fields: Record<string, unknown>) => unknown,
+	 *   wiki?: WikiLike,
+	 *   Tiddler?: new (fields: Record<string, unknown>) => $tw.Tiddler | Record<string, unknown>,
 	 *   registerBinaryBlob?: (title: string, bytes: Uint8Array, mimeType: string) => Promise<string>,
 	 *   navigate?: boolean,
 	 *   adaptor?: { flushLocalWrites?: () => Promise<void> },

@@ -6,7 +6,6 @@ module-type: startup
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -36,27 +35,38 @@ Formatted with `deno fmt`.
 	}
 
 	/**
+	 * @typedef {object} ServiceWorkerNavLike
+	 * @property {{
+	 *   controller?: { postMessage?: (msg: unknown) => void } | null,
+	 *   ready?: Promise<{ active?: { postMessage?: (msg: unknown) => void } | null }>
+	 * }} [serviceWorker]
+	 */
+
+	/**
 	 * Converts an icon tiddler into a Web App Manifest icon entry.
-	 * @param {object} wiki - TiddlyWiki wiki instance.
+	 * @param {$tw.Wiki} wiki - TiddlyWiki wiki instance.
 	 * @param {string} x - Tiddler title.
 	 * @returns {ManifestIcon} Manifest icon descriptor.
 	 */
 	function parseIconTiddler(wiki, x) {
-		const fields = wiki.getTiddler(x).fields;
+		const tid = wiki.getTiddler(x);
+		const fields = tid ? tid.fields : /** @type {$tw.TiddlerFields} */ ({ title: x });
+		const type = typeof fields.type === 'string' ? fields.type : '';
+		const text = typeof fields.text === 'string' ? fields.text : '';
+		const sizes = typeof fields.sizes === 'string' && fields.sizes ? fields.sizes : 'any';
+		const purpose = typeof fields.purpose === 'string' && fields.purpose ? fields.purpose : 'any';
 
 		return {
-			src: wiki.isBinaryTiddler(x)
-				? `data:${fields.type};base64,${fields.text}`
-				: `data:${fields.type},${encodeURIComponent(fields.text)}`,
-			type: fields.type,
-			sizes: fields.sizes || 'any',
-			purpose: fields.purpose || 'any',
+			src: wiki.isBinaryTiddler(x) ? `data:${type};base64,${text}` : `data:${type},${encodeURIComponent(text)}`,
+			type,
+			sizes,
+			purpose,
 		};
 	}
 
 	/**
 	 * Builds the personalized Web App Manifest object from wiki tiddlers and location.
-	 * @param {object} wiki - TiddlyWiki wiki instance.
+	 * @param {$tw.Wiki} wiki - TiddlyWiki wiki instance.
 	 * @param {{ href: string, origin: string, pathname: string, protocol?: string }} loc - Window location.
 	 * @returns {Record<string, unknown>} Web App Manifest object.
 	 */
@@ -64,6 +74,8 @@ Formatted with `deno fmt`.
 		const scopeUrl = new URL('./', loc.href);
 		const pageUrl = new URL(loc.pathname, loc.origin);
 		const appName = wiki.renderTiddler('text/plain', '$:/plugins/mblackman/web-app-manifest/name');
+		/** @type {ManifestIcon[]} */
+		const icons = [];
 		const manifest = {
 			id: pageUrl.href,
 			name: appName,
@@ -79,7 +91,7 @@ Formatted with `deno fmt`.
 				'text/plain',
 				'$:/plugins/mblackman/web-app-manifest/background-color',
 			),
-			icons: [],
+			icons,
 			launch_handler: {
 				client_mode: ['focus-existing', 'auto'],
 			},
@@ -157,7 +169,7 @@ Formatted with `deno fmt`.
 	/**
 	 * Determines whether the current environment supports a stable HTTP(S) Service Worker manifest.
 	 * @param {{ protocol?: string }} loc - Window location.
-	 * @param {object | undefined} nav - Navigator object.
+	 * @param {ServiceWorkerNavLike | undefined} nav - Navigator object.
 	 * @returns {boolean} True when HTTP(S) and Service Worker API are available.
 	 */
 	function supportsVirtualManifest(loc, nav) {
@@ -170,7 +182,7 @@ Formatted with `deno fmt`.
 	 * Pushes the locally generated manifest JSON to the Service Worker and CacheStorage.
 	 * @param {string} manifestJson - Serialized manifest JSON.
 	 * @param {{ href: string }} loc - Window location.
-	 * @param {object | undefined} nav - Navigator object.
+	 * @param {ServiceWorkerNavLike | undefined} nav - Navigator object.
 	 * @param {CacheStorage | undefined} cacheStorage - Optional CacheStorage API.
 	 * @returns {void}
 	 */
@@ -236,12 +248,14 @@ Formatted with `deno fmt`.
 	exports.startup = function () {
 		if (typeof $tw === 'undefined' || !$tw.browser) return;
 
-		let link = document.querySelector('head > link[rel=manifest]');
-		if (!link) {
-			link = document.createElement('link');
-			link.rel = 'manifest';
-			document.head.appendChild(link);
+		/** @type {HTMLLinkElement | null} */
+		let existingLink = document.querySelector('head > link[rel=manifest]');
+		if (!existingLink) {
+			existingLink = document.createElement('link');
+			existingLink.rel = 'manifest';
+			document.head.appendChild(existingLink);
 		}
+		const link = existingLink;
 
 		/**
 		 * Rebuilds the Web App Manifest JSON and publishes it via SW cache or data URI fallback.
@@ -256,6 +270,7 @@ Formatted with `deno fmt`.
 			const cacheApi = typeof caches !== 'undefined' ? caches : undefined;
 
 			const currentHref = typeof link.getAttribute === 'function' ? link.getAttribute('href') : link.href;
+			/** @param {string} val */
 			const setHref = (val) => {
 				if (typeof link.setAttribute === 'function') {
 					link.setAttribute('href', val);

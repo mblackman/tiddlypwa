@@ -15,17 +15,19 @@ export function makeJsProbePlugin(version: string): Record<string, unknown> {
 					title: '$:/plugins/e2e/js-probe/startup.js',
 					type: 'application/javascript',
 					'module-type': 'startup',
-					text:
-						`exports.name="e2e-js-probe";exports.synchronous=true;exports.startup=function(){` +
-						`var prev=window.__e2eJsProbe;window.__e2eJsProbe={version:${JSON.stringify(version)},bootCount:(prev&&prev.bootCount?prev.bootCount:0)+1};` +
+					text: `exports.name="e2e-js-probe";exports.synchronous=true;exports.startup=function(){` +
+						`var prev=window.__e2eJsProbe;window.__e2eJsProbe={version:${
+							JSON.stringify(version)
+						},bootCount:(prev&&prev.bootCount?prev.bootCount:0)+1};` +
 						`$tw.wiki.addTiddler({title:"$:/temp/e2e/js-probe-active",text:${JSON.stringify(version)}});};`,
 				},
 				'$:/plugins/e2e/js-probe/macro.js': {
 					title: '$:/plugins/e2e/js-probe/macro.js',
 					type: 'application/javascript',
 					'module-type': 'macro',
-					text:
-						`exports.name="e2e-js-probe";exports.params=[];exports.run=function(){return ${JSON.stringify(`js-probe-v${version}`)};};`,
+					text: `exports.name="e2e-js-probe";exports.params=[];exports.run=function(){return ${
+						JSON.stringify(`js-probe-v${version}`)
+					};};`,
 				},
 			},
 		}),

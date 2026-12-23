@@ -7,15 +7,14 @@ import {
 	reloadAndWait,
 	test,
 	unlockFreshWiki,
-	unlockPrompt,
 	waitForServiceWorkerControlled,
 	waitForSyncIdle,
-	waitForWikiReady,
 } from '../harness/index.ts';
 
 async function openControlPanelTiddlyPwaTab(page: Page, tabName: string): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -95,7 +94,7 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 
 		// Confirm permanent purge removed payload from IndexedDB Trash
 		const remainingTrash = await page.evaluate(async () => {
-			return await window.$tw.syncadaptor.listTrashItems();
+			return await globalThis.$tw!.syncadaptor.listTrashItems();
 		});
 		expect(remainingTrash).toEqual([]);
 	});
@@ -121,14 +120,14 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		await expect(veil).toBeHidden();
 
 		await page.evaluate(() => {
-			window.$tw.syncadaptor.vaultLock.showVeil();
+			globalThis.$tw!.syncadaptor.vaultLock.showVeil();
 		});
 		await expect(veil).toBeVisible();
 		const hasVeilClass = await page.evaluate(() => document.documentElement.classList.contains('tiddlypwa-veiled'));
 		expect(hasVeilClass).toBe(true);
 
 		await page.evaluate(() => {
-			window.$tw.syncadaptor.vaultLock.hideVeil(true);
+			globalThis.$tw!.syncadaptor.vaultLock.hideVeil(true);
 		});
 		await expect(veil).toBeHidden();
 
@@ -140,8 +139,9 @@ test.describe('Safety & Lock: Soft-Delete Trash, Auto-Lock, Privacy Veil & Draft
 		expect(await waitForSyncIdle(page)).toBe('synced');
 
 		await page.evaluate(() => {
-			window.$tw.wiki.addTiddler(
-				new window.$tw.Tiddler({
+			const tw = globalThis.$tw!;
+			tw.wiki.addTiddler(
+				new tw.Tiddler({
 					title: "Draft of 'DraftLockNote'",
 					'draft.of': 'DraftLockNote',
 					'draft.title': 'DraftLockNote',

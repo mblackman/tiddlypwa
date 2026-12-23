@@ -11,10 +11,7 @@ import {
 } from '../harness/index.ts';
 
 test.describe('E2E harness smoke @smoke', () => {
-	test('provisions wiki, registers real SW, unlocks with real crypto/IDB, and syncs', async ({
-		page,
-		server,
-	}) => {
+	test('provisions wiki, registers real SW, unlocks with real crypto/IDB, and syncs', async ({ page, server }) => {
 		const wiki = await server.createWiki('harness-smoke');
 		const wikis = await server.listWikis();
 		expect(wikis.some((w) => w.token === wiki.token)).toBe(true);

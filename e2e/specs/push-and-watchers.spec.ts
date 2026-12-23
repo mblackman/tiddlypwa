@@ -17,7 +17,8 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 async function openPushNotificationsTab(page: Page): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -121,10 +122,10 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 		await expect(page.getByTestId('push-rule-list')).toContainText('e2e-task-due-rule');
 
 		const savedRule = await page.evaluate(() => {
-			const titles = window.$tw.wiki.getTiddlersWithTag('$:/tags/NotificationRule') as string[];
+			const titles = globalThis.$tw!.wiki.getTiddlersWithTag('$:/tags/NotificationRule');
 			for (const title of titles) {
-				const tid = window.$tw.wiki.getTiddler(title);
-				if (tid?.fields?.['rule-id'] === 'e2e-task-due-rule' || title.includes('e2e-task-due-rule')) {
+				const tid = globalThis.$tw!.wiki.getTiddler(title);
+				if (tid && (tid.fields?.['rule-id'] === 'e2e-task-due-rule' || title.includes('e2e-task-due-rule'))) {
 					return JSON.parse(JSON.stringify(tid.fields));
 				}
 			}
@@ -166,13 +167,13 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 
 		// Observe th-pwa-notification-action and tm-pwa-schedule-notification events in the active wiki tab
 		await page.evaluate(() => {
-			const w = window as unknown as Record<string, unknown>;
+			const w = globalThis as unknown as Record<string, unknown>;
 			w.__observedPushActions = [];
 			w.__observedSchedules = [];
-			window.$tw.hooks.addHook('th-pwa-notification-action', (evt: unknown) => {
+			globalThis.$tw!.hooks.addHook('th-pwa-notification-action', (evt: unknown) => {
 				(w.__observedPushActions as unknown[]).push(evt);
 			});
-			window.$tw.rootWidget.addEventListener('tm-pwa-schedule-notification', (evt: { paramObject?: unknown }) => {
+			globalThis.$tw!.rootWidget.addEventListener('tm-pwa-schedule-notification', (evt: { paramObject?: unknown }) => {
 				(w.__observedSchedules as unknown[]).push(evt.paramObject ?? evt);
 			});
 		});
@@ -210,15 +211,15 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 			} finally {
 				db.close();
 			}
-			window.$tw.syncadaptor.handleServiceWorkerPushClick(clickEvent);
+			globalThis.$tw!.syncadaptor.handleServiceWorkerPushClick(clickEvent);
 		});
 
 		// Assert 'open' navigated to PushActionTarget in the active wiki tab without leaking title in URL hash
 		await expect(page.locator('[data-tiddler-title="PushActionTarget"]')).toBeVisible();
-		expect(await page.evaluate(() => window.location.hash)).not.toContain('PushActionTarget');
+		expect(await page.evaluate(() => globalThis.location.hash)).not.toContain('PushActionTarget');
 
 		const observedOpen = await page.evaluate(() => {
-			const w = window as unknown as Record<string, unknown>;
+			const w = globalThis as unknown as Record<string, unknown>;
 			return w.__observedPushActions as Array<{ action?: string; navigateTo?: string }>;
 		});
 		expect(observedOpen.some((e) => e.action === 'open' && e.navigateTo === 'PushActionTarget')).toBe(true);
@@ -234,7 +235,7 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 				tiddlerTitle: 'PushActionTarget',
 				navigateTo: 'PushActionTarget',
 			};
-			window.$tw.rootWidget.dispatchEvent({
+			globalThis.$tw!.rootWidget.dispatchEvent({
 				type: snoozePayload.message,
 				paramObject: {
 					id: `snooze:${snoozePayload.tiddlerTitle}`,
@@ -246,7 +247,7 @@ test.describe('Push notifications, rule builder & watcher CLI', () => {
 		});
 
 		const observedSchedules = await page.evaluate(() => {
-			const w = window as unknown as Record<string, unknown>;
+			const w = globalThis as unknown as Record<string, unknown>;
 			return w.__observedSchedules as Array<{ id?: string; delaySeconds?: string; navigateTo?: string }>;
 		});
 		expect(

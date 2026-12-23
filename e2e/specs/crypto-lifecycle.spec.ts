@@ -26,7 +26,8 @@ interface ExportedTiddler {
 
 async function openControlPanelSecurityTab(page: Page): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -87,7 +88,7 @@ test.describe('Crypto lifecycle: v2 rotation, recovery key, online backup & offl
 
 		// Fresh wikis now initialize on v2 encryption by default and upload the envelope on first sync
 		expect((await getTiddler(page, '$:/status/TiddlyPWAEncryptionVersion'))?.text).toBe('v2');
-		const initialEnvVersion = await page.evaluate(() => window.$tw.syncadaptor.keyEnvelopeVersion);
+		const initialEnvVersion = await page.evaluate(() => globalThis.$tw!.syncadaptor.keyEnvelopeVersion);
 		expect(initialEnvVersion).toBeGreaterThanOrEqual(1);
 
 		await putTiddler(page, {

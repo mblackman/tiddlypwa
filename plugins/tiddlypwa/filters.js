@@ -20,22 +20,24 @@ Formatted with `deno fmt`.
  * @returns {string[]} Matching tiddler titles.
  */
 exports.tiddlypwa = function (source, prefix, _options) {
+	/** @type {string[]} */
 	const results = [];
 
 	const pwaStorage = $tw.syncer.syncadaptor;
-	if (!pwaStorage || !pwaStorage.tiddlersInFile) {
+	const tiddlersInFile = pwaStorage && pwaStorage.tiddlersInFile;
+	if (!tiddlersInFile) {
 		return ['Error: TiddlyPWA not available'];
 	}
 
 	if (prefix === '!') {
 		source(function (_tiddler, title) {
-			if (pwaStorage.tiddlersInFile.has(title)) {
+			if (tiddlersInFile.has(title)) {
 				results.push(title);
 			}
 		});
 	} else {
 		source(function (_tiddler, title) {
-			if (!pwaStorage.tiddlersInFile.has(title)) {
+			if (!tiddlersInFile.has(title)) {
 				results.push(title);
 			}
 		});

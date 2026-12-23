@@ -119,6 +119,7 @@ Formatted with `deno fmt`.
 		'portal',
 	]);
 
+	/** @type {Record<string, Set<string>>} */
 	const ALLOWED_ATTRS = {
 		'*': new Set(['title', 'lang', 'dir']),
 		a: new Set(['href', 'title']),
@@ -133,13 +134,23 @@ Formatted with `deno fmt`.
 
 	const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
 
+	/**
+	 * @param {Uint8Array | ArrayBuffer | ArrayBufferView} data
+	 * @returns {Uint8Array<ArrayBuffer>}
+	 */
 	function toUint8(data) {
-		if (data instanceof Uint8Array) return data;
-		if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+		if (data instanceof Uint8Array) return /** @type {Uint8Array<ArrayBuffer>} */ (data);
+		if (ArrayBuffer.isView(data)) {
+			return /** @type {Uint8Array<ArrayBuffer>} */ (new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+		}
 		if (data instanceof ArrayBuffer) return new Uint8Array(data);
 		throw new TypeError('Expected binary ArrayBuffer or ArrayBufferView');
 	}
 
+	/**
+	 * @param {Uint8Array | ArrayBuffer | ArrayBufferView} data
+	 * @returns {string}
+	 */
 	function b64enc(data) {
 		const bytes = toUint8(data);
 		const CHUNK = 0x8000;
@@ -150,10 +161,18 @@ Formatted with `deno fmt`.
 		return btoa(bin);
 	}
 
+	/**
+	 * @param {Uint8Array | ArrayBuffer | ArrayBufferView} data
+	 * @returns {string}
+	 */
 	function b64urlEnc(data) {
 		return b64enc(data).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 	}
 
+	/**
+	 * @param {string} input
+	 * @returns {Uint8Array<ArrayBuffer>}
+	 */
 	function b64dec(input) {
 		const norm = String(input || '').replace(/-/g, '+').replace(/_/g, '/');
 		const padded = norm + '='.repeat((4 - (norm.length % 4)) % 4);
@@ -163,6 +182,10 @@ Formatted with `deno fmt`.
 		return out;
 	}
 
+	/**
+	 * @param {unknown} value
+	 * @returns {string}
+	 */
 	function escapeHtmlAttr(value) {
 		return String(value || '')
 			.replace(/&/g, '&amp;')
@@ -171,6 +194,11 @@ Formatted with `deno fmt`.
 			.replace(/>/g, '&gt;');
 	}
 
+	/**
+	 * @param {unknown} url
+	 * @param {boolean} isImage
+	 * @returns {string | null}
+	 */
 	function sanitizeUrl(url, isImage) {
 		const trimmed = String(url || '').trim();
 		if (!trimmed) return null;
@@ -191,6 +219,8 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Pure-JS allowlist HTML sanitizer fallback for non-DOM environments (e.g. unit tests).
+	 * @param {string} rawHtml
+	 * @returns {string}
 	 */
 	function sanitizeHtmlFallback(rawHtml) {
 		let input = String(rawHtml || '');
@@ -251,16 +281,22 @@ Formatted with `deno fmt`.
 		});
 	}
 
+	/**
+	 * @param {Node} node
+	 * @param {Document} outDoc
+	 * @returns {Node | null}
+	 */
 	function sanitizeDomNode(node, outDoc) {
 		if (node.nodeType === 3) {
 			return outDoc.createTextNode(node.nodeValue || '');
 		}
 		if (node.nodeType !== 1) return null;
-		const tag = node.tagName.toLowerCase();
+		const element = /** @type {Element} */ (node);
+		const tag = element.tagName.toLowerCase();
 		if (DROP_SUBTREE_TAGS.has(tag)) return null;
 		if (!ALLOWED_TAGS.has(tag)) {
 			const frag = outDoc.createDocumentFragment();
-			for (const child of Array.from(node.childNodes)) {
+			for (const child of Array.from(element.childNodes)) {
 				const cleanChild = sanitizeDomNode(child, outDoc);
 				if (cleanChild) frag.appendChild(cleanChild);
 			}
@@ -269,7 +305,7 @@ Formatted with `deno fmt`.
 		const el = outDoc.createElement(tag);
 		const globalAllowed = ALLOWED_ATTRS['*'];
 		const tagAllowed = ALLOWED_ATTRS[tag] || null;
-		for (const attr of Array.from(node.attributes)) {
+		for (const attr of Array.from(element.attributes)) {
 			const name = attr.name.toLowerCase();
 			if (name.startsWith('on')) continue;
 			if (!globalAllowed.has(name) && (!tagAllowed || !tagAllowed.has(name))) continue;
@@ -289,7 +325,7 @@ Formatted with `deno fmt`.
 			el.setAttribute('target', '_blank');
 			el.setAttribute('rel', 'noopener noreferrer');
 		}
-		for (const child of Array.from(node.childNodes)) {
+		for (const child of Array.from(element.childNodes)) {
 			const cleanChild = sanitizeDomNode(child, outDoc);
 			if (cleanChild) el.appendChild(cleanChild);
 		}
@@ -330,11 +366,15 @@ Formatted with `deno fmt`.
 		return { keyBytes, keyB64Url: b64urlEnc(keyBytes) };
 	}
 
+	/**
+	 * @param {string} shareId
+	 * @returns {Uint8Array<ArrayBuffer>}
+	 */
 	function buildShareAad(shareId) {
 		if (typeof shareId !== 'string' || !SHARE_ID_RE.test(shareId)) {
 			throw new Error('Invalid shareId for AAD binding');
 		}
-		return utfenc.encode(SHARE_AAD_PREFIX + shareId);
+		return /** @type {Uint8Array<ArrayBuffer>} */ (utfenc.encode(SHARE_AAD_PREFIX + shareId));
 	}
 
 	/**
@@ -344,11 +384,14 @@ Formatted with `deno fmt`.
 	 * @returns {Promise<CryptoKey>}
 	 */
 	async function deriveShareMetaKey(basebitsOrKey) {
-		let hkdfKey = basebitsOrKey;
+		/** @type {CryptoKey} */
+		let hkdfKey;
 		if (
 			basebitsOrKey instanceof Uint8Array || ArrayBuffer.isView(basebitsOrKey) || basebitsOrKey instanceof ArrayBuffer
 		) {
 			hkdfKey = await crypto.subtle.importKey('raw', toUint8(basebitsOrKey), { name: 'HKDF' }, false, ['deriveKey']);
+		} else {
+			hkdfKey = basebitsOrKey;
 		}
 		return crypto.subtle.deriveKey(
 			{
@@ -367,6 +410,9 @@ Formatted with `deno fmt`.
 	/**
 	 * Encodes a UTF-8 JSON string into TiddlyPWA's 5-byte framed, 256-byte padded format
 	 * with optional gzip compression for payloads > 512 bytes.
+	 * @param {string} jsonStr
+	 * @param {boolean} [compress=true]
+	 * @returns {Promise<Uint8Array<ArrayBuffer>>}
 	 */
 	async function encodeSnapshotPayload(jsonStr, compress = true) {
 		let flags = 0;
@@ -407,6 +453,10 @@ Formatted with `deno fmt`.
 		return out;
 	}
 
+	/**
+	 * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+	 * @returns {Promise<string>}
+	 */
 	async function decodeSnapshotPayload(bytes) {
 		const u8 = toUint8(bytes);
 		if (u8.byteLength >= 5 && (u8[0] === 0 || u8[0] === 2)) {
@@ -417,7 +467,9 @@ Formatted with `deno fmt`.
 				const body = u8.subarray(5, 5 + bodyLen);
 				if (flags & (1 << 1)) {
 					const decoder = new TextDecoder('utf-8');
-					const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('gzip'));
+					const stream = new Blob([/** @type {Uint8Array<ArrayBuffer>} */ (body)]).stream().pipeThrough(
+						new DecompressionStream('gzip'),
+					);
 					const reader = stream.getReader();
 					let total = 0;
 					let text = '';
@@ -447,10 +499,17 @@ Formatted with `deno fmt`.
 	/**
 	 * Builds a sanitized read-only tiddler snapshot object.
 	 * Tags are excluded by default unless `options.includeTags` is true.
+	 * @param {{ fields?: Record<string, unknown> } | Record<string, unknown> | null | undefined} tiddlerFields
+	 * @param {{ renderedHtml?: string, wiki?: { renderTiddler?: (type: string, title: string) => string }, includeTags?: boolean }} [options]
+	 * @returns {{ v: number, title: string, html: string, text: string, type: string, created: string | null, modified: string | null, tags?: string[] }}
 	 */
 	function buildTiddlerSnapshot(tiddlerFields, options) {
 		const opts = options || {};
-		const fields = tiddlerFields && tiddlerFields.fields ? tiddlerFields.fields : (tiddlerFields || {});
+		const fields = /** @type {Record<string, unknown>} */ (
+			tiddlerFields && typeof tiddlerFields === 'object' && 'fields' in tiddlerFields && tiddlerFields.fields
+				? tiddlerFields.fields
+				: (tiddlerFields || {})
+		);
 		const title = typeof fields.title === 'string' ? fields.title : 'Untitled';
 		const text = typeof fields.text === 'string' ? fields.text : '';
 		const type = typeof fields.type === 'string' && fields.type ? fields.type : 'text/vnd.tiddlywiki';
@@ -470,6 +529,7 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		/** @type {{ v: number, title: string, html: string, text: string, type: string, created: string | null, modified: string | null, tags?: string[] }} */
 		const snapshot = {
 			v: 1,
 			title,
@@ -481,7 +541,7 @@ Formatted with `deno fmt`.
 		};
 
 		if (opts.includeTags && Array.isArray(fields.tags)) {
-			snapshot.tags = fields.tags.filter((t) => typeof t === 'string' && t.length > 0);
+			snapshot.tags = fields.tags.filter((/** @type {unknown} */ t) => typeof t === 'string' && t.length > 0);
 		}
 		return snapshot;
 	}
@@ -489,6 +549,13 @@ Formatted with `deno fmt`.
 	/**
 	 * Encrypts a tiddler snapshot with an ephemeral 256-bit AES-GCM key and AAD bound to `shareId`.
 	 * Enforces the 4 MiB ciphertext size cap.
+	 * @param {{
+	 *   shareId?: string,
+	 *   keyBytes?: Uint8Array | ArrayBuffer | ArrayBufferView,
+	 *   snapshot?: unknown,
+	 *   compress?: boolean,
+	 *   maxCiphertextBytes?: number,
+	 * }} [params]
 	 */
 	async function encryptShareSnapshot(params) {
 		const opts = params || {};
@@ -521,7 +588,8 @@ Formatted with `deno fmt`.
 		const ct = new Uint8Array(ctBuf);
 		const maxBytes = typeof opts.maxCiphertextBytes === 'number' ? opts.maxCiphertextBytes : SHARE_MAX_CIPHERTEXT_BYTES;
 		if (ct.byteLength > maxBytes) {
-			const err = new Error(`Encrypted share exceeds ${maxBytes} byte limit`);
+			const err =
+				/** @type {Error & { code?: string }} */ (new Error(`Encrypted share exceeds ${maxBytes} byte limit`));
 			err.code = 'ETOOLARGE';
 			throw err;
 		}
@@ -539,11 +607,20 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Decrypts a share snapshot using `keyB64Url` and AAD bound to `shareId`.
+	 * @param {{
+	 *   shareId: string,
+	 *   keyB64Url?: string,
+	 *   keyBytes?: Uint8Array | ArrayBuffer | ArrayBufferView,
+	 *   iv: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+	 *   ct: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+	 * }} params
 	 */
 	async function decryptShareSnapshot(params) {
 		const opts = params || {};
 		const aad = buildShareAad(opts.shareId);
-		const keyBytes = typeof opts.keyB64Url === 'string' ? b64dec(opts.keyB64Url) : toUint8(opts.keyBytes);
+		const keyBytes = typeof opts.keyB64Url === 'string'
+			? b64dec(opts.keyB64Url)
+			: toUint8(/** @type {Uint8Array | ArrayBuffer | ArrayBufferView} */ (opts.keyBytes));
 		if (keyBytes.byteLength !== SHARE_KEY_BYTES) {
 			throw new Error('Invalid share key length');
 		}
@@ -568,6 +645,8 @@ Formatted with `deno fmt`.
 	/**
 	 * Encrypts owner-only share list metadata (`title`, `createdAt`, `expiresAt`, `maxViews`)
 	 * using `shareMetaKey`.
+	 * @param {CryptoKey} shareMetaKey
+	 * @param {{ title?: string, createdAt?: number, expiresAt?: number | null, maxViews?: number | null } | null | undefined} meta
 	 */
 	async function encryptOwnerShareMeta(shareMetaKey, meta) {
 		const payload = {
@@ -594,6 +673,9 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Decrypts owner-only share list metadata using `shareMetaKey`.
+	 * @param {CryptoKey} shareMetaKey
+	 * @param {string | Uint8Array | ArrayBuffer | ArrayBufferView} ivInput
+	 * @param {string | Uint8Array | ArrayBuffer | ArrayBufferView} ctInput
 	 */
 	async function decryptOwnerShareMeta(shareMetaKey, ivInput, ctInput) {
 		const iv = typeof ivInput === 'string' ? b64dec(ivInput) : toUint8(ivInput);
@@ -606,6 +688,12 @@ Formatted with `deno fmt`.
 		return JSON.parse(utfdec.decode(plainBuf));
 	}
 
+	/**
+	 * @param {string} baseUrl
+	 * @param {string} shareId
+	 * @param {string} keyB64Url
+	 * @returns {string}
+	 */
 	function buildShareUrl(baseUrl, shareId, keyB64Url) {
 		if (!SHARE_ID_RE.test(shareId)) {
 			throw new Error('Invalid shareId');
@@ -614,6 +702,10 @@ Formatted with `deno fmt`.
 		return `${cleanBase}/s/${encodeURIComponent(shareId)}#k=${encodeURIComponent(keyB64Url)}`;
 	}
 
+	/**
+	 * @param {string} hashStr
+	 * @returns {string | null}
+	 */
 	function parseShareFragment(hashStr) {
 		const raw = String(hashStr || '').replace(/^#/, '');
 		if (!raw) return null;
@@ -625,6 +717,20 @@ Formatted with `deno fmt`.
 
 	/**
 	 * High-level client RPC helper: encrypts a tiddler snapshot and uploads via `share_create`.
+	 * @param {{
+	 *   rpcRequest?: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>,
+	 *   snapshot?: { title?: string, [key: string]: unknown },
+	 *   tiddler?: { fields?: Record<string, unknown> } | Record<string, unknown>,
+	 *   wiki?: { renderTiddler?: (type: string, title: string) => string },
+	 *   renderedHtml?: string,
+	 *   includeTags?: boolean,
+	 *   ttlSeconds?: number,
+	 *   maxViews?: number | null,
+	 *   shareId?: string,
+	 *   compress?: boolean,
+	 *   shareMetaKey?: CryptoKey,
+	 *   baseUrl?: string,
+	 * }} [options]
 	 */
 	async function createShareLink(options) {
 		const opts = options || {};
@@ -685,6 +791,10 @@ Formatted with `deno fmt`.
 
 	/**
 	 * High-level client RPC helper: lists active shares and decrypts owner metadata locally.
+	 * @param {{
+	 *   rpcRequest?: (payload: Record<string, unknown>) => Promise<{ shares?: Array<Record<string, unknown>> }>,
+	 *   shareMetaKey?: CryptoKey,
+	 * }} [options]
 	 */
 	async function listShareLinks(options) {
 		const opts = options || {};
@@ -696,7 +806,10 @@ Formatted with `deno fmt`.
 		const out = [];
 		for (const item of rawShares) {
 			let meta = null;
-			if (opts.shareMetaKey && item.ownerMetaIv && item.ownerMetaCt) {
+			if (
+				opts.shareMetaKey && typeof item.ownerMetaIv === 'string' && typeof item.ownerMetaCt === 'string' &&
+				item.ownerMetaIv && item.ownerMetaCt
+			) {
 				try {
 					meta = await decryptOwnerShareMeta(opts.shareMetaKey, item.ownerMetaIv, item.ownerMetaCt);
 				} catch (_e) {
@@ -718,6 +831,10 @@ Formatted with `deno fmt`.
 
 	/**
 	 * High-level client RPC helper: revokes a shared link on the server.
+	 * @param {{
+	 *   rpcRequest?: (payload: Record<string, unknown>) => Promise<unknown>,
+	 *   shareId?: string,
+	 * }} [options]
 	 */
 	async function revokeShareLink(options) {
 		const opts = options || {};

@@ -58,7 +58,7 @@ async function openPairedDevices(
 async function waitForOnlineStatus(page: Page, expectedOnline: boolean): Promise<void> {
 	await page.waitForFunction(
 		(wantOnline: boolean) => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			if (!tw?.wiki) return false;
 			const onlineText = tw.wiki.getTiddlerText('$:/status/TiddlyPWAOnline');
 			const syncState = tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncState');
@@ -74,10 +74,10 @@ async function waitForOnlineStatus(page: Page, expectedOnline: boolean): Promise
 
 async function getConflictTiddlers(page: Page): Promise<Array<Record<string, unknown>>> {
 	return await page.evaluate(() => {
-		const wiki = window.$tw?.wiki;
+		const wiki = globalThis.$tw?.wiki;
 		if (!wiki) return [];
 		const titles: string[] = wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]');
-		return titles.map((t) => JSON.parse(JSON.stringify(wiki.getTiddler(t).fields)));
+		return titles.map((t) => JSON.parse(JSON.stringify(wiki.getTiddler(t)?.fields ?? {})));
 	});
 }
 
@@ -86,7 +86,7 @@ async function getTiddlerTags(
 	title: string,
 ): Promise<{ list: string[]; raw: string } | null> {
 	return await page.evaluate((t: string) => {
-		const tid = window.$tw?.wiki?.getTiddler(t);
+		const tid = globalThis.$tw?.wiki?.getTiddler(t);
 		if (!tid) return null;
 		const list = Array.isArray(tid.fields.tags) ? [...tid.fields.tags] : [];
 		const raw = typeof tid.getFieldString === 'function' ? tid.getFieldString('tags') : '';

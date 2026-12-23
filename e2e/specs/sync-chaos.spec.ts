@@ -67,8 +67,8 @@ async function setContextOnline(context: BrowserContext, page: Page): Promise<vo
 	// Playwright's Firefox offline emulation flips navigator.onLine back to true without
 	// always dispatching the window 'online' event when the page was reloaded while offline.
 	await page.evaluate(() => {
-		if (navigator.onLine && window.$tw?.wiki?.getTiddlerText('$:/status/TiddlyPWAOnline') === 'no') {
-			window.dispatchEvent(new Event('online'));
+		if (navigator.onLine && globalThis.$tw?.wiki?.getTiddlerText('$:/status/TiddlyPWAOnline') === 'no') {
+			globalThis.dispatchEvent(new Event('online'));
 		}
 	});
 }
@@ -76,7 +76,7 @@ async function setContextOnline(context: BrowserContext, page: Page): Promise<vo
 async function waitForOnlineStatus(page: Page, expectedOnline: boolean): Promise<void> {
 	await page.waitForFunction(
 		(wantOnline: boolean) => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			if (!tw?.wiki) return false;
 			const onlineText = tw.wiki.getTiddlerText('$:/status/TiddlyPWAOnline');
 			const syncState = tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncState');
@@ -146,10 +146,10 @@ async function inspectIndexedDbRecords(page: Page): Promise<{
 
 async function getConflictTiddlers(page: Page): Promise<Array<Record<string, unknown>>> {
 	return await page.evaluate(() => {
-		const wiki = window.$tw?.wiki;
+		const wiki = globalThis.$tw?.wiki;
 		if (!wiki) return [];
 		const titles: string[] = wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]');
-		return titles.map((t) => JSON.parse(JSON.stringify(wiki.getTiddler(t).fields)));
+		return titles.map((t) => JSON.parse(JSON.stringify(wiki.getTiddler(t)?.fields ?? {})));
 	});
 }
 
@@ -270,7 +270,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			await expect(conflictBanner).toContainText('Sync conflict detected');
 
 			const conflictsCount = await deviceB.page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount')
+				globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount')
 			);
 			expect(conflictsCount).toBe('1');
 
@@ -410,7 +410,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 			await expect(refreshBanner).toBeVisible({ timeout: 15_000 });
 
 			const updateAvailable = await deviceB.page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable')
+				globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable')
 			);
 			expect(updateAvailable).toBe('yes');
 

@@ -20,11 +20,7 @@ import {
 const PASSPHRASE = 'multitab-coordination-passphrase-2026!';
 
 test.describe('Multi-Tab Coordination (Chromium + Firefox + WebKit)', () => {
-	test('propagates CRUD across sibling tabs, serializes concurrent writes, and fails over SSE leader @smoke', async ({
-		browser,
-		server,
-		diagnostics,
-	}) => {
+	test('propagates CRUD across sibling tabs, serializes concurrent writes, and fails over SSE leader @smoke', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('multitab-concurrent');
 		const multiTab = await openWikiSession(browser, { diagnostics });
 		const remoteDevice = await openWikiSession(browser, { diagnostics });
@@ -128,11 +124,7 @@ test.describe('Multi-Tab Coordination (Chromium + Firefox + WebKit)', () => {
 		}
 	});
 
-	test('propagates Stage B plugin reload notice to sibling tab without clobbering concurrent edits', async ({
-		browser,
-		server,
-		diagnostics,
-	}) => {
+	test('propagates Stage B plugin reload notice to sibling tab without clobbering concurrent edits', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('multitab-plugin-propagation');
 		const multiTab = await openWikiSession(browser, { diagnostics });
 
@@ -157,13 +149,13 @@ test.describe('Multi-Tab Coordination (Chromium + Firefox + WebKit)', () => {
 			});
 			await expect(tabBBanner).toBeVisible({ timeout: 15_000 });
 			expect(
-				await tabB.evaluate(() => window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAPluginUpdatePending', '')),
+				await tabB.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAPluginUpdatePending', '')),
 			).toBe('yes');
-			expect(await tabB.evaluate(() => (window as any).__e2eJsProbe)).toBeUndefined();
+			expect(await tabB.evaluate(() => globalThis.__e2eJsProbe)).toBeUndefined();
 
 			// Reload Tab A and confirm plugin executes there
 			await clickPluginReloadBannerAndWait(tabA, PASSPHRASE);
-			expect(await tabA.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.0.0');
+			expect(await tabA.evaluate(() => globalThis.__e2eJsProbe?.version)).toBe('1.0.0');
 
 			// Before reloading Tab B, author a normal tiddler in Tab B to ensure zero overwrite/loss
 			await putTiddler(tabB, {
@@ -175,7 +167,7 @@ test.describe('Multi-Tab Coordination (Chromium + Firefox + WebKit)', () => {
 			// Click "Reload now to apply" in Tab B -> single reload activates plugin & keeps Tab B's edit
 			await clickPluginReloadBannerAndWait(tabB, PASSPHRASE);
 
-			expect(await tabB.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.0.0');
+			expect(await tabB.evaluate(() => globalThis.__e2eJsProbe?.version)).toBe('1.0.0');
 			expect((await getTiddler(tabB, 'TabBEditBeforePluginReload'))?.text).toBe(
 				'Must survive Tab B plugin reload cleanly.',
 			);

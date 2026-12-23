@@ -3,10 +3,111 @@ import { inspectIndexedDb } from './idb.ts';
 import type { ProvisionedWiki } from './server.ts';
 import { waitForServiceWorkerControlled } from './sw.ts';
 
+export interface E2eTwTiddler {
+	fields: Record<string, unknown>;
+	getFieldString?: (name: string) => string;
+}
+
+export interface E2eTwWiki {
+	getTiddler(title: string): E2eTwTiddler | undefined;
+	getTiddlerText(title: string, defaultText?: string): string;
+	getTiddlerList(title: string): string[];
+	getTiddlersWithTag(tag: string): string[];
+	filterTiddlers(filter: string): string[];
+	tiddlerExists(title: string): boolean;
+	addTiddler(tiddler: E2eTwTiddler | Record<string, unknown>): void;
+	deleteTiddler(title: string): void;
+	getCreationFields(): Record<string, unknown>;
+	getModificationFields(): Record<string, unknown>;
+	renderText(outputType: string, textType: string, text: string): string;
+	getPluginInfo(title: string): Record<string, unknown> | undefined;
+}
+
+export interface E2eTwStory {
+	navigateTiddler(title: string): void;
+	getStoryList(): string[];
+	saveStoryList(list: string[]): void;
+}
+
+export interface E2eTwStorageStats {
+	categories: {
+		text: { count: number; bytes: number };
+		binary: { count: number; bytes: number };
+		[key: string]: { count: number; bytes: number };
+	};
+	blobCache: {
+		entries: number;
+		totalBytes: number;
+	};
+	[key: string]: unknown;
+}
+
+export interface E2eTwSyncAdaptor {
+	isReady?: () => boolean;
+	isSyncing?: boolean;
+	syncTimer?: unknown;
+	_pendingIdbWrites?: Set<unknown>;
+	keyEnvelopeVersion?: number;
+	flushLocalWrites?: () => Promise<void>;
+	getDiagnostics?: () => unknown;
+	titlehash: (title: string) => Promise<Uint8Array>;
+	ensureLocalDeviceIdentity: () => Promise<{ deviceId: string; [key: string]: unknown }>;
+	loadTiddler: (title: string, callback: (err: unknown, fields?: Record<string, string>) => void) => void;
+	dropDb: () => void | Promise<void>;
+	handleServiceWorkerPushClick: (event: Record<string, unknown>) => void;
+	buildSignedDeviceHeaders: (opts: {
+		method: string;
+		url: string;
+		op?: string;
+		bodyStr?: string;
+	}) => Promise<Record<string, string>>;
+	listTrashItems: () => Promise<unknown[]>;
+	vaultLock: {
+		showVeil: () => void;
+		hideVeil: (force?: boolean) => void;
+	};
+	getStorageStats: () => Promise<E2eTwStorageStats>;
+}
+
+export interface E2eTwGlobal {
+	wiki: E2eTwWiki;
+	Tiddler: new (...fields: Array<E2eTwTiddler | Record<string, unknown> | undefined>) => E2eTwTiddler;
+	Story: new (options: { wiki: E2eTwWiki }) => E2eTwStory;
+	rootWidget: {
+		dispatchEvent(event: { type: string; paramObject?: Record<string, unknown>; [key: string]: unknown }): unknown;
+		addEventListener(
+			type: string,
+			listener: (event: { paramObject?: unknown; [key: string]: unknown }) => unknown,
+		): void;
+	};
+	hooks: {
+		addHook(name: string, hook: (event: unknown) => unknown): void;
+	};
+	utils: {
+		formatDateString(date: Date, template: string): string;
+	};
+	syncer?: {
+		numTasksInProgress?: number;
+		isDirty?: () => boolean;
+	};
+	syncadaptor: E2eTwSyncAdaptor;
+}
+
+export interface E2eJsProbe {
+	version: string;
+	bootCount: number;
+}
+
 declare global {
-	interface Window {
-		$tw?: any;
-	}
+	var $tw: E2eTwGlobal | undefined;
+	var __e2ePageInstanceId: string | undefined;
+	var __e2eSwLog: unknown[] | undefined;
+	var __e2eJsProbe: E2eJsProbe | undefined;
+	var __e2eLibLoaded: boolean | undefined;
+	var __e2eBulkBooted: string[] | undefined;
+	var __TIDDLYPWA_PREBOOT_LOADED_TITLES__: string[] | undefined;
+	var __TIDDLYPWA_PREBOOT_REMOVED_BASE__: string[] | undefined;
+	var __TIDDLYPWA_SAFE_MODE__: boolean | undefined;
 }
 
 export interface WaitOptions {
@@ -74,8 +175,8 @@ export async function waitForWikiReady(
 	await page.waitForFunction(
 		() =>
 			Boolean(
-				window.$tw?.wiki &&
-					window.$tw?.syncadaptor?.isReady?.() &&
+				globalThis.$tw?.wiki &&
+					globalThis.$tw?.syncadaptor?.isReady?.() &&
 					!document.querySelector('.tiddlypwa-modal-wrapper') &&
 					document.querySelector('.tc-page-container'),
 			),
@@ -189,7 +290,7 @@ export async function waitForLocalWriteCommitted(
 	const timeout = options.timeout ?? 15_000;
 	if (options.flush) {
 		await page.evaluate(async () => {
-			const adaptor = window.$tw?.syncadaptor;
+			const adaptor = globalThis.$tw?.syncadaptor;
 			if (adaptor && typeof adaptor.flushLocalWrites === 'function') {
 				await adaptor.flushLocalWrites();
 			}
@@ -197,7 +298,7 @@ export async function waitForLocalWriteCommitted(
 	}
 	await page.waitForFunction(
 		() => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			const adaptor = tw?.syncadaptor;
 			if (!tw?.wiki || !adaptor?.isReady?.()) return false;
 			const syncer = tw.syncer;
@@ -226,7 +327,7 @@ export async function waitForSyncIdle(
 	const allowOffline = Boolean(options.allowOffline);
 	const handle = await page.waitForFunction(
 		(allowOff: boolean) => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			const adaptor = tw?.syncadaptor;
 			if (!tw?.wiki || !adaptor?.isReady?.()) return null;
 			if (adaptor.isSyncing) return null;
@@ -263,13 +364,13 @@ export async function reloadAndWait(
 	const timeout = options.timeout ?? 30_000;
 	const sentinel = `e2e-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 	await page.evaluate((id: string) => {
-		(window as unknown as Record<string, unknown>).__e2ePageInstanceId = id;
+		globalThis.__e2ePageInstanceId = id;
 	}, sentinel);
 
 	await triggerFn();
 
 	await page.waitForFunction(
-		(prevId: string) => (window as unknown as Record<string, unknown>).__e2ePageInstanceId !== prevId,
+		(prevId: string) => globalThis.__e2ePageInstanceId !== prevId,
 		sentinel,
 		{ timeout },
 	);
@@ -279,8 +380,8 @@ export async function reloadAndWait(
 			Boolean(
 				document.querySelector('#tiddlypwa-password') ||
 					document.querySelector('.tiddlypwa-preboot-recovery') ||
-					(window.$tw?.wiki &&
-						window.$tw?.syncadaptor?.isReady?.() &&
+					(globalThis.$tw?.wiki &&
+						globalThis.$tw?.syncadaptor?.isReady?.() &&
 						!document.querySelector('.tiddlypwa-modal-wrapper') &&
 						document.querySelector('.tc-page-container')),
 			),
@@ -312,7 +413,7 @@ export async function triggerSync(
 ): Promise<void> {
 	const eventType = options.full ? 'tiddlypwa-sync-all' : 'tiddlypwa-sync';
 	await page.evaluate((type: string) => {
-		window.$tw.rootWidget.dispatchEvent({ type });
+		globalThis.$tw!.rootWidget.dispatchEvent({ type });
 	}, eventType);
 	if (options.waitForIdle !== false) {
 		await waitForSyncIdle(page, options);
@@ -327,7 +428,7 @@ export async function getTiddler(
 	title: string,
 ): Promise<Record<string, unknown> | null> {
 	return await page.evaluate((t: string) => {
-		const tid = window.$tw?.wiki?.getTiddler(t);
+		const tid = globalThis.$tw?.wiki?.getTiddler(t);
 		if (!tid) return null;
 		return JSON.parse(JSON.stringify(tid.fields));
 	}, title);
@@ -340,8 +441,8 @@ export async function putTiddler(
 	page: Page,
 	fields: { title: string; text?: string; [key: string]: unknown },
 ): Promise<void> {
-	await page.evaluate((f: Record<string, unknown>) => {
-		const tw = window.$tw;
+	await page.evaluate((f: { title: string; [key: string]: unknown }) => {
+		const tw = globalThis.$tw!;
 		const existing = tw.wiki.getTiddler(f.title);
 		const creationFields = existing ? {} : tw.wiki.getCreationFields();
 		const modFields = tw.wiki.getModificationFields();
@@ -354,7 +455,7 @@ export async function putTiddler(
  */
 export async function deleteTiddler(page: Page, title: string): Promise<void> {
 	await page.evaluate((t: string) => {
-		window.$tw.wiki.deleteTiddler(t);
+		globalThis.$tw!.wiki.deleteTiddler(t);
 	}, title);
 }
 
@@ -363,7 +464,7 @@ export async function deleteTiddler(page: Page, title: string): Promise<void> {
  */
 export async function getSyncStatus(page: Page): Promise<SyncStatusSnapshot> {
 	return await page.evaluate(() => {
-		const wiki = window.$tw?.wiki;
+		const wiki = globalThis.$tw?.wiki;
 		return {
 			state: wiki?.getTiddlerText('$:/status/TiddlyPWASyncState') || '',
 			syncing: wiki?.getTiddlerText('$:/status/TiddlyPWASyncing') === 'yes',
@@ -402,8 +503,8 @@ export async function importTiddlersViaUi(
 ): Promise<void> {
 	// Clear any previous $:/Import tiddler so status transitions cleanly to 'pending' -> 'complete'
 	await page.evaluate(() => {
-		if (window.$tw?.wiki?.tiddlerExists('$:/Import')) {
-			window.$tw.wiki.deleteTiddler('$:/Import');
+		if (globalThis.$tw?.wiki?.tiddlerExists('$:/Import')) {
+			globalThis.$tw.wiki.deleteTiddler('$:/Import');
 		}
 	});
 	const jsonPayload = JSON.stringify(tiddlers);
@@ -435,7 +536,7 @@ export async function importTiddlersViaUi(
 
 	// Wait for $:/Import to finish parsing and enter 'pending' state before clicking Import
 	await page.waitForFunction(
-		() => window.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status === 'pending',
+		() => globalThis.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status === 'pending',
 		undefined,
 		{ timeout: 15_000 },
 	);
@@ -452,7 +553,7 @@ export async function importTiddlersViaUi(
 	// Wait for import confirmation ("The following tiddlers were imported")
 	await page.waitForFunction(
 		() => {
-			const status = window.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status;
+			const status = globalThis.$tw?.wiki?.getTiddler('$:/Import')?.fields?.status;
 			return status === 'complete';
 		},
 		undefined,

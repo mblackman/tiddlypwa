@@ -6,7 +6,6 @@ module-type: library
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -34,6 +33,7 @@ Formatted with `deno fmt`.
 	 * @property {string} [subtitle] - Cached wiki subtitle.
 	 * @property {'mobile' | 'desktop'} [layout] - Cached viewport layout hint.
 	 * @property {boolean} [hasBiometric] - Cached flag indicating biometric unlock availability.
+	 * @property {boolean} [allowLockedCapture] - Cached flag indicating whether locked scratchpad capture is enabled.
 	 */
 
 	/**
@@ -80,6 +80,7 @@ Formatted with `deno fmt`.
 		splashEl.setAttribute?.('data-tpwa-exiting', '1');
 		splashEl.setAttribute?.('aria-busy', 'false');
 
+		/** @type {(fn: () => void) => unknown} */
 		const scheduleFrame = typeof globalThis.requestAnimationFrame === 'function'
 			? globalThis.requestAnimationFrame
 			: (fn) => setTimeout(fn, 0);
@@ -96,6 +97,7 @@ Formatted with `deno fmt`.
 					splashEl.parentNode.removeChild(splashEl);
 				}
 			};
+			/** @param {TransitionEvent} evt */
 			const onTransitionEnd = (evt) => {
 				if (evt && evt.target !== splashEl) return;
 				if (evt && evt.propertyName && evt.propertyName !== 'opacity') return;
@@ -429,7 +431,7 @@ Formatted with `deno fmt`.
 			}
 			const req = indexedDB.open(getCaptureDbName(), CAPTURE_DB_VERSION);
 			req.onupgradeneeded = (evt) => {
-				const db = evt.target.result;
+				const db = /** @type {IDBOpenDBRequest} */ (evt.target).result;
 				if (!db.objectStoreNames.contains(CAPTURE_STORE_NAME)) {
 					db.createObjectStore(CAPTURE_STORE_NAME, { keyPath: 'id' });
 				}
@@ -476,13 +478,13 @@ Formatted with `deno fmt`.
 		const db = await openCaptureDbInline();
 		try {
 			const storeName = resolveCaptureStoreName(db);
-			await new Promise((resolve, reject) => {
+			await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
 				const tx = db.transaction(storeName, 'readwrite');
 				tx.objectStore(storeName).put(record);
 				tx.oncomplete = () => resolve();
 				tx.onerror = () => reject(tx.error || new Error('Failed to stage scratchpad note'));
 				tx.onabort = () => reject(tx.error || new Error('Capture staging transaction aborted'));
-			});
+			}));
 			return record;
 		} finally {
 			db.close();
@@ -537,7 +539,16 @@ Formatted with `deno fmt`.
 		modal = dm('div', { class: 'tc-modal tiddlypwa-modal' });
 		modalBody = dm('div', { class: 'tc-modal-body tiddlypwa-modal-body' });
 		bodyContent = dm('div', { class: 'tiddlypwa-modal-copy' });
+		/** @type {HTMLButtonElement | null} */
 		giveUpBtn = null;
+		modalShown = false;
+		formShown = false;
+		/** @type {ReturnType<typeof setTimeout> | undefined} */
+		modalTimeout = undefined;
+		/** @type {ReturnType<typeof setTimeout> | undefined} */
+		timeoutGiveUpBtn = undefined;
+		/** @type {boolean | undefined} */
+		trustDeviceVisible = undefined;
 
 		constructor() {
 			this.wrapper.appendChild(dm('div', { class: 'tc-modal-backdrop' }));
@@ -562,7 +573,7 @@ Formatted with `deno fmt`.
 					const splashEl = tmp.firstElementChild;
 					if (splashEl) {
 						document.body.insertBefore(splashEl, document.body.firstChild);
-						this.applySplashPersonalization(splashEl);
+						this.applySplashPersonalization(/** @type {HTMLElement} */ (splashEl));
 					}
 				}
 			} catch (_e) {
@@ -817,21 +828,32 @@ Formatted with `deno fmt`.
 				enterkeyhint: 'done',
 			},
 		});
+		/** @type {HTMLLabelElement | null} */
 		confirmLbl = null;
+		/** @type {HTMLInputElement | null} */
 		confirmInput = null;
+		/** @type {HTMLInputElement | null} */
 		saltInput = null;
+		/** @type {((value: string) => string | null | undefined) | null} */
 		saltValidator = null;
 		isFresh = false;
 		recoveryEnabled = false;
 		recoveryMode = false;
+		/** @type {HTMLLabelElement | null} */
 		recoveryLbl = null;
+		/** @type {HTMLInputElement | null} */
 		recoveryInput = null;
+		/** @type {HTMLButtonElement | null} */
 		recoveryToggleBtn = null;
 		trustDeviceDefault = true;
+		/** @type {HTMLInputElement | null} */
 		trustDeviceInput = null;
+		/** @type {HTMLLabelElement | null} */
 		trustDeviceLbl = null;
 		iosInstallNoticeShown = false;
+		/** @type {(() => void) | null} */
 		pairExistingCallback = null;
+		/** @type {HTMLButtonElement | null} */
 		pairExistingBtn = null;
 		submit = dm('button', { class: 'tiddlypwa-btn-primary', attributes: { type: 'submit' }, text: 'Log in' });
 		feedback = dm('div', {});
@@ -865,23 +887,37 @@ Formatted with `deno fmt`.
 			return wrap;
 		}
 
+		/** @type {HTMLDivElement | null} */
 		biometricBox = null;
 		scratchpadMode = false;
 		scratchpadMounted = false;
 		pendingQuickCapture = false;
 		scratchpadQueueCount = 0;
+		/** @type {HTMLDivElement | null} */
 		scratchpadTabs = null;
+		/** @type {HTMLButtonElement | null} */
 		scratchpadUnlockTabBtn = null;
+		/** @type {HTMLButtonElement | null} */
 		scratchpadCaptureTabBtn = null;
+		/** @type {HTMLSpanElement | null} */
 		scratchpadBadge = null;
+		/** @type {HTMLSpanElement | null} */
 		splashQuickNoteBadge = null;
+		/** @type {HTMLDivElement | null} */
 		scratchpadPanel = null;
+		/** @type {HTMLFormElement | null} */
 		scratchpadForm = null;
+		/** @type {HTMLInputElement | null} */
 		scratchpadTitleInput = null;
+		/** @type {HTMLTextAreaElement | null} */
 		scratchpadTextInput = null;
+		/** @type {HTMLInputElement | null} */
 		scratchpadTagsInput = null;
+		/** @type {HTMLButtonElement | null} */
 		scratchpadSaveBtn = null;
+		/** @type {HTMLDivElement | null} */
 		scratchpadStatus = null;
+		/** @type {HTMLButtonElement | null} */
 		scratchpadBackBtn = null;
 
 		/**
@@ -1081,7 +1117,7 @@ Formatted with `deno fmt`.
 				}],
 			});
 
-			this.scratchpadForm.onsubmit = (evt) => {
+			this.scratchpadForm.onsubmit = (/** @type {SubmitEvent} */ evt) => {
 				evt.preventDefault?.();
 				this.submitScratchpadNote();
 			};
@@ -1139,7 +1175,8 @@ Formatted with `deno fmt`.
 			} catch (err) {
 				if (this.scratchpadStatus) {
 					this.scratchpadStatus.className = 'tiddlypwa-scratchpad-status is-error';
-					this.scratchpadStatus.textContent = `Could not save note: ${err?.message || 'storage unavailable'}`;
+					const errMsg = err instanceof Error && err.message ? err.message : 'storage unavailable';
+					this.scratchpadStatus.textContent = `Could not save note: ${errMsg}`;
 				}
 				return false;
 			} finally {
@@ -1667,7 +1704,9 @@ Formatted with `deno fmt`.
 		 * @returns {void}
 		 */
 		setInputsEnabled(enabled) {
-			for (const el of this.form.querySelectorAll('input,button')) el.disabled = !enabled;
+			for (const el of this.form.querySelectorAll('input,button')) {
+				/** @type {HTMLInputElement | HTMLButtonElement} */ (el).disabled = !enabled;
+			}
 		}
 
 		/**

@@ -35,10 +35,7 @@ function injectMarkerTiddlerIntoAppHtml(html: string, title: string, text: strin
 }
 
 test.describe('Service Worker Caching & Offline Lifecycle', () => {
-	test('cold boot activates SW, caches app shell, and serves warm reload cleanly @smoke', async ({
-		browser,
-		diagnostics,
-	}) => {
+	test('cold boot activates SW, caches app shell, and serves warm reload cleanly @smoke', async ({ browser, diagnostics }) => {
 		const server = await startTestServer({ enableFaultProxy: true });
 		const session = await openWikiSession(browser, { diagnostics });
 		try {
@@ -70,7 +67,7 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
 			const updateAvailable = await session.page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable', '')
+				globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAUpdateAvailable', '')
 			);
 			expect(updateAvailable).not.toBe('yes');
 		} finally {
@@ -79,10 +76,7 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 		}
 	});
 
-	test('reloads interactively offline, persists offline edits, and converges on reconnect', async ({
-		browser,
-		diagnostics,
-	}) => {
+	test('reloads interactively offline, persists offline edits, and converges on reconnect', async ({ browser, diagnostics }) => {
 		const server = await startTestServer({ enableFaultProxy: true });
 		const deviceA = await openWikiSession(browser, { diagnostics });
 		const deviceB = await openWikiSession(browser, { diagnostics });
@@ -141,10 +135,7 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 		}
 	});
 
-	test('applies real HTTP SW script + shell update without losing unsynced offline edits', async ({
-		browser,
-		diagnostics,
-	}) => {
+	test('applies real HTTP SW script + shell update without losing unsynced offline edits', async ({ browser, diagnostics }) => {
 		const server = await startTestServer({
 			enableFaultProxy: true,
 		});
@@ -166,8 +157,7 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 
 			// 2. Deploy a real updated app.html over HTTP (zero context.route()) and trigger SW revalidation
 			await server.deployCustomAppUpdate(session.page, wiki, {
-				appHtmlTransform: (html) =>
-					injectMarkerTiddlerIntoAppHtml(html, '$:/temp/e2e/shell-version', 'v2'),
+				appHtmlTransform: (html) => injectMarkerTiddlerIntoAppHtml(html, '$:/temp/e2e/shell-version', 'v2'),
 			});
 			await session.page.evaluate((appUrl: string) => {
 				navigator.serviceWorker.controller?.postMessage({ op: 'update', url: appUrl });
@@ -198,9 +188,7 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			);
 
 			expect(
-				await session.page.evaluate(() =>
-					window.$tw.wiki.getTiddlerText('$:/temp/e2e/shell-version', '')
-				),
+				await session.page.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/temp/e2e/shell-version', '')),
 			).toBe('v2');
 			expect((await getTiddler(session.page, 'SurvivesSwShellUpdate'))?.text).toBe(
 				'Authored offline right before applying new SW + shell version.',

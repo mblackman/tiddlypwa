@@ -8,7 +8,6 @@ Storage telemetry and quota management widget for TiddlyPWA.
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -366,586 +365,595 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Storage telemetry and quota management widget (`<$tiddlypwa-storage-stats/>`).
-	 * @constructor
-	 * @param {object} parseTreeNode - Widget parse tree node.
-	 * @param {object} options - Widget initialization options.
 	 */
-	function StorageStatsWidget(parseTreeNode, options) {
-		this.initialise(parseTreeNode, options);
-		/** @type {HTMLElement | null} */
-		this.rootEl = null;
-		/** @type {number} */
-		this.loadGeneration = 0;
-		/** @type {string} */
-		this.feedbackMessage = '';
-		/** @type {'info' | 'success' | 'warning'} */
-		this.feedbackKind = 'info';
-		/** @type {boolean} */
-		this.isLoading = false;
-		/** @type {boolean} */
-		this.confirmEmptyTrash = false;
-	}
-
-	StorageStatsWidget.prototype = new Widget();
-
-	/**
-	 * Computes widget attributes.
-	 */
-	StorageStatsWidget.prototype.execute = function () {
-		// No required attributes; reads live storage stats and wiki config tiddlers.
-	};
-
-	/**
-	 * Navigates to a tiddler in the story river.
-	 * @param {string} targetTitle - Tiddler title to open.
-	 * @param {Event} event - Triggering DOM event.
-	 */
-	StorageStatsWidget.prototype.navigateToTiddler = function (targetTitle, event) {
-		if (!targetTitle) return;
-		event.preventDefault();
-		this.dispatchEvent({
-			type: 'tm-navigate',
-			navigateTo: targetTitle,
-			navigateFromTitle: this.getVariable('storyTiddler'),
-			navigateFromNode: this,
-			event,
-		});
-	};
-
-	/**
-	 * Queries storage stats from `$tw.syncadaptor.getStorageStats()` with local fallback.
-	 * @returns {Promise<StorageStatsSnapshot>}
-	 */
-	StorageStatsWidget.prototype.fetchStorageStats = async function () {
-		const adaptor = getSyncAdaptor();
-		/** @type {StorageStatsSnapshot | null} */
-		let stats = null;
-		if (adaptor && typeof adaptor.getStorageStats === 'function') {
-			try {
-				const raw = await adaptor.getStorageStats();
-				if (raw && typeof raw === 'object') {
-					stats = raw;
-				}
-			} catch (_err) {
-				// Fall through to local fallback computation.
-			}
-		}
-		if (!stats) {
-			stats = await computeFallbackStats(this.wiki);
-		}
-		const hasTrash = Boolean(stats.categories && stats.categories.trash) || Boolean(stats.trash);
-		if (!hasTrash && adaptor && typeof adaptor.listTrashItems === 'function') {
-			try {
-				const trashItems = await adaptor.listTrashItems();
-				if (Array.isArray(trashItems)) {
-					const bytes = trashItems.reduce(
-						(sum, item) =>
-							sum + (typeof item.byteSize === 'number' && Number.isFinite(item.byteSize) ? item.byteSize : 0),
-						0,
-					);
-					stats = {
-						...stats,
-						categories: {
-							...stats.categories,
-							trash: { count: trashItems.length, bytes },
-						},
-					};
-				}
-			} catch (_err) {
-				// Ignore trash listing errors in storage telemetry.
-			}
-		}
-		return stats;
-	};
-
-	/**
-	 * Permanently empties all soft-deleted items from Trash to reclaim storage quota.
-	 */
-	StorageStatsWidget.prototype.handleEmptyTrash = async function () {
-		const adaptor = getSyncAdaptor();
-		this.confirmEmptyTrash = false;
-		if (adaptor && typeof adaptor.purgeTrashItems === 'function') {
-			try {
-				const result = await adaptor.purgeTrashItems();
-				const purged = result && typeof result.purgedCount === 'number' ? result.purgedCount : 0;
-				const freed = result && typeof result.freedBytes === 'number' ? result.freedBytes : 0;
-				this.feedbackKind = 'success';
-				this.feedbackMessage = purged > 0
-					? `Emptied Trash: permanently deleted ${purged} item${purged === 1 ? '' : 's'}${
-						freed > 0 ? ` (${formatBytes(freed)} freed)` : ''
-					}.`
-					: 'Trash is already empty.';
-			} catch (_err) {
-				this.feedbackKind = 'warning';
-				this.feedbackMessage = 'Could not empty Trash.';
-			}
-		} else {
-			this.dispatchEvent({ type: 'tiddlypwa-empty-trash' });
+	class StorageStatsWidget extends Widget {
+		/**
+		 * @param {object} parseTreeNode - Widget parse tree node.
+		 * @param {object} options - Widget initialization options.
+		 */
+		constructor(parseTreeNode, options) {
+			super(parseTreeNode, options);
+			/** @type {HTMLElement | null} */
+			this.rootEl = null;
+			/** @type {number} */
+			this.loadGeneration = 0;
+			/** @type {string} */
+			this.feedbackMessage = '';
+			/** @type {'info' | 'success' | 'warning'} */
 			this.feedbackKind = 'info';
-			this.feedbackMessage = 'Requested Trash cleanup.';
+			/** @type {boolean} */
+			this.isLoading = false;
+			/** @type {boolean} */
+			this.confirmEmptyTrash = false;
 		}
-		await this.loadAndRenderStats();
-	};
 
-	/**
-	 * Clears the in-memory blob cache without deleting IndexedDB or synced data.
-	 */
-	StorageStatsWidget.prototype.handlePurgeBlobCache = async function () {
-		const adaptor = getSyncAdaptor();
-		if (adaptor && typeof adaptor.purgeBlobCache === 'function') {
-			try {
-				const result = await adaptor.purgeBlobCache();
-				const cleared = result && typeof result.clearedEntries === 'number' ? result.clearedEntries : 0;
-				const freed = result && typeof result.freedBytes === 'number' ? result.freedBytes : 0;
-				this.feedbackKind = 'success';
-				this.feedbackMessage = cleared > 0
-					? `Cleared ${cleared} cached blob(s) (${formatBytes(freed)} freed). Local and synced wiki data is untouched.`
-					: 'In-memory blob cache cleared. Local and synced wiki data is untouched.';
-			} catch (_err) {
-				this.feedbackKind = 'warning';
-				this.feedbackMessage = 'Could not clear the in-memory blob cache.';
+		/**
+		 * Computes widget attributes.
+		 */
+		execute() {
+			// No required attributes; reads live storage stats and wiki config tiddlers.
+		}
+
+		/**
+		 * Navigates to a tiddler in the story river.
+		 * @param {string} targetTitle - Tiddler title to open.
+		 * @param {Event} event - Triggering DOM event.
+		 */
+		navigateToTiddler(targetTitle, event) {
+			if (!targetTitle) return;
+			event.preventDefault();
+			this.dispatchEvent({
+				type: 'tm-navigate',
+				navigateTo: targetTitle,
+				navigateFromTitle: this.getVariable('storyTiddler'),
+				navigateFromNode: this,
+				event,
+			});
+		}
+
+		/**
+		 * Queries storage stats from `$tw.syncadaptor.getStorageStats()` with local fallback.
+		 * @returns {Promise<StorageStatsSnapshot>}
+		 */
+		async fetchStorageStats() {
+			const adaptor = getSyncAdaptor();
+			/** @type {StorageStatsSnapshot | null} */
+			let stats = null;
+			if (adaptor && typeof adaptor.getStorageStats === 'function') {
+				try {
+					const raw = await adaptor.getStorageStats();
+					if (raw && typeof raw === 'object') {
+						stats = raw;
+					}
+				} catch (_err) {
+					// Fall through to local fallback computation.
+				}
 			}
-		} else {
-			this.dispatchEvent({ type: 'tiddlypwa-purge-blob-cache' });
-			this.feedbackKind = 'success';
-			this.feedbackMessage = 'In-memory blob cache cleared. Local and synced wiki data is untouched.';
+			if (!stats) {
+				stats = await computeFallbackStats(this.wiki);
+			}
+			const hasTrash = Boolean(stats.categories && stats.categories.trash) || Boolean(stats.trash);
+			if (!hasTrash && adaptor && typeof adaptor.listTrashItems === 'function') {
+				try {
+					const trashItems = await adaptor.listTrashItems();
+					if (Array.isArray(trashItems)) {
+						const bytes = trashItems.reduce(
+							(sum, item) =>
+								sum + (typeof item.byteSize === 'number' && Number.isFinite(item.byteSize) ? item.byteSize : 0),
+							0,
+						);
+						stats = {
+							...stats,
+							categories: {
+								...stats.categories,
+								trash: { count: trashItems.length, bytes },
+							},
+						};
+					}
+				} catch (_err) {
+					// Ignore trash listing errors in storage telemetry.
+				}
+			}
+			return stats;
 		}
-		await this.loadAndRenderStats();
-	};
 
-	/**
-	 * Loads live stats asynchronously and renders them into `this.rootEl`.
-	 */
-	StorageStatsWidget.prototype.loadAndRenderStats = async function () {
-		const gen = ++this.loadGeneration;
-		this.isLoading = true;
-		const stats = await this.fetchStorageStats();
-		if (gen !== this.loadGeneration || !this.rootEl) {
-			return;
+		/**
+		 * Permanently empties all soft-deleted items from Trash to reclaim storage quota.
+		 */
+		async handleEmptyTrash() {
+			const adaptor = getSyncAdaptor();
+			this.confirmEmptyTrash = false;
+			if (adaptor && typeof adaptor.purgeTrashItems === 'function') {
+				try {
+					const result = await adaptor.purgeTrashItems();
+					const purged = result && typeof result.purgedCount === 'number' ? result.purgedCount : 0;
+					const freed = result && typeof result.freedBytes === 'number' ? result.freedBytes : 0;
+					this.feedbackKind = 'success';
+					this.feedbackMessage = purged > 0
+						? `Emptied Trash: permanently deleted ${purged} item${purged === 1 ? '' : 's'}${
+							freed > 0 ? ` (${formatBytes(freed)} freed)` : ''
+						}.`
+						: 'Trash is already empty.';
+				} catch (_err) {
+					this.feedbackKind = 'warning';
+					this.feedbackMessage = 'Could not empty Trash.';
+				}
+			} else {
+				this.dispatchEvent({ type: 'tiddlypwa-empty-trash' });
+				this.feedbackKind = 'info';
+				this.feedbackMessage = 'Requested Trash cleanup.';
+			}
+			await this.loadAndRenderStats();
 		}
-		this.isLoading = false;
-		this.renderStatsContent(stats);
-	};
 
-	/**
-	 * Renders the full storage telemetry UI into `this.rootEl`.
-	 * @param {StorageStatsSnapshot} stats - Live storage statistics snapshot.
-	 */
-	StorageStatsWidget.prototype.renderStatsContent = function (stats) {
-		const root = this.rootEl;
-		if (!root) return;
-		const doc = this.document;
-		root.textContent = '';
+		/**
+		 * Clears the in-memory blob cache without deleting IndexedDB or synced data.
+		 */
+		async handlePurgeBlobCache() {
+			const adaptor = getSyncAdaptor();
+			if (adaptor && typeof adaptor.purgeBlobCache === 'function') {
+				try {
+					const result = await adaptor.purgeBlobCache();
+					const cleared = result && typeof result.clearedEntries === 'number' ? result.clearedEntries : 0;
+					const freed = result && typeof result.freedBytes === 'number' ? result.freedBytes : 0;
+					this.feedbackKind = 'success';
+					this.feedbackMessage = cleared > 0
+						? `Cleared ${cleared} cached blob(s) (${
+							formatBytes(freed)
+						} freed). Local and synced wiki data is untouched.`
+						: 'In-memory blob cache cleared. Local and synced wiki data is untouched.';
+				} catch (_err) {
+					this.feedbackKind = 'warning';
+					this.feedbackMessage = 'Could not clear the in-memory blob cache.';
+				}
+			} else {
+				this.dispatchEvent({ type: 'tiddlypwa-purge-blob-cache' });
+				this.feedbackKind = 'success';
+				this.feedbackMessage = 'In-memory blob cache cleared. Local and synced wiki data is untouched.';
+			}
+			await this.loadAndRenderStats();
+		}
 
-		const quota = stats.quota || {
-			usage: null,
-			quota: null,
-			percent: null,
-			persisted: 'unavail',
-			overWarningThreshold: false,
-		};
-		const categories = stats.categories || {
-			text: { count: 0, bytes: 0 },
-			binary: { count: 0, bytes: 0, lazyCount: 0, hydratedCount: 0 },
-		};
-		const { trashCount: statusTrashCount, retentionDays } = readTrashConfig(this.wiki);
-		const trash = categories.trash || stats.trash || { count: statusTrashCount, bytes: 0 };
-		const blobCache = stats.blobCache || {
-			entries: 0,
-			totalBytes: 0,
-			maxBytes: DEFAULT_CACHE_MAX_BYTES,
-			hits: 0,
-			misses: 0,
-		};
-		const largestTiddlers = Array.isArray(stats.largestTiddlers)
-			? stats.largestTiddlers.slice(0, TOP_TIDDLER_LIMIT)
-			: [];
-		const wikiLazyCfg = readLazyConfig(this.wiki);
-		const lazyEnabled = stats.lazyConfig && typeof stats.lazyConfig.enabled === 'boolean'
-			? stats.lazyConfig.enabled
-			: wikiLazyCfg.enabled;
-		const lazyThresholdKB = stats.lazyConfig && typeof stats.lazyConfig.thresholdBytes === 'number' &&
-				stats.lazyConfig.thresholdBytes > 0
-			? Math.max(1, Math.round(stats.lazyConfig.thresholdBytes / 1024))
-			: wikiLazyCfg.thresholdKB;
+		/**
+		 * Loads live stats asynchronously and renders them into `this.rootEl`.
+		 */
+		async loadAndRenderStats() {
+			const gen = ++this.loadGeneration;
+			this.isLoading = true;
+			const stats = await this.fetchStorageStats();
+			if (gen !== this.loadGeneration || !this.rootEl) {
+				return;
+			}
+			this.isLoading = false;
+			this.renderStatsContent(stats);
+		}
 
-		// Header row with Refresh button
-		const header = createEl(doc, 'div', 'tiddlypwa-storage-header');
-		header.appendChild(createEl(doc, 'h3', 'tiddlypwa-storage-heading', 'Storage Usage & Telemetry'));
+		/**
+		 * Renders the full storage telemetry UI into `this.rootEl`.
+		 * @param {StorageStatsSnapshot} stats - Live storage statistics snapshot.
+		 */
+		renderStatsContent(stats) {
+			const root = this.rootEl;
+			if (!root) return;
+			const doc = this.document;
+			root.textContent = '';
 
-		const refreshBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-storage-refresh-btn', 'Refresh Stats');
-		refreshBtn.setAttribute('type', 'button');
-		refreshBtn.setAttribute('data-testid', 'storage-refresh-btn');
-		refreshBtn.addEventListener('click', () => {
-			this.dispatchEvent({ type: 'tiddlypwa-refresh-storage-stats' });
-			this.loadAndRenderStats();
-		});
-		header.appendChild(refreshBtn);
-		root.appendChild(header);
+			const quota = stats.quota || {
+				usage: null,
+				quota: null,
+				percent: null,
+				persisted: 'unavail',
+				overWarningThreshold: false,
+			};
+			const categories = stats.categories || {
+				text: { count: 0, bytes: 0 },
+				binary: { count: 0, bytes: 0, lazyCount: 0, hydratedCount: 0 },
+			};
+			const { trashCount: statusTrashCount, retentionDays } = readTrashConfig(this.wiki);
+			const trash = categories.trash || stats.trash || { count: statusTrashCount, bytes: 0 };
+			const blobCache = stats.blobCache || {
+				entries: 0,
+				totalBytes: 0,
+				maxBytes: DEFAULT_CACHE_MAX_BYTES,
+				hits: 0,
+				misses: 0,
+			};
+			const largestTiddlers = Array.isArray(stats.largestTiddlers)
+				? stats.largestTiddlers.slice(0, TOP_TIDDLER_LIMIT)
+				: [];
+			const wikiLazyCfg = readLazyConfig(this.wiki);
+			const lazyEnabled = stats.lazyConfig && typeof stats.lazyConfig.enabled === 'boolean'
+				? stats.lazyConfig.enabled
+				: wikiLazyCfg.enabled;
+			const lazyThresholdKB = stats.lazyConfig && typeof stats.lazyConfig.thresholdBytes === 'number' &&
+					stats.lazyConfig.thresholdBytes > 0
+				? Math.max(1, Math.round(stats.lazyConfig.thresholdBytes / 1024))
+				: wikiLazyCfg.thresholdKB;
 
-		// Quota warning banner (> 80%)
-		const percentVal = typeof quota.percent === 'number' && Number.isFinite(quota.percent)
-			? quota.percent
-			: (typeof quota.usage === 'number' && typeof quota.quota === 'number' && quota.quota > 0
-				? (quota.usage / quota.quota) * 100
-				: null);
-		const isOverWarning = Boolean(quota.overWarningThreshold) ||
-			(percentVal !== null && percentVal > QUOTA_WARNING_PERCENT);
+			// Header row with Refresh button
+			const header = createEl(doc, 'div', 'tiddlypwa-storage-header');
+			header.appendChild(createEl(doc, 'h3', 'tiddlypwa-storage-heading', 'Storage Usage & Telemetry'));
 
-		if (isOverWarning) {
-			const warn = createEl(doc, 'div', 'tiddlypwa-callout-warning tiddlypwa-storage-warning');
-			warn.setAttribute('data-testid', 'storage-quota-warning');
-			warn.setAttribute('role', 'alert');
-			warn.appendChild(
+			const refreshBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-storage-refresh-btn', 'Refresh Stats');
+			refreshBtn.setAttribute('type', 'button');
+			refreshBtn.setAttribute('data-testid', 'storage-refresh-btn');
+			refreshBtn.addEventListener('click', () => {
+				this.dispatchEvent({ type: 'tiddlypwa-refresh-storage-stats' });
+				this.loadAndRenderStats();
+			});
+			header.appendChild(refreshBtn);
+			root.appendChild(header);
+
+			// Quota warning banner (> 80%)
+			const percentVal = typeof quota.percent === 'number' && Number.isFinite(quota.percent)
+				? quota.percent
+				: (typeof quota.usage === 'number' && typeof quota.quota === 'number' && quota.quota > 0
+					? (quota.usage / quota.quota) * 100
+					: null);
+			const isOverWarning = Boolean(quota.overWarningThreshold) ||
+				(percentVal !== null && percentVal > QUOTA_WARNING_PERCENT);
+
+			if (isOverWarning) {
+				const warn = createEl(doc, 'div', 'tiddlypwa-callout-warning tiddlypwa-storage-warning');
+				warn.setAttribute('data-testid', 'storage-quota-warning');
+				warn.setAttribute('role', 'alert');
+				warn.appendChild(
+					createEl(
+						doc,
+						'span',
+						'',
+						'Storage quota warning: browser storage usage exceeds 80% of available quota. Clear the in-memory blob cache, empty Trash, or archive large attachments to avoid write failures.',
+					),
+				);
+				if (trash.count > 0 || trash.bytes > 0) {
+					const warnActions = createEl(doc, 'div', 'tiddlypwa-storage-warning-actions');
+					if (this.confirmEmptyTrash) {
+						const confirmBtn = createEl(doc, 'button', 'tiddlypwa-btn-danger', 'Confirm Empty Trash');
+						confirmBtn.setAttribute('type', 'button');
+						confirmBtn.setAttribute('data-testid', 'storage-warning-empty-trash-confirm-btn');
+						confirmBtn.addEventListener('click', () => {
+							this.handleEmptyTrash();
+						});
+						warnActions.appendChild(confirmBtn);
+
+						const cancelBtn = createEl(doc, 'button', 'tiddlypwa-btn-secondary', 'Cancel');
+						cancelBtn.setAttribute('type', 'button');
+						cancelBtn.addEventListener('click', () => {
+							this.confirmEmptyTrash = false;
+							this.renderStatsContent(stats);
+						});
+						warnActions.appendChild(cancelBtn);
+					} else {
+						const emptyTrashBtn = createEl(
+							doc,
+							'button',
+							'tiddlypwa-btn-danger tiddlypwa-storage-empty-trash-btn',
+							`Empty Trash (${formatBytes(trash.bytes)})`,
+						);
+						emptyTrashBtn.setAttribute('type', 'button');
+						emptyTrashBtn.setAttribute('data-testid', 'storage-warning-empty-trash-btn');
+						emptyTrashBtn.addEventListener('click', () => {
+							this.confirmEmptyTrash = true;
+							this.renderStatsContent(stats);
+						});
+						warnActions.appendChild(emptyTrashBtn);
+					}
+					warn.appendChild(warnActions);
+				}
+				root.appendChild(warn);
+			}
+
+			// Quota progress card
+			const quotaCard = createEl(doc, 'div', 'tiddlypwa-storage-quota-card');
+			const quotaTop = createEl(doc, 'div', 'tiddlypwa-storage-quota-top');
+
+			const quotaText = (typeof quota.usage === 'number' && typeof quota.quota === 'number' && quota.quota > 0)
+				? `${formatBytes(quota.usage)} of ${formatBytes(quota.quota)} (${(percentVal ?? 0).toFixed(1)}%)`
+				: 'Storage quota estimate unavailable in this browser';
+			quotaTop.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-quota-summary', quotaText));
+
+			const persistedState = quota.persisted === 'yes' || quota.persisted === 'no' ? quota.persisted : 'unavail';
+			const persistedLabel = persistedState === 'yes'
+				? 'Persisted: yes'
+				: persistedState === 'no'
+				? 'Persisted: no'
+				: 'Persisted: unavail';
+			const persistedBadge = createEl(
+				doc,
+				'span',
+				`tiddlypwa-storage-badge tiddlypwa-storage-badge-${persistedState}`,
+				persistedLabel,
+			);
+			persistedBadge.setAttribute('data-testid', 'storage-persisted-badge');
+			persistedBadge.setAttribute('data-persisted', persistedState);
+			quotaTop.appendChild(persistedBadge);
+			quotaCard.appendChild(quotaTop);
+
+			const clampedPct = percentVal !== null ? Math.min(100, Math.max(0, percentVal)) : 0;
+			const track = createEl(doc, 'div', 'tiddlypwa-storage-progress-track');
+			track.setAttribute('role', 'progressbar');
+			track.setAttribute('aria-label', 'Browser storage quota utilization');
+			track.setAttribute('aria-valuemin', '0');
+			track.setAttribute('aria-valuemax', '100');
+			track.setAttribute('aria-valuenow', String(Math.round(clampedPct)));
+
+			const fillClass = isOverWarning
+				? 'tiddlypwa-storage-progress-fill is-warning'
+				: 'tiddlypwa-storage-progress-fill';
+			const fill = createEl(doc, 'div', fillClass);
+			fill.style.width = `${clampedPct.toFixed(1)}%`;
+			track.appendChild(fill);
+			quotaCard.appendChild(track);
+			root.appendChild(quotaCard);
+
+			// Per-category breakdown cards
+			const grid = createEl(doc, 'div', 'tiddlypwa-storage-grid');
+
+			// 1. Text tiddlers card
+			const textCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
+			textCard.setAttribute('data-testid', 'storage-category-text');
+			textCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Text Tiddlers'));
+			textCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(categories.text.bytes)));
+			textCard.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-storage-card-meta',
+					`${categories.text.count} tiddler${categories.text.count === 1 ? '' : 's'} (eagerly indexed)`,
+				),
+			);
+			grid.appendChild(textCard);
+
+			// 2. Binary blobs card
+			const binaryCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
+			binaryCard.setAttribute('data-testid', 'storage-category-binary');
+			binaryCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Binary Blobs'));
+			binaryCard.appendChild(
+				createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(categories.binary.bytes)),
+			);
+			binaryCard.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-storage-card-meta',
+					`${categories.binary.count} total (${categories.binary.lazyCount} lazy, ${categories.binary.hydratedCount} hydrated)`,
+				),
+			);
+			grid.appendChild(binaryCard);
+
+			// 3. In-memory LRU blob cache card
+			const cacheCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
+			cacheCard.setAttribute('data-testid', 'storage-lru-cache');
+			cacheCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'In-Memory Blob Cache'));
+			cacheCard.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-storage-card-value',
+					`${formatBytes(blobCache.totalBytes)} / ${formatBytes(blobCache.maxBytes)}`,
+				),
+			);
+			const totalLookups = (blobCache.hits || 0) + (blobCache.misses || 0);
+			const hitRateText = totalLookups > 0
+				? `${Math.round(((blobCache.hits || 0) / totalLookups) * 100)}% hit rate`
+				: '0% hit rate';
+			cacheCard.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-storage-card-meta',
+					`${blobCache.entries} entries | ${blobCache.hits} hits / ${blobCache.misses} misses (${hitRateText})`,
+				),
+			);
+			grid.appendChild(cacheCard);
+
+			// 4. Trash (soft-deleted recycle bin) card
+			const trashCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
+			trashCard.setAttribute('data-testid', 'storage-category-trash');
+			trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Trash (Recycle Bin)'));
+			trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(trash.bytes)));
+			const retentionNote = retentionDays > 0 ? `${retentionDays}d retention` : 'retention disabled';
+			trashCard.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-storage-card-meta',
+					`${trash.count} deleted tiddler${trash.count === 1 ? '' : 's'} (${retentionNote})`,
+				),
+			);
+			grid.appendChild(trashCard);
+
+			root.appendChild(grid);
+
+			// Controls section
+			const controls = createEl(doc, 'div', 'tiddlypwa-storage-controls');
+			controls.appendChild(
+				createEl(doc, 'h4', 'tiddlypwa-storage-subheading', 'Lazy Binary Hydration & Cache Controls'),
+			);
+
+			const toggleRow = createEl(doc, 'label', 'tiddlypwa-storage-control-row');
+			const toggleInput = doc.createElement('input');
+			toggleInput.type = 'checkbox';
+			toggleInput.className = 'tiddlypwa-storage-checkbox';
+			toggleInput.checked = lazyEnabled;
+			toggleInput.setAttribute('data-testid', 'storage-lazy-toggle');
+			toggleInput.addEventListener('change', () => {
+				this.wiki.addTiddler({
+					title: LAZY_ENABLED_TITLE,
+					text: toggleInput.checked ? 'yes' : 'no',
+				});
+				this.loadAndRenderStats();
+			});
+			toggleRow.appendChild(toggleInput);
+			toggleRow.appendChild(
 				createEl(
 					doc,
 					'span',
-					'',
-					'Storage quota warning: browser storage usage exceeds 80% of available quota. Clear the in-memory blob cache, empty Trash, or archive large attachments to avoid write failures.',
+					'tiddlypwa-storage-control-label',
+					'Enable lazy binary blob hydration (keeps large attachments on disk until opened)',
 				),
 			);
-			if (trash.count > 0 || trash.bytes > 0) {
-				const warnActions = createEl(doc, 'div', 'tiddlypwa-storage-warning-actions');
-				if (this.confirmEmptyTrash) {
-					const confirmBtn = createEl(doc, 'button', 'tiddlypwa-btn-danger', 'Confirm Empty Trash');
-					confirmBtn.setAttribute('type', 'button');
-					confirmBtn.setAttribute('data-testid', 'storage-warning-empty-trash-confirm-btn');
-					confirmBtn.addEventListener('click', () => {
-						this.handleEmptyTrash();
-					});
-					warnActions.appendChild(confirmBtn);
+			controls.appendChild(toggleRow);
 
-					const cancelBtn = createEl(doc, 'button', 'tiddlypwa-btn-secondary', 'Cancel');
-					cancelBtn.setAttribute('type', 'button');
-					cancelBtn.addEventListener('click', () => {
-						this.confirmEmptyTrash = false;
-						this.renderStatsContent(stats);
-					});
-					warnActions.appendChild(cancelBtn);
-				} else {
-					const emptyTrashBtn = createEl(
-						doc,
-						'button',
-						'tiddlypwa-btn-danger tiddlypwa-storage-empty-trash-btn',
-						`Empty Trash (${formatBytes(trash.bytes)})`,
-					);
-					emptyTrashBtn.setAttribute('type', 'button');
-					emptyTrashBtn.setAttribute('data-testid', 'storage-warning-empty-trash-btn');
-					emptyTrashBtn.addEventListener('click', () => {
-						this.confirmEmptyTrash = true;
-						this.renderStatsContent(stats);
-					});
-					warnActions.appendChild(emptyTrashBtn);
-				}
-				warn.appendChild(warnActions);
-			}
-			root.appendChild(warn);
-		}
-
-		// Quota progress card
-		const quotaCard = createEl(doc, 'div', 'tiddlypwa-storage-quota-card');
-		const quotaTop = createEl(doc, 'div', 'tiddlypwa-storage-quota-top');
-
-		const quotaText = (typeof quota.usage === 'number' && typeof quota.quota === 'number' && quota.quota > 0)
-			? `${formatBytes(quota.usage)} of ${formatBytes(quota.quota)} (${(percentVal ?? 0).toFixed(1)}%)`
-			: 'Storage quota estimate unavailable in this browser';
-		quotaTop.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-quota-summary', quotaText));
-
-		const persistedState = quota.persisted === 'yes' || quota.persisted === 'no' ? quota.persisted : 'unavail';
-		const persistedLabel = persistedState === 'yes'
-			? 'Persisted: yes'
-			: persistedState === 'no'
-			? 'Persisted: no'
-			: 'Persisted: unavail';
-		const persistedBadge = createEl(
-			doc,
-			'span',
-			`tiddlypwa-storage-badge tiddlypwa-storage-badge-${persistedState}`,
-			persistedLabel,
-		);
-		persistedBadge.setAttribute('data-testid', 'storage-persisted-badge');
-		persistedBadge.setAttribute('data-persisted', persistedState);
-		quotaTop.appendChild(persistedBadge);
-		quotaCard.appendChild(quotaTop);
-
-		const clampedPct = percentVal !== null ? Math.min(100, Math.max(0, percentVal)) : 0;
-		const track = createEl(doc, 'div', 'tiddlypwa-storage-progress-track');
-		track.setAttribute('role', 'progressbar');
-		track.setAttribute('aria-label', 'Browser storage quota utilization');
-		track.setAttribute('aria-valuemin', '0');
-		track.setAttribute('aria-valuemax', '100');
-		track.setAttribute('aria-valuenow', String(Math.round(clampedPct)));
-
-		const fillClass = isOverWarning ? 'tiddlypwa-storage-progress-fill is-warning' : 'tiddlypwa-storage-progress-fill';
-		const fill = createEl(doc, 'div', fillClass);
-		fill.style.width = `${clampedPct.toFixed(1)}%`;
-		track.appendChild(fill);
-		quotaCard.appendChild(track);
-		root.appendChild(quotaCard);
-
-		// Per-category breakdown cards
-		const grid = createEl(doc, 'div', 'tiddlypwa-storage-grid');
-
-		// 1. Text tiddlers card
-		const textCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
-		textCard.setAttribute('data-testid', 'storage-category-text');
-		textCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Text Tiddlers'));
-		textCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(categories.text.bytes)));
-		textCard.appendChild(
-			createEl(
-				doc,
-				'div',
-				'tiddlypwa-storage-card-meta',
-				`${categories.text.count} tiddler${categories.text.count === 1 ? '' : 's'} (eagerly indexed)`,
-			),
-		);
-		grid.appendChild(textCard);
-
-		// 2. Binary blobs card
-		const binaryCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
-		binaryCard.setAttribute('data-testid', 'storage-category-binary');
-		binaryCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Binary Blobs'));
-		binaryCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(categories.binary.bytes)));
-		binaryCard.appendChild(
-			createEl(
-				doc,
-				'div',
-				'tiddlypwa-storage-card-meta',
-				`${categories.binary.count} total (${categories.binary.lazyCount} lazy, ${categories.binary.hydratedCount} hydrated)`,
-			),
-		);
-		grid.appendChild(binaryCard);
-
-		// 3. In-memory LRU blob cache card
-		const cacheCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
-		cacheCard.setAttribute('data-testid', 'storage-lru-cache');
-		cacheCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'In-Memory Blob Cache'));
-		cacheCard.appendChild(
-			createEl(
-				doc,
-				'div',
-				'tiddlypwa-storage-card-value',
-				`${formatBytes(blobCache.totalBytes)} / ${formatBytes(blobCache.maxBytes)}`,
-			),
-		);
-		const totalLookups = (blobCache.hits || 0) + (blobCache.misses || 0);
-		const hitRateText = totalLookups > 0
-			? `${Math.round(((blobCache.hits || 0) / totalLookups) * 100)}% hit rate`
-			: '0% hit rate';
-		cacheCard.appendChild(
-			createEl(
-				doc,
-				'div',
-				'tiddlypwa-storage-card-meta',
-				`${blobCache.entries} entries | ${blobCache.hits} hits / ${blobCache.misses} misses (${hitRateText})`,
-			),
-		);
-		grid.appendChild(cacheCard);
-
-		// 4. Trash (soft-deleted recycle bin) card
-		const trashCard = createEl(doc, 'div', 'tiddlypwa-storage-card');
-		trashCard.setAttribute('data-testid', 'storage-category-trash');
-		trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-label', 'Trash (Recycle Bin)'));
-		trashCard.appendChild(createEl(doc, 'div', 'tiddlypwa-storage-card-value', formatBytes(trash.bytes)));
-		const retentionNote = retentionDays > 0 ? `${retentionDays}d retention` : 'retention disabled';
-		trashCard.appendChild(
-			createEl(
-				doc,
-				'div',
-				'tiddlypwa-storage-card-meta',
-				`${trash.count} deleted tiddler${trash.count === 1 ? '' : 's'} (${retentionNote})`,
-			),
-		);
-		grid.appendChild(trashCard);
-
-		root.appendChild(grid);
-
-		// Controls section
-		const controls = createEl(doc, 'div', 'tiddlypwa-storage-controls');
-		controls.appendChild(createEl(doc, 'h4', 'tiddlypwa-storage-subheading', 'Lazy Binary Hydration & Cache Controls'));
-
-		const toggleRow = createEl(doc, 'label', 'tiddlypwa-storage-control-row');
-		const toggleInput = doc.createElement('input');
-		toggleInput.type = 'checkbox';
-		toggleInput.className = 'tiddlypwa-storage-checkbox';
-		toggleInput.checked = lazyEnabled;
-		toggleInput.setAttribute('data-testid', 'storage-lazy-toggle');
-		toggleInput.addEventListener('change', () => {
-			this.wiki.addTiddler({
-				title: LAZY_ENABLED_TITLE,
-				text: toggleInput.checked ? 'yes' : 'no',
-			});
-			this.loadAndRenderStats();
-		});
-		toggleRow.appendChild(toggleInput);
-		toggleRow.appendChild(
-			createEl(
-				doc,
-				'span',
-				'tiddlypwa-storage-control-label',
-				'Enable lazy binary blob hydration (keeps large attachments on disk until opened)',
-			),
-		);
-		controls.appendChild(toggleRow);
-
-		const thresholdRow = createEl(doc, 'label', 'tiddlypwa-storage-control-row tiddlypwa-storage-threshold-row');
-		thresholdRow.appendChild(
-			createEl(doc, 'span', 'tiddlypwa-storage-control-label', 'Lazy blob size threshold (KiB):'),
-		);
-		const thresholdInput = doc.createElement('input');
-		thresholdInput.type = 'number';
-		thresholdInput.min = '1';
-		thresholdInput.step = '1';
-		thresholdInput.className = 'tiddlypwa-storage-number-input';
-		thresholdInput.value = String(lazyThresholdKB);
-		thresholdInput.setAttribute('data-testid', 'storage-lazy-threshold');
-		thresholdInput.addEventListener('change', () => {
-			const parsed = Number(thresholdInput.value);
-			const safeKB = Number.isFinite(parsed) && parsed >= 1 ? Math.round(parsed) : DEFAULT_THRESHOLD_KB;
-			thresholdInput.value = String(safeKB);
-			this.wiki.addTiddler({
-				title: LAZY_THRESHOLD_TITLE,
-				text: String(safeKB),
-			});
-			this.loadAndRenderStats();
-		});
-		thresholdRow.appendChild(thresholdInput);
-		controls.appendChild(thresholdRow);
-
-		const actionsRow = createEl(doc, 'div', 'tiddlypwa-storage-actions');
-		const purgeBtn = createEl(
-			doc,
-			'button',
-			'tiddlypwa-btn-secondary tiddlypwa-storage-action-btn',
-			'Clear In-Memory Blob Cache',
-		);
-		purgeBtn.setAttribute('type', 'button');
-		purgeBtn.setAttribute('data-testid', 'storage-purge-blob-cache-btn');
-		purgeBtn.addEventListener('click', () => {
-			this.handlePurgeBlobCache();
-		});
-		actionsRow.appendChild(purgeBtn);
-		controls.appendChild(actionsRow);
-
-		if (this.feedbackMessage) {
-			const calloutClass = this.feedbackKind === 'success'
-				? 'tiddlypwa-callout-success'
-				: this.feedbackKind === 'warning'
-				? 'tiddlypwa-callout-warning'
-				: 'tiddlypwa-callout-info';
-			const feedback = createEl(doc, 'div', `${calloutClass} tiddlypwa-storage-feedback`, this.feedbackMessage);
-			feedback.setAttribute('data-testid', 'storage-feedback');
-			feedback.setAttribute('role', 'status');
-			controls.appendChild(feedback);
-		}
-
-		root.appendChild(controls);
-
-		// Top 10 Largest Tiddlers table
-		const tableSection = createEl(doc, 'div', 'tiddlypwa-storage-largest-section');
-		tableSection.appendChild(createEl(doc, 'h4', 'tiddlypwa-storage-subheading', 'Top 10 Largest Tiddlers'));
-
-		const tableWrap = createEl(doc, 'div', 'tiddlypwa-storage-table-wrap');
-		const table = createEl(doc, 'table', 'tiddlypwa-storage-table');
-		table.setAttribute('data-testid', 'storage-largest-tiddlers');
-
-		const thead = createEl(doc, 'thead');
-		const headRow = createEl(doc, 'tr');
-		headRow.appendChild(createEl(doc, 'th', '', 'Title'));
-		headRow.appendChild(createEl(doc, 'th', '', 'Type'));
-		headRow.appendChild(createEl(doc, 'th', 'tiddlypwa-storage-col-num', 'Size'));
-		headRow.appendChild(createEl(doc, 'th', '', 'State'));
-		thead.appendChild(headRow);
-		table.appendChild(thead);
-
-		const tbody = createEl(doc, 'tbody');
-		if (largestTiddlers.length === 0) {
-			const emptyRow = createEl(doc, 'tr');
-			const emptyCell = createEl(doc, 'td', 'tiddlypwa-text-muted', 'No user tiddlers found.');
-			emptyCell.setAttribute('colspan', '4');
-			emptyRow.appendChild(emptyCell);
-			tbody.appendChild(emptyRow);
-		} else {
-			for (const item of largestTiddlers) {
-				const row = createEl(doc, 'tr');
-
-				const titleCell = createEl(doc, 'td', 'tiddlypwa-storage-cell-title');
-				const link = createEl(doc, 'a', 'tc-tiddlylink tiddlypwa-storage-tiddler-link', item.title);
-				link.setAttribute('href', `#${encodeURIComponent(item.title)}`);
-				link.addEventListener('click', (evt) => this.navigateToTiddler(item.title, evt));
-				titleCell.appendChild(link);
-				row.appendChild(titleCell);
-
-				const typeCell = createEl(doc, 'td', 'tiddlypwa-storage-cell-type');
-				typeCell.appendChild(createEl(doc, 'code', '', item.type || 'text/vnd.tiddlywiki'));
-				row.appendChild(typeCell);
-
-				row.appendChild(createEl(doc, 'td', 'tiddlypwa-storage-col-num', formatBytes(item.bytes)));
-
-				const stateCell = createEl(doc, 'td');
-				const stateLabel = item.isSkinny ? 'Lazy' : item.isBinary ? 'Hydrated' : 'Eager';
-				const stateClass = item.isSkinny
-					? 'tiddlypwa-storage-state tiddlypwa-storage-state-lazy'
-					: item.isBinary
-					? 'tiddlypwa-storage-state tiddlypwa-storage-state-hydrated'
-					: 'tiddlypwa-storage-state tiddlypwa-storage-state-eager';
-				stateCell.appendChild(createEl(doc, 'span', stateClass, stateLabel));
-				row.appendChild(stateCell);
-
-				tbody.appendChild(row);
-			}
-		}
-		table.appendChild(tbody);
-		tableWrap.appendChild(table);
-		tableSection.appendChild(tableWrap);
-		root.appendChild(tableSection);
-	};
-
-	/**
-	 * Renders the widget container into the DOM and initiates async stats loading.
-	 * @param {HTMLElement} parent - Parent container element.
-	 * @param {Node | null} nextSibling - Reference sibling node.
-	 */
-	StorageStatsWidget.prototype.render = function (parent, nextSibling) {
-		this.parentDomNode = parent;
-		this.computeAttributes();
-		this.execute();
-
-		const doc = this.document;
-		const root = createEl(doc, 'div', 'tiddlypwa-storage-stats');
-		root.setAttribute('data-testid', 'storage-stats-root');
-		root.appendChild(createEl(doc, 'div', 'tiddlypwa-text-muted', 'Loading storage statistics...'));
-
-		this.rootEl = root;
-		parent.insertBefore(root, nextSibling);
-		this.domNodes.push(root);
-
-		this.loadAndRenderStats();
-	};
-
-	/**
-	 * Selectively refreshes when storage status or lazy-blob configuration tiddlers change.
-	 * @param {Record<string, unknown>} changedTiddlers - Map of changed tiddler titles.
-	 * @returns {boolean}
-	 */
-	StorageStatsWidget.prototype.refresh = function (changedTiddlers) {
-		if (
-			changedTiddlers[STATUS_PERSISTED_TITLE] ||
-			changedTiddlers[STATUS_QUOTA_TITLE] ||
-			changedTiddlers[STATUS_TRASH_COUNT_TITLE] ||
-			changedTiddlers[LAZY_ENABLED_TITLE] ||
-			changedTiddlers[LAZY_THRESHOLD_TITLE] ||
-			changedTiddlers[TRASH_RETENTION_DAYS_TITLE]
-		) {
-			if (this.rootEl) {
+			const thresholdRow = createEl(doc, 'label', 'tiddlypwa-storage-control-row tiddlypwa-storage-threshold-row');
+			thresholdRow.appendChild(
+				createEl(doc, 'span', 'tiddlypwa-storage-control-label', 'Lazy blob size threshold (KiB):'),
+			);
+			const thresholdInput = doc.createElement('input');
+			thresholdInput.type = 'number';
+			thresholdInput.min = '1';
+			thresholdInput.step = '1';
+			thresholdInput.className = 'tiddlypwa-storage-number-input';
+			thresholdInput.value = String(lazyThresholdKB);
+			thresholdInput.setAttribute('data-testid', 'storage-lazy-threshold');
+			thresholdInput.addEventListener('change', () => {
+				const parsed = Number(thresholdInput.value);
+				const safeKB = Number.isFinite(parsed) && parsed >= 1 ? Math.round(parsed) : DEFAULT_THRESHOLD_KB;
+				thresholdInput.value = String(safeKB);
+				this.wiki.addTiddler({
+					title: LAZY_THRESHOLD_TITLE,
+					text: String(safeKB),
+				});
 				this.loadAndRenderStats();
-			} else {
-				this.refreshSelf();
+			});
+			thresholdRow.appendChild(thresholdInput);
+			controls.appendChild(thresholdRow);
+
+			const actionsRow = createEl(doc, 'div', 'tiddlypwa-storage-actions');
+			const purgeBtn = createEl(
+				doc,
+				'button',
+				'tiddlypwa-btn-secondary tiddlypwa-storage-action-btn',
+				'Clear In-Memory Blob Cache',
+			);
+			purgeBtn.setAttribute('type', 'button');
+			purgeBtn.setAttribute('data-testid', 'storage-purge-blob-cache-btn');
+			purgeBtn.addEventListener('click', () => {
+				this.handlePurgeBlobCache();
+			});
+			actionsRow.appendChild(purgeBtn);
+			controls.appendChild(actionsRow);
+
+			if (this.feedbackMessage) {
+				const calloutClass = this.feedbackKind === 'success'
+					? 'tiddlypwa-callout-success'
+					: this.feedbackKind === 'warning'
+					? 'tiddlypwa-callout-warning'
+					: 'tiddlypwa-callout-info';
+				const feedback = createEl(doc, 'div', `${calloutClass} tiddlypwa-storage-feedback`, this.feedbackMessage);
+				feedback.setAttribute('data-testid', 'storage-feedback');
+				feedback.setAttribute('role', 'status');
+				controls.appendChild(feedback);
 			}
-			return true;
+
+			root.appendChild(controls);
+
+			// Top 10 Largest Tiddlers table
+			const tableSection = createEl(doc, 'div', 'tiddlypwa-storage-largest-section');
+			tableSection.appendChild(createEl(doc, 'h4', 'tiddlypwa-storage-subheading', 'Top 10 Largest Tiddlers'));
+
+			const tableWrap = createEl(doc, 'div', 'tiddlypwa-storage-table-wrap');
+			const table = createEl(doc, 'table', 'tiddlypwa-storage-table');
+			table.setAttribute('data-testid', 'storage-largest-tiddlers');
+
+			const thead = createEl(doc, 'thead');
+			const headRow = createEl(doc, 'tr');
+			headRow.appendChild(createEl(doc, 'th', '', 'Title'));
+			headRow.appendChild(createEl(doc, 'th', '', 'Type'));
+			headRow.appendChild(createEl(doc, 'th', 'tiddlypwa-storage-col-num', 'Size'));
+			headRow.appendChild(createEl(doc, 'th', '', 'State'));
+			thead.appendChild(headRow);
+			table.appendChild(thead);
+
+			const tbody = createEl(doc, 'tbody');
+			if (largestTiddlers.length === 0) {
+				const emptyRow = createEl(doc, 'tr');
+				const emptyCell = createEl(doc, 'td', 'tiddlypwa-text-muted', 'No user tiddlers found.');
+				emptyCell.setAttribute('colspan', '4');
+				emptyRow.appendChild(emptyCell);
+				tbody.appendChild(emptyRow);
+			} else {
+				for (const item of largestTiddlers) {
+					const row = createEl(doc, 'tr');
+
+					const titleCell = createEl(doc, 'td', 'tiddlypwa-storage-cell-title');
+					const link = createEl(doc, 'a', 'tc-tiddlylink tiddlypwa-storage-tiddler-link', item.title);
+					link.setAttribute('href', `#${encodeURIComponent(item.title)}`);
+					link.addEventListener('click', (evt) => this.navigateToTiddler(item.title, evt));
+					titleCell.appendChild(link);
+					row.appendChild(titleCell);
+
+					const typeCell = createEl(doc, 'td', 'tiddlypwa-storage-cell-type');
+					typeCell.appendChild(createEl(doc, 'code', '', item.type || 'text/vnd.tiddlywiki'));
+					row.appendChild(typeCell);
+
+					row.appendChild(createEl(doc, 'td', 'tiddlypwa-storage-col-num', formatBytes(item.bytes)));
+
+					const stateCell = createEl(doc, 'td');
+					const stateLabel = item.isSkinny ? 'Lazy' : item.isBinary ? 'Hydrated' : 'Eager';
+					const stateClass = item.isSkinny
+						? 'tiddlypwa-storage-state tiddlypwa-storage-state-lazy'
+						: item.isBinary
+						? 'tiddlypwa-storage-state tiddlypwa-storage-state-hydrated'
+						: 'tiddlypwa-storage-state tiddlypwa-storage-state-eager';
+					stateCell.appendChild(createEl(doc, 'span', stateClass, stateLabel));
+					row.appendChild(stateCell);
+
+					tbody.appendChild(row);
+				}
+			}
+			table.appendChild(tbody);
+			tableWrap.appendChild(table);
+			tableSection.appendChild(tableWrap);
+			root.appendChild(tableSection);
 		}
-		return false;
-	};
+
+		/**
+		 * Renders the widget container into the DOM and initiates async stats loading.
+		 * @param {HTMLElement} parent - Parent container element.
+		 * @param {Node | null} nextSibling - Reference sibling node.
+		 */
+		render(parent, nextSibling) {
+			this.parentDomNode = parent;
+			this.computeAttributes();
+			this.execute();
+
+			const doc = this.document;
+			const root = createEl(doc, 'div', 'tiddlypwa-storage-stats');
+			root.setAttribute('data-testid', 'storage-stats-root');
+			root.appendChild(createEl(doc, 'div', 'tiddlypwa-text-muted', 'Loading storage statistics...'));
+
+			this.rootEl = root;
+			parent.insertBefore(root, nextSibling);
+			this.domNodes.push(root);
+
+			this.loadAndRenderStats();
+		}
+
+		/**
+		 * Selectively refreshes when storage status or lazy-blob configuration tiddlers change.
+		 * @param {Record<string, unknown>} changedTiddlers - Map of changed tiddler titles.
+		 * @returns {boolean}
+		 */
+		refresh(changedTiddlers) {
+			if (
+				changedTiddlers[STATUS_PERSISTED_TITLE] ||
+				changedTiddlers[STATUS_QUOTA_TITLE] ||
+				changedTiddlers[STATUS_TRASH_COUNT_TITLE] ||
+				changedTiddlers[LAZY_ENABLED_TITLE] ||
+				changedTiddlers[LAZY_THRESHOLD_TITLE] ||
+				changedTiddlers[TRASH_RETENTION_DAYS_TITLE]
+			) {
+				if (this.rootEl) {
+					this.loadAndRenderStats();
+				} else {
+					this.refreshSelf();
+				}
+				return true;
+			}
+			return false;
+		}
+	}
 
 	exports['tiddlypwa-storage-stats'] = StorageStatsWidget;
 })();

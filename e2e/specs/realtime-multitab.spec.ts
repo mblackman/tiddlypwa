@@ -77,7 +77,7 @@ async function waitForRealtimeState(
 ): Promise<string> {
 	const handle = await page.waitForFunction(
 		(states: string[]) => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			if (!tw?.wiki) return null;
 			const state = tw.wiki.getTiddlerText('$:/status/TiddlyPWARealtimeState') || '';
 			return states.includes(state) ? state : null;
@@ -298,7 +298,7 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 			// 4. Open a direct audit stream with fresh header-only PoP credentials to inspect raw SSE frames
 			const latestReq = sseRequests[sseRequests.length - 1];
 			const signedDeviceHeaders = await pageA.evaluate(async () => {
-				return await window.$tw.syncadaptor.buildSignedDeviceHeaders({
+				return await globalThis.$tw!.syncadaptor.buildSignedDeviceHeaders({
 					method: 'GET',
 					url: '/api/events',
 					op: 'sse',

@@ -1,11 +1,7 @@
-import { expect, test as base, type Browser } from '@playwright/test';
+import { type Browser, expect, test as base } from '@playwright/test';
 import { DiagnosticsCollector } from './diagnostics.ts';
 import { onTestServerStarted, startTestServer, type TestServer } from './server.ts';
-import {
-	createPersistentProfile,
-	setActiveDiagnosticsCollector,
-	type PersistentProfileHandle,
-} from './session.ts';
+import { createPersistentProfile, type PersistentProfileHandle, setActiveDiagnosticsCollector } from './session.ts';
 
 export interface HarnessFixtures {
 	server: TestServer;
@@ -14,6 +10,7 @@ export interface HarnessFixtures {
 }
 
 export const test = base.extend<HarnessFixtures>({
+	// deno-lint-ignore no-empty-pattern -- Playwright requires an object destructuring pattern as the first fixture parameter
 	server: async ({}, use) => {
 		const server = await startTestServer();
 		try {
@@ -92,30 +89,30 @@ export const test = base.extend<HarnessFixtures>({
 });
 
 export { expect };
-export { ensureDefaultAppBuilt, type EnsureBuildOptions } from './build.ts';
+export { type EnsureBuildOptions, ensureDefaultAppBuilt } from './build.ts';
 export {
-	DiagnosticsCollector,
 	type ConsoleRecord,
+	DiagnosticsCollector,
 	type HttpErrorRecord,
 	type PageErrorRecord,
 	type RequestFailedRecord,
 	type ServerStderrRecord,
 } from './diagnostics.ts';
 export {
-	inspectAllOriginIndexedDbs,
-	inspectIndexedDb,
-	verifyTiddlerCommittedInIdb,
 	type IndexedDbInspection,
 	type IndexedDbStoreSummary,
+	inspectAllOriginIndexedDbs,
+	inspectIndexedDb,
 	type TiddlerIdbCommitment,
+	verifyTiddlerCommittedInIdb,
 } from './idb.ts';
 export {
+	type DeployCustomAppOptions,
+	type ProvisionedWiki,
 	startTestServer,
 	TEST_ADMIN_HASH,
 	TEST_ADMIN_PASSWORD,
 	TEST_ADMIN_SALT,
-	type DeployCustomAppOptions,
-	type ProvisionedWiki,
 	type TestServer,
 	type TestServerOptions,
 	type WikiListEntry,
@@ -128,14 +125,14 @@ export {
 	type WikiSession,
 } from './session.ts';
 export {
+	type CachedAppEntry,
 	normalizeEtagCore,
 	querySwDebugState,
+	type SwDebugState,
+	type SwWaitOptions,
 	waitForAppCached,
 	waitForServiceWorkerControlled,
 	waitForServiceWorkerUpdate,
-	type CachedAppEntry,
-	type SwDebugState,
-	type SwWaitOptions,
 } from './sw.ts';
 export {
 	clickPluginReloadBannerAndWait,
@@ -144,20 +141,20 @@ export {
 	getSyncStatus,
 	getTiddler,
 	importTiddlersViaUi,
+	type IndexedDbStats,
 	putTiddler,
 	reloadAndWait,
+	type ReloadAndWaitOptions,
+	type SyncIdleOptions,
+	type SyncStatusSnapshot,
 	triggerSync,
+	type TriggerSyncOptions,
 	unlockExistingWiki,
 	unlockFreshWiki,
+	type UnlockOptions,
 	unlockPrompt,
 	waitForLocalWriteCommitted,
 	waitForSyncIdle,
 	waitForWikiReady,
-	type IndexedDbStats,
-	type ReloadAndWaitOptions,
-	type SyncIdleOptions,
-	type SyncStatusSnapshot,
-	type TriggerSyncOptions,
-	type UnlockOptions,
 	type WaitOptions,
 } from './wiki.ts';

@@ -16,15 +16,39 @@
 		"test:e2e:all": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts",
 		"check:client": "npm --prefix e2e exec -- tsc --noEmit -p src/client/tsconfig.json",
 		"check:e2e": "npm --prefix e2e exec -- tsc --noEmit -p e2e/tsconfig.json",
-		"fmt": "deno fmt --ignore='**/*.css' plugins server scripts src tiddlers",
-		"lint": "deno lint server scripts src plugins",
-		"check": "deno check server/*.ts server/routes/*.ts scripts/*.ts plugins/tiddlypwa/*.test.ts"
+		"check:plugins": "npm --prefix e2e exec -- tsc --noEmit -p plugins/tsconfig.json",
+		"fmt": "deno fmt plugins server scripts src tiddlers e2e",
+		"lint": "deno lint server scripts src plugins tiddlers e2e",
+		"check": "deno check server/**/*.ts scripts/**/*.ts plugins/**/*.test.ts"
 	},
 	"fmt": {
 		"useTabs": true,
 		"lineWidth": 120,
 		"singleQuote": true,
-		"proseWrap": "preserve"
+		"proseWrap": "preserve",
+		"exclude": [
+			"**/*.css",
+			"e2e/node_modules/",
+			"e2e/playwright-report/",
+			"e2e/test-results/",
+			"e2e/package-lock.json",
+			"output/",
+			"plugins/tiddlypwa/argon2ian.js",
+			"plugins/tiddlypwa/qrcode.js"
+		]
+	},
+	"lint": {
+		"exclude": [
+			"output/",
+			"e2e/node_modules/",
+			"e2e/playwright-report/",
+			"e2e/test-results/",
+			"plugins/tiddlypwa/argon2ian.js",
+			"plugins/tiddlypwa/qrcode.js"
+		],
+		"rules": {
+			"tags": ["recommended"]
+		}
 	},
 	"imports": {
 		"@simplewebauthn/server": "npm:@simplewebauthn/server@^13.1.1",

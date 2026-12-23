@@ -25,6 +25,8 @@ Formatted with `deno fmt`.
 	/**
 	 * @typedef {Object} RawBadgeConfig
 	 * @property {string | boolean | number | null} [enabled] - Value of `$:/config/TiddlyPWA/BadgeEnabled` (default yes).
+	 * @property {string | boolean | number | null} [includeConflicts] - Whether to include unresolved conflicts (default yes).
+	 * @property {string | boolean | number | null} [includeUnreadPush] - Whether to include unread Web Push notifications (default yes).
 	 * @property {string | boolean | number | null} [includeUnsynced] - Value of `$:/config/TiddlyPWA/BadgeIncludeUnsynced` (default no).
 	 * @property {string | string[] | null} [sources] - Optional `$:/config/TiddlyPWA/BadgeSources` list (`conflicts`, `unreadPush`, `unsynced`).
 	 */
@@ -211,7 +213,7 @@ Formatted with `deno fmt`.
 			: (typeof navigator !== 'undefined' ? /** @type {NavigatorBadgeLike} */ (navigator) : null);
 		const effectiveCount = opts.enabled === false ? 0 : normalizeCount(count);
 
-		if (!isAppBadgeSupported(nav) || !nav) {
+		if (!isAppBadgeSupported(nav) || !nav || typeof nav.setAppBadge !== 'function') {
 			return {
 				supported: false,
 				applied: false,

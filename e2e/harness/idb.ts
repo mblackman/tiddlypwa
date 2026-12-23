@@ -158,7 +158,7 @@ export async function verifyTiddlerCommittedInIdb(
 ): Promise<TiddlerIdbCommitment> {
 	return await page.evaluate(
 		async ({ t, checkBoot }: { t: string; checkBoot: boolean }) => {
-			const adaptor = (window as any).$tw?.syncadaptor;
+			const adaptor = globalThis.$tw?.syncadaptor;
 			if (!adaptor || typeof adaptor.titlehash !== 'function') {
 				throw new Error('Cannot verify IDB commitment: $tw.syncadaptor.titlehash unavailable');
 			}

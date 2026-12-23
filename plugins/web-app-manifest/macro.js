@@ -6,7 +6,6 @@ module-type: macro
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -14,6 +13,7 @@ Formatted with `deno fmt`.
 
 	exports.name = 'tiddlypwa-manifest-data-uri';
 
+	/** @type {Array<{ name: string, default?: string }>} */
 	exports.params = [];
 
 	/**

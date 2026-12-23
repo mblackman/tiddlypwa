@@ -18,7 +18,8 @@ import {
 
 async function openControlPanelTiddlyPwaTab(page: Page, subTabCaption: string): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -243,7 +244,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		await waitForWikiReady(page);
 		await waitForSyncIdle(page);
 
-		expect(await page.evaluate(() => window.location.search)).toBe('');
+		expect(await page.evaluate(() => globalThis.location.search)).toBe('');
 		const firstShare = await getTiddler(page, 'Shared Note: Saved Article');
 		expect(firstShare?.text).toBe('Interesting excerpt\n\nhttps://example.com/article');
 		expect(firstShare?.tags).toEqual(['Shared', 'Inbox']);
@@ -257,7 +258,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		await waitForWikiReady(page);
 		await waitForSyncIdle(page);
 
-		expect(await page.evaluate(() => window.location.search)).toBe('');
+		expect(await page.evaluate(() => globalThis.location.search)).toBe('');
 		const originalStillIntact = await getTiddler(page, 'Shared Note: Saved Article');
 		const secondShare = await getTiddler(page, 'Shared Note: Saved Article 1');
 		expect(originalStillIntact?.text).toBe('Interesting excerpt\n\nhttps://example.com/article');
@@ -271,7 +272,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		await waitForWikiReady(page);
 		await waitForSyncIdle(page);
 
-		const sharedTitles = await page.evaluate(() => window.$tw.wiki.getTiddlersWithTag('Shared') as string[]);
+		const sharedTitles = await page.evaluate(() => globalThis.$tw!.wiki.getTiddlersWithTag('Shared'));
 		const timestampedTitle = sharedTitles.find(
 			(t) =>
 				t.startsWith('Shared Note: ') &&
@@ -449,7 +450,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		});
 		await waitForSyncIdle(page);
 
-		expect(await page.evaluate(() => window.isSecureContext)).toBe(true);
+		expect(await page.evaluate(() => globalThis.isSecureContext)).toBe(true);
 		const saveWikiBtn = page.getByRole('button', { name: 'save changes', exact: true }).first();
 		await saveWikiBtn.click();
 
@@ -480,7 +481,7 @@ test.describe('PWA surfaces & auth flows', () => {
 			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 20_000 });
 
 			// Pairing secrets remain scrubbed from window.location.hash
-			expect(await pageB.evaluate(() => window.location.hash)).toBe('');
+			expect(await pageB.evaluate(() => globalThis.location.hash)).toBe('');
 		} finally {
 			await Promise.all([ctxA.close(), ctxB.close()]);
 		}

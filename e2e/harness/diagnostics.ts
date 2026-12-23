@@ -54,7 +54,10 @@ const SERVER_STDERR_ERROR_RULES: ReadonlyArray<{ name: string; pattern: RegExp }
 	{ name: 'panic', pattern: /panicked at|\bpanic\b|Fatal error/i },
 	{ name: 'scheduler-error', pattern: /Scheduler loop error:/i },
 	{ name: 'default-app-load-error', pattern: /Failed to load default app file:/i },
-	{ name: 'push-dispatch-error', pattern: /Error dispatching scheduled push notification:|Failed to broadcast push notification/i },
+	{
+		name: 'push-dispatch-error',
+		pattern: /Error dispatching scheduled push notification:|Failed to broadcast push notification/i,
+	},
 ];
 
 const SSE_ABORT_FAILURE_PATTERN =
@@ -324,10 +327,9 @@ export class DiagnosticsCollector {
 	): void {
 		const url = request.url();
 		const failureText = request.failure()?.errorText || 'unknown failure';
-		const ignoredReason =
-			isSseEndpointUrl(url) && SSE_ABORT_FAILURE_PATTERN.test(failureText)
-				? 'sse-teardown-abort'
-				: undefined;
+		const ignoredReason = isSseEndpointUrl(url) && SSE_ABORT_FAILURE_PATTERN.test(failureText)
+			? 'sse-teardown-abort'
+			: undefined;
 		this.requestFailed.push({
 			timestamp: new Date().toISOString(),
 			pageUrl,
@@ -443,8 +445,7 @@ export class DiagnosticsCollector {
 		const unexpectedHttpErrors = this.getUnexpectedHttpErrors();
 		const unexpectedServerStderr = this.getUnexpectedServerStderrErrors(server);
 
-		const hasUnexpected =
-			unexpectedPageErrors.length > 0 ||
+		const hasUnexpected = unexpectedPageErrors.length > 0 ||
 			unexpectedConsoleErrors.length > 0 ||
 			unexpectedRequestFailed.length > 0 ||
 			unexpectedHttpErrors.length > 0 ||
@@ -487,7 +488,9 @@ export class DiagnosticsCollector {
 				sections.push(
 					`[http-error] (${unexpectedHttpErrors.length})\n` +
 						unexpectedHttpErrors
-							.map((e) => `  - [${e.status} ${e.method} ${e.url}] ${e.statusText} (${e.source ?? 'page'}: ${e.pageUrl})`)
+							.map((e) =>
+								`  - [${e.status} ${e.method} ${e.url}] ${e.statusText} (${e.source ?? 'page'}: ${e.pageUrl})`
+							)
 							.join('\n'),
 				);
 			}
@@ -583,7 +586,7 @@ export class DiagnosticsCollector {
 							waiting: r.waiting?.state || null,
 							active: r.active?.state || null,
 						})),
-						swLog: (window as any).__e2eSwLog || [],
+						swLog: globalThis.__e2eSwLog || [],
 						caches: cacheEntries,
 					};
 				});
@@ -601,7 +604,7 @@ export class DiagnosticsCollector {
 
 			try {
 				const wikiInfo = await page.evaluate(() => {
-					const tw = (window as any).$tw;
+					const tw = globalThis.$tw;
 					const adaptor = tw?.syncadaptor;
 					const statusTiddlers: Record<string, string> = {};
 					if (tw?.wiki) {
@@ -623,9 +626,9 @@ export class DiagnosticsCollector {
 						diagnostics: typeof adaptor?.getDiagnostics === 'function' ? adaptor.getDiagnostics() : null,
 						statusTiddlers,
 						bootState,
-						prebootLoadedTitles: (window as any).__TIDDLYPWA_PREBOOT_LOADED_TITLES__ || null,
-						prebootRemovedBase: (window as any).__TIDDLYPWA_PREBOOT_REMOVED_BASE__ || null,
-						safeMode: Boolean((window as any).__TIDDLYPWA_SAFE_MODE__),
+						prebootLoadedTitles: globalThis.__TIDDLYPWA_PREBOOT_LOADED_TITLES__ || null,
+						prebootRemovedBase: globalThis.__TIDDLYPWA_PREBOOT_REMOVED_BASE__ || null,
+						safeMode: Boolean(globalThis.__TIDDLYPWA_SAFE_MODE__),
 					};
 				});
 				wikiSnapshots.push({ url, ...wikiInfo });

@@ -6,7 +6,6 @@ module-type: macro
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -32,11 +31,12 @@ Formatted with `deno fmt`.
 		if (!text) return '';
 		try {
 			return generateQRCodeSvg(text, {
-				margin: parseInt(margin, 10) || 4,
+				margin: (margin !== undefined ? parseInt(margin, 10) : 4) || 4,
 				ecLevel: ecLevel || 'M',
 			});
 		} catch (e) {
-			const msg = $tw.utils?.htmlEncode ? $tw.utils.htmlEncode(e.message || String(e)) : String(e.message || e);
+			const errMsg = e instanceof Error ? e.message : String(e);
+			const msg = $tw.utils?.htmlEncode ? $tw.utils.htmlEncode(errMsg) : errMsg;
 			return '<div class="tc-error">Failed to generate QR code: ' + msg + '</div>';
 		}
 	};

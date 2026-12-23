@@ -123,15 +123,17 @@ function createSyntheticBinaryBase64(targetBytes: number, seed: number): string 
 
 async function navigateToTiddler(page: Page, title: string): Promise<void> {
 	await page.evaluate((t: string) => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler(t);
 	}, title);
 }
 
 async function closeStoryTiddler(page: Page, title: string): Promise<void> {
 	await page.evaluate((t: string) => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
-		const list = (story.getStoryList() as string[]).filter((item: string) => item !== t);
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
+		const list = story.getStoryList().filter((item: string) => item !== t);
 		story.saveStoryList(list);
 	}, title);
 }
@@ -153,7 +155,7 @@ async function openControlPanelBrowserStorage(page: Page): Promise<void> {
 async function waitForOnlineStatus(page: Page, expectedOnline: boolean): Promise<void> {
 	await page.waitForFunction(
 		(wantOnline: boolean) => {
-			const tw = window.$tw;
+			const tw = globalThis.$tw;
 			if (!tw?.wiki) return false;
 			const onlineText = tw.wiki.getTiddlerText('$:/status/TiddlyPWAOnline');
 			const syncState = tw.wiki.getTiddlerText('$:/status/TiddlyPWASyncState');
@@ -178,7 +180,7 @@ function isSkinnyFields(fields: Record<string, unknown> | null): boolean {
  */
 async function getHydratedTiddlerBase64(page: Page, title: string): Promise<string> {
 	return await page.evaluate(async (t: string) => {
-		const tid = window.$tw?.wiki?.getTiddler(t);
+		const tid = globalThis.$tw?.wiki?.getTiddler(t);
 		if (!tid || Object.prototype.hasOwnProperty.call(tid.fields, '_is_skinny')) {
 			return '';
 		}
@@ -261,7 +263,7 @@ test.describe('Scale, lazy binary hydration, storage telemetry, and hydrated exp
 
 			// 1. Text tiddlers must be eagerly loaded and immediately searchable
 			const searchHits = await page.evaluate(() => {
-				return window.$tw.wiki.filterTiddlers('[search[QuantumLatticeItem3]]') as string[];
+				return globalThis.$tw!.wiki.filterTiddlers('[search[QuantumLatticeItem3]]');
 			});
 			expect(searchHits).toContain('ScaleTextNote-3');
 
@@ -387,7 +389,7 @@ test.describe('Scale, lazy binary hydration, storage telemetry, and hydrated exp
 
 			// Verify live getStorageStats() contract reports binary blobs and cached entry
 			const statsBefore = await page.evaluate(async () => {
-				return await window.$tw.syncadaptor.getStorageStats();
+				return await globalThis.$tw!.syncadaptor.getStorageStats();
 			});
 			expect(statsBefore.categories.text.count).toBeGreaterThan(0);
 			expect(statsBefore.categories.binary.count).toBeGreaterThanOrEqual(2);
@@ -403,7 +405,7 @@ test.describe('Scale, lazy binary hydration, storage telemetry, and hydrated exp
 			await expect
 				.poll(async () => {
 					const stats = await page.evaluate(async () => {
-						return await window.$tw.syncadaptor.getStorageStats();
+						return await globalThis.$tw!.syncadaptor.getStorageStats();
 					});
 					return { entries: stats.blobCache.entries, totalBytes: stats.blobCache.totalBytes };
 				}, { timeout: 15_000 })

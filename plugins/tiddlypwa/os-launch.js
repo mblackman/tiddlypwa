@@ -157,11 +157,39 @@ Formatted with `deno fmt`.
 	}
 
 	/**
+	 * @typedef {Object} WikiLike
+	 * @property {(type: string, text: string, srcFields?: Record<string, unknown>) => Array<Record<string, unknown>>} [deserializeTiddlers]
+	 * @property {(tiddler: $tw.Tiddler | Record<string, unknown>) => void} [addTiddler]
+	 * @property {(title: string, defaultText?: string) => string | undefined} [getTiddlerText]
+	 * @property {(baseTitle: string) => string} [generateNewTitle]
+	 * @property {(title: string) => boolean} [tiddlerExists]
+	 * @property {(title: string) => unknown} [getTiddler]
+	 */
+
+	/**
+	 * @typedef {Object} TwLike
+	 * @property {WikiLike} [wiki]
+	 * @property {{ dispatchEvent?: (event: $tw.WidgetEvent) => boolean }} [rootWidget]
+	 * @property {new (fields: Record<string, unknown>) => $tw.Tiddler | Record<string, unknown>} [Tiddler]
+	 * @property {new (options?: { wiki?: any }) => { navigateTiddler: (title: string) => void }} [Story]
+	 * @property {{ parseStringArray?: (raw: string) => string[] | null, formatDateString?: (date: Date, format: string) => string }} [utils]
+	 * @property {{ isReady?: () => boolean }} [syncadaptor]
+	 */
+
+	/**
+	 * @typedef {Object} WinLike
+	 * @property {{ pathname?: string, search?: string, hash?: string }} [location]
+	 * @property {{ replaceState?: (data: unknown, unused: string, url?: string | URL | null) => void }} [history]
+	 * @property {{ isReady?: () => boolean }} [__tiddlypwa_storage__]
+	 * @property {LaunchQueue} [launchQueue]
+	 */
+
+	/**
 	 * Deserializes a single launched file into TiddlyWiki tiddler field objects.
 	 * @param {string} fileName
 	 * @param {string} mimeType
 	 * @param {string} content
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @returns {Array<Record<string, unknown>>}
 	 */
 	function deserializeLaunchedFile(fileName, mimeType, content, tw) {
@@ -204,7 +232,7 @@ Formatted with `deno fmt`.
 	 * Routes deserialized tiddlers through TiddlyWiki's `$:/Import` preview workflow
 	 * so the user explicitly reviews and confirms before importing.
 	 * @param {Array<Record<string, unknown>>} tiddlers
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @returns {{ queued: number, viaMessage: boolean, importTitle: string }}
 	 */
 	function routeTiddlersToImportPreview(tiddlers, tw) {
@@ -245,7 +273,7 @@ Formatted with `deno fmt`.
 			text: JSON.stringify({ tiddlers: tiddlersMap }, null, 4),
 		};
 		const tiddlerObj = typeof tw.Tiddler === 'function' ? new tw.Tiddler(importFields) : importFields;
-		tw.wiki.addTiddler(tiddlerObj);
+		tw.wiki.addTiddler?.(tiddlerObj);
 		if (typeof tw.Story === 'function') {
 			const story = new tw.Story({ wiki: tw.wiki });
 			story.navigateTiddler(IMPORT_TIDDLER_TITLE);
@@ -257,7 +285,7 @@ Formatted with `deno fmt`.
 	 * Reads OS-launched `FileSystemFileHandle`s (or `File` objects), filters supported types
 	 * (`.tid`, `.md`, `.json`, `.txt`), and routes them to TiddlyWiki's `$:/Import` preview.
 	 * @param {Array<{ getFile?: () => Promise<File>, name?: string } | File>} fileHandles
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @returns {Promise<{ processedFiles: number, skippedFiles: number, queuedTiddlers: number, viaMessage: boolean, importTitle: string }>}
 	 */
 	async function handleLaunchedFiles(fileHandles, tw) {
@@ -283,12 +311,12 @@ Formatted with `deno fmt`.
 			}
 			let file;
 			try {
-				file = typeof handle.getFile === 'function' ? await handle.getFile() : handle;
+				file = 'getFile' in handle && typeof handle.getFile === 'function' ? await handle.getFile() : handle;
 			} catch (_e) {
 				skippedFiles++;
 				continue;
 			}
-			if (!file || typeof file.text !== 'function') {
+			if (!file || !('text' in file) || typeof file.text !== 'function') {
 				skippedFiles++;
 				continue;
 			}
@@ -324,7 +352,7 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Reads a text tiddler value with a fallback default.
-	 * @param {object} wiki
+	 * @param {WikiLike | undefined} wiki
 	 * @param {string} title
 	 * @param {string} fallback
 	 * @returns {string}
@@ -337,7 +365,7 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Parses a TiddlyWiki list string (e.g. `[[Quick Note]] Inbox`) into a tag array.
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @param {string} raw
 	 * @param {string[]} fallback
 	 * @returns {string[]}
@@ -354,7 +382,7 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Formats a Date using `$tw.utils.formatDateString` or an ISO fallback.
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @param {Date} date
 	 * @param {string} format
 	 * @returns {string}
@@ -363,6 +391,7 @@ Formatted with `deno fmt`.
 		if (tw && tw.utils && typeof tw.utils.formatDateString === 'function') {
 			return tw.utils.formatDateString(date, format);
 		}
+		/** @param {number} n */
 		const pad = (n) => String(n).padStart(2, '0');
 		return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 	}
@@ -370,7 +399,7 @@ Formatted with `deno fmt`.
 	/**
 	 * Dispatches a supported OS launch action (`quick-capture`, `journal`, `voice-memo`, `open-file`).
 	 * @param {string} action - Action identifier.
-	 * @param {object} tw - TiddlyWiki `$tw` instance.
+	 * @param {TwLike} tw - TiddlyWiki `$tw` instance.
 	 * @param {{ now?: Date }} [options]
 	 * @returns {{ action: string, handled: boolean, handledByPlugin?: boolean, title?: string, draftTitle?: string, created?: boolean }}
 	 */
@@ -418,7 +447,7 @@ Formatted with `deno fmt`.
 				created: now,
 				modified: now,
 			};
-			tw.wiki.addTiddler(typeof tw.Tiddler === 'function' ? new tw.Tiddler(draftFields) : draftFields);
+			tw.wiki.addTiddler?.(typeof tw.Tiddler === 'function' ? new tw.Tiddler(draftFields) : draftFields);
 			if (typeof tw.Story === 'function') {
 				new tw.Story({ wiki: tw.wiki }).navigateTiddler(draftTitle);
 			}
@@ -474,7 +503,7 @@ Formatted with `deno fmt`.
 					created: now,
 					modified: now,
 				};
-				tw.wiki.addTiddler(typeof tw.Tiddler === 'function' ? new tw.Tiddler(fields) : fields);
+				tw.wiki.addTiddler?.(typeof tw.Tiddler === 'function' ? new tw.Tiddler(fields) : fields);
 				created = true;
 			}
 			if (typeof tw.Story === 'function') {
@@ -494,8 +523,8 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Checks whether the TiddlyPWA vault is unlocked and ready for wiki writes/navigation.
-	 * @param {object | undefined} tw
-	 * @param {object | undefined} win
+	 * @param {TwLike | undefined} tw
+	 * @param {WinLike | undefined} win
 	 * @returns {boolean}
 	 */
 	function isVaultReady(tw, win) {
@@ -511,7 +540,7 @@ Formatted with `deno fmt`.
 	/**
 	 * Captures and scrubs `?action=...` from `win.location`, queuing it if not yet dispatched.
 	 * Safe to call early during boot before `boot-gate.js` releases.
-	 * @param {object} win
+	 * @param {WinLike} win
 	 * @returns {string | null} Captured action name, if any.
 	 */
 	function captureActionFromLocation(win) {
@@ -527,7 +556,7 @@ Formatted with `deno fmt`.
 	 * Drains all queued OS launch actions and launched file handles against `$tw`.
 	 * Called automatically on startup when unlocked, and intended to be called by
 	 * `PWAStorage.afterUnlock()` when launching into a locked vault.
-	 * @param {object} tw
+	 * @param {TwLike} tw
 	 * @param {{ now?: Date }} [options]
 	 * @returns {Promise<{ actions: Array<ReturnType<typeof dispatchAction>>, filesResult: Awaited<ReturnType<typeof handleLaunchedFiles>> | null }>}
 	 */
@@ -541,8 +570,8 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Registers the `window.launchQueue` consumer for OS File Handling and `focus-existing` launches.
-	 * @param {object} win
-	 * @param {object} tw
+	 * @param {WinLike} win
+	 * @param {TwLike} tw
 	 * @returns {boolean} True if a consumer was registered on `win.launchQueue`.
 	 */
 	function installLaunchQueueConsumer(win, tw) {

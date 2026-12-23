@@ -29,7 +29,8 @@ const PASSPHRASE = 'plugin-lifecycle-e2e-passphrase-123!';
 
 async function openPluginsControlPanelTab(page: Page): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -49,10 +50,7 @@ async function openPluginsControlPanelTab(page: Page): Promise<void> {
 }
 
 test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)', () => {
-	test('Stage B real-UI import: Tier 1 live hot-apply + Tier 2 single-cycle reload online and offline @smoke', async ({
-		browser,
-		diagnostics,
-	}) => {
+	test('Stage B real-UI import: Tier 1 live hot-apply + Tier 2 single-cycle reload online and offline @smoke', async ({ browser, diagnostics }) => {
 		const server = await startTestServer({ enableFaultProxy: true });
 		const session = await openWikiSession(browser, { diagnostics });
 		try {
@@ -70,7 +68,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 				timeout: 15_000,
 			});
 			const reloadAfterTier1 = await session.page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '')
+				globalThis.$tw!.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', '')
 			);
 			expect(reloadAfterTier1).not.toBe('yes');
 
@@ -91,11 +89,11 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			await clickPluginReloadBannerAndWait(session.page, PASSPHRASE);
 
 			const afterFirstReload = await session.page.evaluate(() => ({
-				probe: (window as any).__e2eJsProbe,
-				libLoaded: (window as any).__e2eLibLoaded,
-				macroOut: window.$tw.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>'),
-				pluginInfo: Boolean(window.$tw.wiki.getPluginInfo('$:/plugins/e2e/js-probe')),
-				reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+				probe: globalThis.__e2eJsProbe,
+				libLoaded: globalThis.__e2eLibLoaded,
+				macroOut: globalThis.$tw!.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>'),
+				pluginInfo: Boolean(globalThis.$tw!.wiki.getPluginInfo('$:/plugins/e2e/js-probe')),
+				reloadRequired: globalThis.$tw!.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
 			}));
 			expect(afterFirstReload.probe).toEqual({ version: '1.0.0', bootCount: 1 });
 			expect(afterFirstReload.libLoaded).toBe(true);
@@ -112,8 +110,12 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			expect(appHtml).not.toContain('__e2eJsProbe');
 
 			// 3. Verify manual browser reload while completely OFFLINE preserves both plugins
-			diagnostics.allowConsoleError(/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i);
-			diagnostics.allowRequestFailed(/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i);
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await session.context.setOffline(true);
 			server.setNetworkCut(true);
 			await reloadAndWait(
@@ -122,8 +124,8 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 				{ passphrase: PASSPHRASE },
 			);
 			const afterOfflineReload = await session.page.evaluate(() => ({
-				probe: (window as any).__e2eJsProbe,
-				libLoaded: (window as any).__e2eLibLoaded,
+				probe: globalThis.__e2eJsProbe,
+				libLoaded: globalThis.__e2eLibLoaded,
 			}));
 			expect(afterOfflineReload.probe).toEqual({ version: '1.0.0', bootCount: 1 });
 			expect(afterOfflineReload.libLoaded).toBe(true);
@@ -134,10 +136,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		}
 	});
 
-	test('Stage B locked-vault single-prompt pre-boot unlock activates Tier 2 plugins without second prompt', async ({
-		page,
-		server,
-	}) => {
+	test('Stage B locked-vault single-prompt pre-boot unlock activates Tier 2 plugins without second prompt', async ({ page, server }) => {
 		const wiki = await server.createWiki('plugin-locked-preboot');
 		await unlockFreshWiki(page, wiki, PASSPHRASE);
 		await waitForServiceWorkerControlled(page);
@@ -148,7 +147,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 
 		// Trigger reload: vault is NOT remembered, so preboot.js must display .tiddlypwa-preboot-unlock
 		await page.evaluate(() => {
-			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
 		});
 
 		const prebootModal = page.locator('.tiddlypwa-preboot-unlock');
@@ -158,8 +157,8 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await unlockPrompt(page, PASSPHRASE);
 
 		const state = await page.evaluate(() => ({
-			probe: (window as any).__e2eJsProbe,
-			libLoaded: (window as any).__e2eLibLoaded,
+			probe: globalThis.__e2eJsProbe,
+			libLoaded: globalThis.__e2eLibLoaded,
 			modalCount: document.querySelectorAll('.tiddlypwa-modal-wrapper').length,
 		}));
 		expect(state.probe).toEqual({ version: '1.0.0', bootCount: 1 });
@@ -167,10 +166,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		expect(state.modalCount).toBe(0);
 	});
 
-	test('Stage B update, same-version re-import, config-plugins disable/re-enable, delete, and bundled restore', async ({
-		page,
-		server,
-	}) => {
+	test('Stage B update, same-version re-import, config-plugins disable/re-enable, delete, and bundled restore', async ({ page, server }) => {
 		const wiki = await server.createWiki('plugin-stageb-crud');
 		await unlockFreshWiki(page, wiki, PASSPHRASE);
 		await waitForServiceWorkerControlled(page);
@@ -180,16 +176,16 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V1, TEST_UI_PLUGIN], 'install-v1.json');
 		await waitForLocalWriteCommitted(page, { flush: true });
 		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
-		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.0.0');
+		expect(await page.evaluate(() => globalThis.__e2eJsProbe?.version)).toBe('1.0.0');
 
 		// 2. Update to v1.1.0 via UI -> single reload
 		await importTiddlersViaUi(page, [TEST_JS_PLUGIN_V2], 'update-v2.json');
 		await waitForLocalWriteCommitted(page, { flush: true });
 		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
-		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.1.0');
+		expect(await page.evaluate(() => globalThis.__e2eJsProbe?.version)).toBe('1.1.0');
 		expect(
 			await page.evaluate(() =>
-				window.$tw.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>')
+				globalThis.$tw!.wiki.renderText('text/plain', 'text/vnd.tiddlywiki', '<<e2e-js-probe>>')
 			),
 		).toBe('js-probe-v1.1.0');
 
@@ -208,9 +204,9 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
 
 		const afterDisable = await page.evaluate(() => ({
-			probe: (window as any).__e2eJsProbe,
-			hasTiddler: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/js-probe')),
-			disabledFlag: window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/js-probe', ''),
+			probe: globalThis.__e2eJsProbe,
+			hasTiddler: Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/js-probe')),
+			disabledFlag: globalThis.$tw!.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/js-probe', ''),
 		}));
 		expect(afterDisable.probe).toBeUndefined();
 		expect(afterDisable.hasTiddler).toBe(true);
@@ -224,7 +220,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await jsRowDisabled.getByRole('button', { name: 'Enable', exact: true }).click();
 		await waitForLocalWriteCommitted(page, { flush: true });
 		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
-		expect(await page.evaluate(() => (window as any).__e2eJsProbe?.version)).toBe('1.1.0');
+		expect(await page.evaluate(() => globalThis.__e2eJsProbe?.version)).toBe('1.1.0');
 
 		// 6. Delete user plugins and bundled theme snowwhite -> single reload
 		await deleteTiddler(page, '$:/plugins/e2e/js-probe');
@@ -235,16 +231,16 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			page,
 			() =>
 				page.evaluate(() => {
-					window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+					globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
 				}),
 			{ passphrase: PASSPHRASE },
 		);
 
 		const afterDelete = await page.evaluate(() => ({
-			probe: (window as any).__e2eJsProbe,
-			hasJs: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/js-probe')),
-			hasUi: Boolean(window.$tw.wiki.getTiddler('$:/plugins/e2e/ui-probe')),
-			hasSnowwhite: Boolean(window.$tw.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite')),
+			probe: globalThis.__e2eJsProbe,
+			hasJs: Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/js-probe')),
+			hasUi: Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/e2e/ui-probe')),
+			hasSnowwhite: Boolean(globalThis.$tw!.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite')),
 		}));
 		expect(afterDelete.probe).toBeUndefined();
 		expect(afterDelete.hasJs).toBe(false);
@@ -264,7 +260,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			.poll(
 				async () =>
 					await page.evaluate(() =>
-						window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWARemovedBundledPlugins', '')
+						globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWARemovedBundledPlugins', '')
 					),
 				{ timeout: 10_000 },
 			)
@@ -274,21 +270,17 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			page,
 			() =>
 				page.evaluate(() => {
-					window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+					globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
 				}),
 			{ passphrase: PASSPHRASE },
 		);
 
 		expect(
-			await page.evaluate(() => Boolean(window.$tw.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite'))),
+			await page.evaluate(() => Boolean(globalThis.$tw!.wiki.getTiddler('$:/themes/tiddlywiki/snowwhite'))),
 		).toBe(true);
 	});
 
-	test('Stage B crash-recovery watchdog catches throwing boot plugin and ?safe=1 skips user plugins', async ({
-		page,
-		server,
-		diagnostics,
-	}) => {
+	test('Stage B crash-recovery watchdog catches throwing boot plugin and ?safe=1 skips user plugins', async ({ page, server, diagnostics }) => {
 		diagnostics.allowPageError(/E2E_SIMULATED_BOOT_CRASH/);
 		const wiki = await server.createWiki('plugin-crash-watchdog');
 		await unlockFreshWiki(page, wiki, PASSPHRASE);
@@ -298,12 +290,11 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		// Enable remember so pre-boot immediately attempts to boot the crashing plugin on reload
 		page.once('dialog', (d) => d.accept());
 		await page.evaluate(() => {
-			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
 		});
 		await expect
 			.poll(
-				async () =>
-					await page.evaluate(() => window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWARemembered', '')),
+				async () => await page.evaluate(() => globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWARemembered', '')),
 				{ timeout: 10_000 },
 			)
 			.toBe('yes');
@@ -314,7 +305,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 
 		// First reload hits the startup crash (recorded in localStorage bootState with crashCount >= 2 / lastError)
 		await page.evaluate(() => {
-			window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
+			globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-reload-plugins' });
 		});
 		await page.waitForFunction(
 			() => {
@@ -348,7 +339,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await waitForLocalWriteCommitted(page, { flush: true });
 		expect(
 			await page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
+				globalThis.$tw!.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
 			),
 		).toBe('yes');
 
@@ -356,7 +347,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await reloadAndWait(page, () => page.reload({ waitUntil: 'domcontentloaded' }), { passphrase: PASSPHRASE });
 		expect(
 			await page.evaluate(() =>
-				window.$tw.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
+				globalThis.$tw!.wiki.getTiddlerText('$:/config/Plugins/Disabled/$:/plugins/e2e/crash-probe.js', '')
 			),
 		).toBe('yes');
 
@@ -368,10 +359,10 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		await waitForWikiReady(page);
 
 		const inSafeMode = await page.evaluate(() => ({
-			probe: (window as any).__e2eJsProbe,
-			libLoaded: (window as any).__e2eLibLoaded,
-			safeStatus: window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWASafeMode', ''),
-			hasTiddlyPwa: Boolean(window.$tw.wiki.getTiddler('$:/plugins/mblackman/tiddlypwa')),
+			probe: globalThis.__e2eJsProbe,
+			libLoaded: globalThis.__e2eLibLoaded,
+			safeStatus: globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWASafeMode', ''),
+			hasTiddlyPwa: Boolean(globalThis.$tw!.wiki.getTiddler('$:/plugins/mblackman/tiddlypwa')),
 		}));
 		expect(inSafeMode.probe).toBeUndefined();
 		expect(inSafeMode.libLoaded).toBeUndefined();
@@ -379,10 +370,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		expect(inSafeMode.hasTiddlyPwa).toBe(true);
 	});
 
-	test('Bulk multi-plugin upload with large UTF-8 plugins survives immediate reload without corruption and self-heals missing boot records', async ({
-		page,
-		server,
-	}) => {
+	test('Bulk multi-plugin upload with large UTF-8 plugins survives immediate reload without corruption and self-heals missing boot records', async ({ page, server }) => {
 		const wiki = await server.createWiki('plugin-bulk-utf8-heal');
 		await unlockFreshWiki(page, wiki, PASSPHRASE);
 		await waitForServiceWorkerControlled(page);
@@ -418,8 +406,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 						[`${title}/startup.js`]: {
 							type: 'application/javascript',
 							'module-type': 'startup',
-							text:
-								`exports.name = "e2e-bulk-${i}";\n` +
+							text: `exports.name = "e2e-bulk-${i}";\n` +
 								`exports.synchronous = true;\n` +
 								`exports.startup = function() {\n` +
 								`  window.__e2eBulkBooted = window.__e2eBulkBooted || [];\n` +
@@ -442,12 +429,10 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 
 		const afterFirstReload = await page.evaluate((expected: Record<string, string>) => {
 			const titles = Object.keys(expected);
-			const booted = Array.isArray((window as any).__e2eBulkBooted)
-				? ((window as any).__e2eBulkBooted as string[])
-				: [];
+			const booted = Array.isArray(globalThis.__e2eBulkBooted) ? globalThis.__e2eBulkBooted : [];
 			const mismatches: string[] = [];
 			for (const title of titles) {
-				const raw = window.$tw.wiki.getTiddlerText(title, '');
+				const raw = globalThis.$tw!.wiki.getTiddlerText(title, '');
 				try {
 					const parsed = JSON.parse(raw) as { tiddlers?: Record<string, { text?: string }> };
 					const actualData = parsed?.tiddlers?.[`${title}/data`]?.text;
@@ -461,7 +446,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			return {
 				bootedCount: new Set(booted).size,
 				mismatches,
-				reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+				reloadRequired: globalThis.$tw!.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
 			};
 		}, expectedDataByTitle);
 
@@ -473,7 +458,7 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		// after host.ready = true, so poll until the coalesced snapshot summary appears (WebKit CI).
 		await expect(async () => {
 			const count = await page.evaluate(() => {
-				const raw = window.$tw.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
+				const raw = globalThis.$tw!.wiki.getTiddlerText('$:/status/TiddlyPWAPluginSnapshots', '[]');
 				try {
 					return JSON.parse(raw).length;
 				} catch {
@@ -526,8 +511,8 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 		// Click the reload banner ONCE -> all 12 plugins must boot cleanly and clear the banner
 		await clickPluginReloadBannerAndWait(page, PASSPHRASE);
 		const afterHealReload = await page.evaluate(() => ({
-			bootedCount: new Set(((window as any).__e2eBulkBooted as string[]) || []).size,
-			reloadRequired: window.$tw.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
+			bootedCount: new Set(globalThis.__e2eBulkBooted || []).size,
+			reloadRequired: globalThis.$tw!.wiki.getTiddlerText('$:/status/RequireReloadDueToPluginChange', ''),
 		}));
 		expect(afterHealReload.bootedCount).toBe(12);
 		expect(afterHealReload.reloadRequired).not.toBe('yes');

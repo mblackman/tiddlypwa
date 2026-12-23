@@ -6,7 +6,6 @@ module-type: saver
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -35,7 +34,7 @@ Formatted with `deno fmt`.
 		 * @returns {boolean}
 		 */
 		save(_text, _method, _cb, _options) {
-			if ($tw.syncadaptor.isReady()) {
+			if ($tw.syncadaptor?.isReady?.()) {
 				$tw.modal.display('$:/plugins/mblackman/tiddlypwa/save-dialog', {});
 			} else {
 				alert('No saving in TiddlyPWA installer/documentation mode!');

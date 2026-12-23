@@ -13,7 +13,8 @@ import {
 
 async function openControlPanelTiddlyPwaTab(page: Page, tabName: string): Promise<void> {
 	await page.evaluate(() => {
-		const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+		const tw = globalThis.$tw!;
+		const story = new tw.Story({ wiki: tw.wiki });
 		story.navigateTiddler('$:/ControlPanel');
 	});
 	const cpFrame = page.locator('[data-tiddler-title="$:/ControlPanel"]');
@@ -29,10 +30,7 @@ async function openControlPanelTiddlyPwaTab(page: Page, tabName: string): Promis
 }
 
 test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler Sharing', () => {
-	test('Device A revokes Device B -> Device B locks and reloads to unlock modal with local encrypted IDB preserved', async ({
-		browser,
-		server,
-	}) => {
+	test('Device A revokes Device B -> Device B locks and reloads to unlock modal with local encrypted IDB preserved', async ({ browser, server }) => {
 		test.setTimeout(120_000);
 
 		const wiki = await server.createWiki('wave4-devices');
@@ -55,8 +53,12 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			expect(await waitForSyncIdle(pageB)).toBe('synced');
 
 			// Both devices auto-registered during initial sync/SSE without manual enrollment calls
-			const deviceIdA = await pageA.evaluate(async () => (await window.$tw.syncadaptor.ensureLocalDeviceIdentity()).deviceId);
-			const deviceIdB = await pageB.evaluate(async () => (await window.$tw.syncadaptor.ensureLocalDeviceIdentity()).deviceId);
+			const deviceIdA = await pageA.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
+			const deviceIdB = await pageB.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
 			expect(deviceIdA).toBeTruthy();
 			expect(deviceIdB).toBeTruthy();
 			expect(deviceIdA).not.toBe(deviceIdB);
@@ -94,7 +96,7 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			await expect(pageB.locator('#tiddlypwa-password')).toBeVisible({ timeout: 25_000 });
 
 			// Device B must not remain unlocked in a keyless state
-			const deviceBReady = await pageB.evaluate(() => Boolean(window.$tw?.syncadaptor?.isReady?.()));
+			const deviceBReady = await pageB.evaluate(() => Boolean(globalThis.$tw?.syncadaptor?.isReady?.()));
 			expect(deviceBReady).toBe(false);
 
 			// Lock reason is recorded as 'revoked' for the post-lock notice
@@ -111,11 +113,7 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 		}
 	});
 
-	test('ZK single-tiddler share: XSS blocked, sandboxed iframe isolates parent.indexedDB, #k= scrubbed, burn-after-read returns 404', async ({
-		browser,
-		page,
-		server,
-	}) => {
+	test('ZK single-tiddler share: XSS blocked, sandboxed iframe isolates parent.indexedDB, #k= scrubbed, burn-after-read returns 404', async ({ browser, page, server }) => {
 		test.setTimeout(90_000);
 
 		const wiki = await server.createWiki('wave4-sharing');
@@ -135,7 +133,8 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 		// Navigate to the tiddler and open the ViewToolbar Share Encrypted Link dialog
 		await page.evaluate(() => {
-			const story = new window.$tw.Story({ wiki: window.$tw.wiki });
+			const tw = globalThis.$tw!;
+			const story = new tw.Story({ wiki: tw.wiki });
 			story.navigateTiddler('SharedSecurityNote');
 		});
 		const tidFrame = page.locator('[data-tiddler-title="SharedSecurityNote"]');

@@ -10,7 +10,6 @@ real wiki content instead of first rendering the app file's tiddlers and then re
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
@@ -115,6 +114,7 @@ Formatted with `deno fmt`.
 			splashEl.parentNode.removeChild(splashEl);
 			return;
 		}
+		/** @type {(fn: () => void) => unknown} */
 		const scheduleFrame = typeof globalThis.requestAnimationFrame === 'function'
 			? globalThis.requestAnimationFrame
 			: (fn) => setTimeout(fn, 0);
@@ -128,6 +128,7 @@ Formatted with `deno fmt`.
 				splashEl.removeEventListener?.('transitionend', onTransitionEnd);
 				if (splashEl.parentNode) splashEl.parentNode.removeChild(splashEl);
 			};
+			/** @param {TransitionEvent} evt */
 			const onTransitionEnd = (evt) => {
 				if (evt && evt.target !== splashEl) return;
 				if (evt && evt.propertyName && evt.propertyName !== 'opacity') return;
@@ -168,7 +169,9 @@ Formatted with `deno fmt`.
 		if (typeof document === 'undefined') return;
 
 		let settled = false;
+		/** @type {MutationObserver | null} */
 		let observer = null;
+		/** @type {ReturnType<typeof setInterval> | null} */
 		let pollTimer = null;
 		const cleanup = () => {
 			if (observer) {
@@ -224,13 +227,17 @@ Formatted with `deno fmt`.
 			try {
 				callback();
 			} catch (err) {
-				recordBootFailure(err && err.message ? err.message : String(err || 'Startup error'));
+				recordBootFailure(err instanceof Error && err.message ? err.message : String(err || 'Startup error'));
 				throw err;
 			}
 			waitForPageContainerMount(true);
 			return;
 		}
 		let released = false;
+		/**
+		 * @param {boolean} timedOut
+		 * @param {string} [failureMessage]
+		 */
 		const release = (timedOut, failureMessage) => {
 			if (released) return;
 			released = true;
@@ -245,7 +252,7 @@ Formatted with `deno fmt`.
 			try {
 				callback();
 			} catch (err) {
-				recordBootFailure(err && err.message ? err.message : String(err || 'Startup error'));
+				recordBootFailure(err instanceof Error && err.message ? err.message : String(err || 'Startup error'));
 				throw err;
 			}
 			waitForPageContainerMount(!timedOut);

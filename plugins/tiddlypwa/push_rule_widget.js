@@ -8,13 +8,12 @@ Visual $:/tags/NotificationRule builder, live dry-run preview, and Push Diagnost
 Licensed under 0BSD, see license.tid.
 Formatted with `deno fmt`.
 \*/
-/// <reference types="npm:tw5-typed" />
 (function () {
 	'use strict';
 
 	const Widget = typeof require === 'function'
 		? require('$:/core/modules/widgets/widget.js').widget
-		: function MockWidget() {};
+		: /** @type {$tw.WidgetConstructor} */ (/** @type {unknown} */ (class MockWidget {}));
 
 	const RULE_TAG = '$:/tags/NotificationRule';
 	const DEFAULT_RULE_PREFIX = '$:/config/TiddlyPWA/NotificationRules/';
@@ -55,27 +54,28 @@ Formatted with `deno fmt`.
 	 */
 
 	/**
-	 * @typedef {Object} RuleFormState
-	 * @property {string} [title]
-	 * @property {string} [ruleId]
-	 * @property {string} ['rule-id']
-	 * @property {string} [filter]
-	 * @property {string} [dateField]
-	 * @property {string} ['date-field']
-	 * @property {string} [defaultTime]
-	 * @property {string} ['default-time']
-	 * @property {number | string} [offsetMinutes]
-	 * @property {number | string} ['offset-minutes']
-	 * @property {string} [titleTemplate]
-	 * @property {string} ['title-template']
-	 * @property {string} ['notify-title']
-	 * @property {string} [bodyTemplate]
-	 * @property {string} ['body-template']
-	 * @property {string} ['notify-body']
-	 * @property {boolean} [actionableButtons]
-	 * @property {boolean} [enableActions]
-	 * @property {boolean | string} [enabled]
-	 * @property {string | string[]} [tags]
+	 * @typedef {{
+	 *   title?: string,
+	 *   ruleId?: string,
+	 *   'rule-id'?: string,
+	 *   filter?: string,
+	 *   dateField?: string,
+	 *   'date-field'?: string,
+	 *   defaultTime?: string,
+	 *   'default-time'?: string,
+	 *   offsetMinutes?: number | string,
+	 *   'offset-minutes'?: number | string,
+	 *   titleTemplate?: string,
+	 *   'title-template'?: string,
+	 *   'notify-title'?: string,
+	 *   bodyTemplate?: string,
+	 *   'body-template'?: string,
+	 *   'notify-body'?: string,
+	 *   actionableButtons?: boolean,
+	 *   enableActions?: boolean,
+	 *   enabled?: boolean | string,
+	 *   tags?: string | string[],
+	 * }} RuleFormState
 	 */
 
 	/**
@@ -536,766 +536,774 @@ Formatted with `deno fmt`.
 
 	/**
 	 * Visual Notification Rule Builder and Push Diagnostics widget (`<$tiddlypwa-push-rules/>`).
-	 * @constructor
-	 * @param {object} parseTreeNode - Widget parse tree node.
-	 * @param {object} options - Widget initialization options.
 	 */
-	function PushRulesWidget(parseTreeNode, options) {
-		this.initialise(parseTreeNode, options);
-		/** @type {HTMLElement | null} */
-		this.rootEl = null;
-		/** @type {HTMLElement | null} */
-		this.diagnosticsBodyEl = null;
-		/** @type {HTMLElement | null} */
-		this.diagnosticsFeedbackEl = null;
-		/** @type {HTMLElement | null} */
-		this.dryRunEl = null;
-		/** @type {HTMLElement | null} */
-		this.ruleListEl = null;
-		/** @type {HTMLElement | null} */
-		this.feedbackEl = null;
-		/** @type {Record<string, HTMLInputElement>} */
-		this.inputs = {};
-		/** @type {ReturnType<typeof createDefaultFormState>} */
-		this.formState = createDefaultFormState();
-		/** @type {string | null} */
-		this.editingTitle = null;
-		/** @type {number} */
-		this.diagGeneration = 0;
-	}
-
-	PushRulesWidget.prototype = new Widget();
-
-	/**
-	 * Computes widget attributes.
-	 */
-	PushRulesWidget.prototype.execute = function () {
-		// No required attributes; operates on live wiki state and browser Push/SW APIs.
-	};
-
-	/**
-	 * Sets inline feedback message under the rule builder form.
-	 * @param {string} message - Status text.
-	 * @param {'success' | 'warning' | 'danger' | 'info'} [kind='info'] - Callout variant.
-	 */
-	PushRulesWidget.prototype.setFormFeedback = function (message, kind = 'info') {
-		if (!this.feedbackEl) return;
-		if (!message) {
-			this.feedbackEl.hidden = true;
-			this.feedbackEl.textContent = '';
-			return;
+	class PushRulesWidget extends Widget {
+		/**
+		 * @param {object} parseTreeNode - Widget parse tree node.
+		 * @param {object} options - Widget initialization options.
+		 */
+		constructor(parseTreeNode, options) {
+			super(parseTreeNode, options);
+			/** @type {HTMLElement | null} */
+			this.rootEl = null;
+			/** @type {HTMLElement | null} */
+			this.diagnosticsBodyEl = null;
+			/** @type {HTMLElement | null} */
+			this.diagnosticsFeedbackEl = null;
+			/** @type {HTMLElement | null} */
+			this.dryRunEl = null;
+			/** @type {HTMLElement | null} */
+			this.ruleListEl = null;
+			/** @type {HTMLElement | null} */
+			this.feedbackEl = null;
+			/** @type {Record<string, HTMLInputElement>} */
+			this.inputs = {};
+			/** @type {ReturnType<typeof createDefaultFormState>} */
+			this.formState = createDefaultFormState();
+			/** @type {string | null} */
+			this.editingTitle = null;
+			/** @type {number} */
+			this.diagGeneration = 0;
 		}
-		const variantClass = kind === 'success'
-			? 'tiddlypwa-callout-success'
-			: kind === 'danger'
-			? 'tiddlypwa-callout-danger'
-			: kind === 'warning'
-			? 'tiddlypwa-callout-warning'
-			: 'tiddlypwa-callout-info';
-		this.feedbackEl.className = `${variantClass} tiddlypwa-push-feedback`;
-		this.feedbackEl.textContent = message;
-		this.feedbackEl.hidden = false;
-	};
-
-	/**
-	 * Populates form inputs from `this.formState`.
-	 */
-	PushRulesWidget.prototype.syncInputsFromState = function () {
-		const s = this.formState;
-		if (this.inputs.title) this.inputs.title.value = s.title;
-		if (this.inputs.ruleId) this.inputs.ruleId.value = s.ruleId;
-		if (this.inputs.filter) this.inputs.filter.value = s.filter;
-		if (this.inputs.dateField) this.inputs.dateField.value = s.dateField;
-		if (this.inputs.defaultTime) this.inputs.defaultTime.value = s.defaultTime;
-		if (this.inputs.offsetMinutes) this.inputs.offsetMinutes.value = s.offsetMinutes;
-		if (this.inputs.titleTemplate) this.inputs.titleTemplate.value = s.titleTemplate;
-		if (this.inputs.bodyTemplate) this.inputs.bodyTemplate.value = s.bodyTemplate;
-		if (this.inputs.actionableButtons) this.inputs.actionableButtons.checked = Boolean(s.actionableButtons);
-	};
-
-	/**
-	 * Reads current form input values into `this.formState`.
-	 */
-	PushRulesWidget.prototype.readStateFromInputs = function () {
-		const inp = this.inputs;
-		if (inp.title) this.formState.title = inp.title.value;
-		if (inp.ruleId) this.formState.ruleId = inp.ruleId.value;
-		if (inp.filter) this.formState.filter = inp.filter.value;
-		if (inp.dateField) this.formState.dateField = inp.dateField.value;
-		if (inp.defaultTime) this.formState.defaultTime = inp.defaultTime.value;
-		if (inp.offsetMinutes) this.formState.offsetMinutes = inp.offsetMinutes.value;
-		if (inp.titleTemplate) this.formState.titleTemplate = inp.titleTemplate.value;
-		if (inp.bodyTemplate) this.formState.bodyTemplate = inp.bodyTemplate.value;
-		if (inp.actionableButtons) this.formState.actionableButtons = inp.actionableButtons.checked;
-	};
-
-	/**
-	 * Evaluates the current form state and updates the live dry-run preview DOM.
-	 */
-	PushRulesWidget.prototype.updateDryRunPreview = function () {
-		if (!this.dryRunEl) return;
-		const doc = this.document;
-		this.dryRunEl.textContent = '';
-
-		const result = evaluateRuleDryRun(this.formState, this.wiki, Date.now(), DEFAULT_DRY_RUN_LIMIT);
-
-		const headerRow = createEl(doc, 'div', 'tiddlypwa-push-preview-head');
-		headerRow.appendChild(createEl(doc, 'strong', '', 'Live Dry-Run Preview (Next 5 Triggers)'));
-		const countText = result.valid
-			? `Showing ${result.matches.length} of ${result.totalMatched} upcoming trigger${
-				result.totalMatched === 1 ? '' : 's'
-			}`
-			: 'Validation required';
-		const countBadge = createEl(doc, 'span', 'tiddlypwa-push-count-badge', countText);
-		countBadge.setAttribute('data-testid', 'push-rule-match-count');
-		headerRow.appendChild(countBadge);
-		this.dryRunEl.appendChild(headerRow);
-
-		if (result.errors.length > 0) {
-			const errBox = createEl(doc, 'div', 'tiddlypwa-callout-danger tiddlypwa-push-messages');
-			errBox.setAttribute('data-testid', 'push-rule-errors');
-			errBox.setAttribute('role', 'alert');
-			for (const msg of result.errors) {
-				errBox.appendChild(createEl(doc, 'div', '', msg));
-			}
-			this.dryRunEl.appendChild(errBox);
-		}
-
-		if (result.warnings.length > 0) {
-			const warnBox = createEl(doc, 'div', 'tiddlypwa-callout-warning tiddlypwa-push-messages');
-			warnBox.setAttribute('data-testid', 'push-rule-warnings');
-			for (const msg of result.warnings.slice(0, 5)) {
-				warnBox.appendChild(createEl(doc, 'div', '', msg));
-			}
-			if (result.warnings.length > 5) {
-				warnBox.appendChild(
-					createEl(doc, 'div', 'tiddlypwa-text-muted', `+ ${result.warnings.length - 5} more warning(s)`),
-				);
-			}
-			this.dryRunEl.appendChild(warnBox);
-		}
-
-		const list = createEl(doc, 'ul', 'tiddlypwa-push-preview-list');
-		list.setAttribute('data-testid', 'push-rule-preview-list');
-
-		if (result.valid && result.matches.length === 0) {
-			const emptyItem = createEl(
-				doc,
-				'li',
-				'tiddlypwa-push-preview-empty',
-				'No upcoming triggers matched. Check your filter, date field, or tiddler due dates.',
-			);
-			list.appendChild(emptyItem);
-		} else {
-			for (const item of result.matches) {
-				const li = createEl(doc, 'li', 'tiddlypwa-push-preview-item');
-				li.setAttribute('data-testid', 'push-rule-preview-item');
-				li.setAttribute('data-fire-at-iso', item.fireAtIso);
-				li.setAttribute('data-tiddler-title', item.title);
-
-				const topRow = createEl(doc, 'div', 'tiddlypwa-push-preview-top');
-				topRow.appendChild(createEl(doc, 'span', 'tiddlypwa-push-preview-title', item.renderedTitle));
-				const timeEl = createEl(doc, 'time', 'tiddlypwa-push-preview-time', formatLocalTimestamp(item.fireAtMs));
-				timeEl.setAttribute('datetime', item.fireAtIso);
-				topRow.appendChild(timeEl);
-				li.appendChild(topRow);
-
-				if (item.renderedBody) {
-					li.appendChild(createEl(doc, 'div', 'tiddlypwa-push-preview-body', item.renderedBody));
-				}
-
-				const metaEl = createEl(
-					doc,
-					'div',
-					'tiddlypwa-push-preview-meta',
-					`Tiddler: ${item.title} | UTC: ${item.fireAtIso}`,
-				);
-				li.appendChild(metaEl);
-
-				list.appendChild(li);
-			}
-		}
-
-		this.dryRunEl.appendChild(list);
-	};
-
-	/**
-	 * Saves the current form state as a `$:/tags/NotificationRule` tiddler in `$tw.wiki`.
-	 */
-	PushRulesWidget.prototype.handleSaveRule = function () {
-		this.readStateFromInputs();
-		const dryRun = evaluateRuleDryRun(this.formState, this.wiki, Date.now(), DEFAULT_DRY_RUN_LIMIT);
-		if (!dryRun.valid) {
-			this.setFormFeedback(dryRun.errors.join(' '), 'danger');
-			this.updateDryRunPreview();
-			return;
-		}
-
-		const existing = this.editingTitle ? this.wiki.getTiddler(this.editingTitle) : null;
-		const builtFields = buildRuleTiddlerFields({
-			...this.formState,
-			tags: existing && existing.fields ? /** @type {string | string[]} */ (existing.fields.tags) : undefined,
-		});
-
-		/** @type {Record<string, unknown>} */
-		const nextFields = existing && existing.fields ? Object.assign({}, existing.fields, builtFields) : builtFields;
-		if (!this.formState.actionableButtons) {
-			delete nextFields['actions-json'];
-		}
-		delete nextFields.disabled;
-
-		this.wiki.addTiddler(nextFields);
-		this.editingTitle = builtFields.title;
-		this.formState.title = builtFields.title;
-		this.formState.ruleId = builtFields['rule-id'];
-		this.syncInputsFromState();
-
-		this.setFormFeedback(
-			`Saved rule "${builtFields.title}" (${dryRun.totalMatched} upcoming trigger${
-				dryRun.totalMatched === 1 ? '' : 's'
-			}).`,
-			'success',
-		);
-		this.renderRuleList();
-		this.updateDryRunPreview();
-	};
-
-	/**
-	 * Loads an existing `$:/tags/NotificationRule` tiddler into the form for editing.
-	 * @param {string} ruleTitle - Tiddler title to edit.
-	 */
-	PushRulesWidget.prototype.loadRuleForEdit = function (ruleTitle) {
-		const tiddler = this.wiki.getTiddler(ruleTitle);
-		if (!tiddler || !tiddler.fields) return;
-		const f = /** @type {Record<string, unknown>} */ (tiddler.fields);
-		const rawActions = typeof f['actions-json'] === 'string' ? f['actions-json'].trim() : '';
-		this.editingTitle = ruleTitle;
-		this.formState = {
-			title: ruleTitle,
-			ruleId: String(f['rule-id'] || ''),
-			filter: String(f.filter || DEFAULT_FILTER),
-			dateField: String(f['date-field'] || DEFAULT_DATE_FIELD),
-			defaultTime: String(f['default-time'] || DEFAULT_TIME),
-			offsetMinutes: String(f['offset-minutes'] ?? '0'),
-			titleTemplate: String(f['title-template'] || f['notify-title'] || DEFAULT_TITLE_TEMPLATE),
-			bodyTemplate: String(f['body-template'] || f['notify-body'] || ''),
-			actionableButtons: rawActions.length > 0,
-			enabled: f.disabled !== 'yes' && f.enabled !== 'no',
-		};
-		this.syncInputsFromState();
-		this.setFormFeedback(`Editing rule "${ruleTitle}".`, 'info');
-		this.updateDryRunPreview();
-	};
-
-	/**
-	 * Renders the list of existing `$:/tags/NotificationRule` tiddlers with edit/toggle/delete controls.
-	 */
-	PushRulesWidget.prototype.renderRuleList = function () {
-		if (!this.ruleListEl) return;
-		const doc = this.document;
-		this.ruleListEl.textContent = '';
-
-		const ruleTitles = this.wiki.filterTiddlers(
-			`[all[tiddlers+shadows]tag[${RULE_TAG}]!has[draft.of]sort[title]]`,
-		);
-
-		if (ruleTitles.length === 0) {
-			this.ruleListEl.appendChild(
-				createEl(doc, 'p', 'tiddlypwa-text-muted', 'No notification rules saved yet. Create one above.'),
-			);
-			return;
-		}
-
-		for (const ruleTitle of ruleTitles) {
-			const tiddler = this.wiki.getTiddler(ruleTitle);
-			if (!tiddler || !tiddler.fields) continue;
-			const f = /** @type {Record<string, unknown>} */ (tiddler.fields);
-			const isEnabled = f.disabled !== 'yes' && f.enabled !== 'no';
-
-			const card = createEl(doc, 'div', 'tiddlypwa-push-rule-card');
-			card.setAttribute('data-testid', 'push-rule-item');
-			card.setAttribute('data-rule-title', ruleTitle);
-
-			const head = createEl(doc, 'div', 'tiddlypwa-push-rule-head');
-			const titleWrap = createEl(doc, 'div', 'tiddlypwa-push-rule-title-wrap');
-			titleWrap.appendChild(createEl(doc, 'strong', 'tiddlypwa-push-rule-name', ruleTitle));
-
-			const badge = createEl(
-				doc,
-				'span',
-				`tiddlypwa-push-badge ${isEnabled ? 'tiddlypwa-push-badge-ok' : 'tiddlypwa-push-badge-muted'}`,
-				isEnabled ? 'Enabled' : 'Disabled',
-			);
-			titleWrap.appendChild(badge);
-			head.appendChild(titleWrap);
-
-			const actions = createEl(doc, 'div', 'tiddlypwa-push-rule-actions');
-
-			const editBtn = createEl(doc, 'button', 'tc-btn-small', 'Edit');
-			editBtn.setAttribute('type', 'button');
-			editBtn.setAttribute('data-testid', 'push-rule-edit-btn');
-			editBtn.addEventListener('click', () => {
-				this.loadRuleForEdit(ruleTitle);
-			});
-			actions.appendChild(editBtn);
-
-			const toggleBtn = createEl(doc, 'button', 'tc-btn-small', isEnabled ? 'Disable' : 'Enable');
-			toggleBtn.setAttribute('type', 'button');
-			toggleBtn.setAttribute('data-testid', 'push-rule-toggle-btn');
-			toggleBtn.addEventListener('click', () => {
-				const updated = Object.assign({}, f, {
-					title: ruleTitle,
-					enabled: isEnabled ? 'no' : 'yes',
-				});
-				delete updated.disabled;
-				this.wiki.addTiddler(updated);
-				this.renderRuleList();
-			});
-			actions.appendChild(toggleBtn);
-
-			const deleteBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-danger', 'Delete');
-			deleteBtn.setAttribute('type', 'button');
-			deleteBtn.setAttribute('data-testid', 'push-rule-delete-btn');
-			deleteBtn.addEventListener('click', () => {
-				this.wiki.deleteTiddler(ruleTitle);
-				if (this.editingTitle === ruleTitle) {
-					this.editingTitle = null;
-				}
-				this.setFormFeedback(`Deleted rule "${ruleTitle}".`, 'info');
-				this.renderRuleList();
-			});
-			actions.appendChild(deleteBtn);
-
-			head.appendChild(actions);
-			card.appendChild(head);
-
-			const meta = createEl(
-				doc,
-				'div',
-				'tiddlypwa-push-rule-meta',
-				`Filter: ${String(f.filter || '')} | Field: ${String(f['date-field'] || DEFAULT_DATE_FIELD)} | Time: ${
-					String(f['default-time'] || DEFAULT_TIME)
-				} | Offset: ${String(f['offset-minutes'] ?? '0')}m`,
-			);
-			card.appendChild(meta);
-
-			this.ruleListEl.appendChild(card);
-		}
-	};
-
-	/**
-	 * Queries browser Service Worker, PushManager, and wiki status tiddlers to render Push Diagnostics.
-	 */
-	PushRulesWidget.prototype.refreshDiagnostics = async function () {
-		if (!this.diagnosticsBodyEl) return;
-		const gen = ++this.diagGeneration;
-		const doc = this.document;
-
-		const serverCountRaw = Number(this.wiki.getTiddlerText(STATUS_SERVER_COUNT, '0').trim());
-		const serverCount = Number.isFinite(serverCountRaw) ? serverCountRaw : 0;
-
-		const browserPushSupported = typeof navigator !== 'undefined' &&
-			'serviceWorker' in navigator &&
-			typeof globalThis.PushManager !== 'undefined' &&
-			typeof globalThis.Notification !== 'undefined' &&
-			Boolean(globalThis.isSecureContext);
-
-		const wikiSupported = this.wiki.getTiddlerText(STATUS_PUSH_SUPPORTED, '').trim();
-		const pushSupported = wikiSupported ? wikiSupported === 'yes' : browserPushSupported;
-
-		const wikiPerm = this.wiki.getTiddlerText(STATUS_PUSH_PERMISSION, '').trim();
-		const permission = wikiPerm ||
-			(typeof globalThis.Notification !== 'undefined' ? globalThis.Notification.permission : 'unsupported');
-
-		const wikiSubscribed = this.wiki.getTiddlerText(STATUS_PUSH_SUBSCRIBED, '').trim();
-
-		let swState = 'Unsupported';
-		let subscribedState = wikiSubscribed === 'yes' ? 'Subscribed' : 'Not subscribed';
-		let vapidState = 'Unavailable';
-
-		if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
-			try {
-				const reg = await navigator.serviceWorker.getRegistration();
-				if (!reg) {
-					swState = 'Not registered';
-				} else if (reg.active) {
-					swState = 'Active';
-				} else if (reg.waiting) {
-					swState = 'Waiting';
-				} else if (reg.installing) {
-					swState = 'Installing';
-				} else {
-					swState = 'Registered';
-				}
-
-				if (reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function') {
-					const sub = await reg.pushManager.getSubscription();
-					if (sub) {
-						subscribedState = 'Subscribed';
-						vapidState = sub.options && sub.options.applicationServerKey ? 'Configured (active key)' : 'Active';
-					} else {
-						subscribedState = wikiSubscribed === 'yes' ? 'Subscribed' : 'Not subscribed';
-						vapidState = serverCount > 0 ? 'Ready on server (not subscribed)' : 'Requires sync server';
-					}
-				}
-			} catch (_err) {
-				swState = 'Unavailable';
-			}
-		}
-
-		if (gen !== this.diagGeneration || !this.diagnosticsBodyEl) return;
-		this.diagnosticsBodyEl.textContent = '';
-
-		const grid = createEl(doc, 'div', 'tiddlypwa-push-diag-grid');
 
 		/**
-		 * Appends a single diagnostic metric card.
-		 * @param {string} label
-		 * @param {string} value
-		 * @param {string} testId
-		 * @param {'ok' | 'warn' | 'muted'} tone
+		 * Computes widget attributes.
 		 */
-		const addDiagCard = (label, value, testId, tone) => {
-			const card = createEl(doc, 'div', 'tiddlypwa-push-diag-card');
-			card.setAttribute('data-testid', testId);
-			card.appendChild(createEl(doc, 'div', 'tiddlypwa-push-diag-label', label));
-			const badgeClass = tone === 'ok'
-				? 'tiddlypwa-push-badge tiddlypwa-push-badge-ok'
-				: tone === 'warn'
-				? 'tiddlypwa-push-badge tiddlypwa-push-badge-warn'
-				: 'tiddlypwa-push-badge tiddlypwa-push-badge-muted';
-			card.appendChild(createEl(doc, 'span', badgeClass, value));
-			grid.appendChild(card);
-		};
-
-		addDiagCard(
-			'Push Support',
-			pushSupported ? 'Supported' : 'Not supported',
-			'push-diag-supported',
-			pushSupported ? 'ok' : 'warn',
-		);
-		addDiagCard(
-			'Permission',
-			permission,
-			'push-diag-permission',
-			permission === 'granted' ? 'ok' : permission === 'denied' ? 'warn' : 'muted',
-		);
-		addDiagCard(
-			'Service Worker',
-			swState,
-			'push-diag-sw',
-			swState === 'Active' ? 'ok' : swState === 'Not registered' ? 'muted' : 'warn',
-		);
-		addDiagCard(
-			'Subscription',
-			subscribedState,
-			'push-diag-subscription',
-			subscribedState === 'Subscribed' ? 'ok' : 'muted',
-		);
-		addDiagCard(
-			'VAPID Key',
-			vapidState,
-			'push-diag-vapid',
-			vapidState.startsWith('Configured') ? 'ok' : 'muted',
-		);
-
-		this.diagnosticsBodyEl.appendChild(grid);
-
-		const pushResult = this.wiki.getTiddlerText(STATUS_PUSH_RESULT, '').trim();
-		if (this.diagnosticsFeedbackEl && pushResult) {
-			this.diagnosticsFeedbackEl.textContent = pushResult;
-			this.diagnosticsFeedbackEl.hidden = false;
+		execute() {
+			// No required attributes; operates on live wiki state and browser Push/SW APIs.
 		}
-	};
 
-	/**
-	 * Builds a labeled text/number/time field and registers the input in `this.inputs`.
-	 * @param {Document} doc
-	 * @param {string} key
-	 * @param {string} labelText
-	 * @param {string} testId
-	 * @param {string} inputType
-	 * @param {string} placeholder
-	 * @returns {HTMLElement}
-	 */
-	PushRulesWidget.prototype.createFormField = function (doc, key, labelText, testId, inputType, placeholder) {
-		const wrap = createEl(doc, 'label', 'tiddlypwa-push-field');
-		wrap.appendChild(createEl(doc, 'span', 'tiddlypwa-push-field-label', labelText));
-		const input = doc.createElement('input');
-		input.type = inputType;
-		input.className = 'tiddlypwa-push-input';
-		input.placeholder = placeholder;
-		input.setAttribute('data-testid', testId);
-		input.addEventListener('input', () => {
-			this.readStateFromInputs();
-			this.updateDryRunPreview();
-		});
-		input.addEventListener('change', () => {
-			this.readStateFromInputs();
-			this.updateDryRunPreview();
-		});
-		this.inputs[key] = input;
-		wrap.appendChild(input);
-		return wrap;
-	};
-
-	/**
-	 * Renders the full Push Rule Builder, Live Dry-Run Preview, Existing Rules, and Diagnostics Panel.
-	 * @param {HTMLElement} parent - Parent container element.
-	 * @param {Node | null} nextSibling - Reference sibling node.
-	 */
-	PushRulesWidget.prototype.render = function (parent, nextSibling) {
-		this.parentDomNode = parent;
-		this.computeAttributes();
-		this.execute();
-
-		const doc = this.document;
-		const root = createEl(doc, 'div', 'tiddlypwa-push-rules-root');
-		root.setAttribute('data-testid', 'push-rules-root');
-
-		// 1. Visual Notification Rule Builder section
-		const builderSection = createEl(doc, 'section', 'tiddlypwa-push-section');
-		builderSection.setAttribute('data-testid', 'push-rule-builder');
-		builderSection.appendChild(createEl(doc, 'h3', 'tiddlypwa-push-heading', 'Notification Rule Builder'));
-		builderSection.appendChild(
-			createEl(
-				doc,
-				'p',
-				'tiddlypwa-text-muted',
-				'Author $:/tags/NotificationRule tiddlers visually and preview the next 5 upcoming trigger timestamps before saving.',
-			),
-		);
-
-		const formGrid = createEl(doc, 'div', 'tiddlypwa-push-form-grid');
-		formGrid.appendChild(
-			this.createFormField(
-				doc,
-				'title',
-				'Rule Tiddler Title',
-				'push-rule-title',
-				'text',
-				'$:/config/TiddlyPWA/NotificationRules/task-due',
-			),
-		);
-		formGrid.appendChild(
-			this.createFormField(doc, 'ruleId', 'Rule ID', 'push-rule-id', 'text', 'task-due'),
-		);
-		formGrid.appendChild(
-			this.createFormField(
-				doc,
-				'filter',
-				'TiddlyWiki Filter Expression',
-				'push-rule-filter',
-				'text',
-				DEFAULT_FILTER,
-			),
-		);
-		formGrid.appendChild(
-			this.createFormField(doc, 'dateField', 'Date Field', 'push-rule-date-field', 'text', DEFAULT_DATE_FIELD),
-		);
-		formGrid.appendChild(
-			this.createFormField(doc, 'defaultTime', 'Default Time (HH:MM)', 'push-rule-default-time', 'text', DEFAULT_TIME),
-		);
-		formGrid.appendChild(
-			this.createFormField(
-				doc,
-				'offsetMinutes',
-				'Lead Time / Offset (minutes)',
-				'push-rule-offset-minutes',
-				'number',
-				'-15',
-			),
-		);
-		formGrid.appendChild(
-			this.createFormField(
-				doc,
-				'titleTemplate',
-				'Notification Title Template',
-				'push-rule-title-template',
-				'text',
-				DEFAULT_TITLE_TEMPLATE,
-			),
-		);
-		formGrid.appendChild(
-			this.createFormField(
-				doc,
-				'bodyTemplate',
-				'Notification Body Template',
-				'push-rule-body-template',
-				'text',
-				DEFAULT_BODY_TEMPLATE,
-			),
-		);
-		builderSection.appendChild(formGrid);
-
-		const toggleRow = createEl(doc, 'label', 'tiddlypwa-push-checkbox-row');
-		const actionsCheckbox = doc.createElement('input');
-		actionsCheckbox.type = 'checkbox';
-		actionsCheckbox.className = 'tiddlypwa-push-checkbox';
-		actionsCheckbox.setAttribute('data-testid', 'push-rule-actions-toggle');
-		actionsCheckbox.addEventListener('change', () => {
-			this.readStateFromInputs();
-		});
-		this.inputs.actionableButtons = actionsCheckbox;
-		toggleRow.appendChild(actionsCheckbox);
-		toggleRow.appendChild(
-			createEl(doc, 'span', '', 'Include actionable notification buttons (Open & Snooze 1h)'),
-		);
-		builderSection.appendChild(toggleRow);
-
-		const actionBar = createEl(doc, 'div', 'tiddlypwa-push-actions');
-		const saveBtn = createEl(doc, 'button', 'tiddlypwa-btn-primary tiddlypwa-push-btn-inline', 'Save Rule');
-		saveBtn.setAttribute('type', 'button');
-		saveBtn.setAttribute('data-testid', 'push-rule-save-btn');
-		saveBtn.addEventListener('click', () => {
-			this.handleSaveRule();
-		});
-		actionBar.appendChild(saveBtn);
-
-		const resetBtn = createEl(doc, 'button', 'tiddlypwa-btn-secondary tiddlypwa-push-btn-inline', 'New Rule');
-		resetBtn.setAttribute('type', 'button');
-		resetBtn.setAttribute('data-testid', 'push-rule-reset-btn');
-		resetBtn.addEventListener('click', () => {
-			this.editingTitle = null;
-			this.formState = createDefaultFormState();
-			this.syncInputsFromState();
-			this.setFormFeedback('', 'info');
-			this.updateDryRunPreview();
-		});
-		actionBar.appendChild(resetBtn);
-		builderSection.appendChild(actionBar);
-
-		const feedbackEl = createEl(doc, 'div', 'tiddlypwa-callout-info tiddlypwa-push-feedback');
-		feedbackEl.setAttribute('data-testid', 'push-rule-feedback');
-		feedbackEl.setAttribute('role', 'status');
-		feedbackEl.hidden = true;
-		this.feedbackEl = feedbackEl;
-		builderSection.appendChild(feedbackEl);
-
-		// Live dry-run preview box
-		const dryRunEl = createEl(doc, 'div', 'tiddlypwa-push-preview');
-		dryRunEl.setAttribute('data-testid', 'push-rule-dry-run');
-		this.dryRunEl = dryRunEl;
-		builderSection.appendChild(dryRunEl);
-
-		root.appendChild(builderSection);
-
-		// 2. Existing saved rules list
-		const listSection = createEl(doc, 'section', 'tiddlypwa-push-section');
-		listSection.appendChild(createEl(doc, 'h4', 'tiddlypwa-push-subheading', 'Saved Notification Rules'));
-		const ruleListEl = createEl(doc, 'div', 'tiddlypwa-push-rule-list');
-		ruleListEl.setAttribute('data-testid', 'push-rule-list');
-		this.ruleListEl = ruleListEl;
-		listSection.appendChild(ruleListEl);
-		root.appendChild(listSection);
-
-		// 3. Push Diagnostics Panel
-		const diagSection = createEl(doc, 'section', 'tiddlypwa-push-section');
-		diagSection.setAttribute('data-testid', 'push-diagnostics-panel');
-
-		const diagHead = createEl(doc, 'div', 'tiddlypwa-push-diag-head');
-		diagHead.appendChild(createEl(doc, 'h3', 'tiddlypwa-push-heading', 'Push Diagnostics'));
-		const diagActions = createEl(doc, 'div', 'tiddlypwa-push-rule-actions');
-
-		const refreshDiagBtn = createEl(doc, 'button', 'tc-btn-small', 'Refresh');
-		refreshDiagBtn.setAttribute('type', 'button');
-		refreshDiagBtn.setAttribute('data-testid', 'push-diag-refresh-btn');
-		refreshDiagBtn.addEventListener('click', () => {
-			this.refreshDiagnostics();
-		});
-		diagActions.appendChild(refreshDiagBtn);
-
-		const testPushBtn = createEl(
-			doc,
-			'button',
-			'tiddlypwa-btn-secondary tiddlypwa-push-btn-inline',
-			'Send Test Notification',
-		);
-		testPushBtn.setAttribute('type', 'button');
-		testPushBtn.setAttribute('data-testid', 'push-diag-test-btn');
-		testPushBtn.addEventListener('click', () => {
-			const serverCount = Number(this.wiki.getTiddlerText(STATUS_SERVER_COUNT, '0').trim());
-			if (!Number.isFinite(serverCount) || serverCount <= 0) {
-				if (this.diagnosticsFeedbackEl) {
-					this.diagnosticsFeedbackEl.textContent =
-						'No sync server configured yet. Add a sync server in Synchronization to deliver remote Web Push test notifications.';
-					this.diagnosticsFeedbackEl.hidden = false;
-				}
+		/**
+		 * Sets inline feedback message under the rule builder form.
+		 * @param {string} message - Status text.
+		 * @param {'success' | 'warning' | 'danger' | 'info'} [kind='info'] - Callout variant.
+		 */
+		setFormFeedback(message, kind = 'info') {
+			if (!this.feedbackEl) return;
+			if (!message) {
+				this.feedbackEl.hidden = true;
+				this.feedbackEl.textContent = '';
 				return;
 			}
-			this.dispatchEvent({ type: 'tiddlypwa-test-push' });
-			if (this.diagnosticsFeedbackEl) {
-				this.diagnosticsFeedbackEl.textContent = 'Test notification requested via TiddlyPWA sync server.';
-				this.diagnosticsFeedbackEl.hidden = false;
-			}
-		});
-		diagActions.appendChild(testPushBtn);
-		diagHead.appendChild(diagActions);
-		diagSection.appendChild(diagHead);
-
-		const diagBody = createEl(doc, 'div', 'tiddlypwa-push-diag-body');
-		this.diagnosticsBodyEl = diagBody;
-		diagSection.appendChild(diagBody);
-
-		const diagFeedback = createEl(doc, 'div', 'tiddlypwa-text-muted tiddlypwa-push-diag-feedback');
-		diagFeedback.setAttribute('data-testid', 'push-diag-feedback');
-		diagFeedback.setAttribute('role', 'status');
-		diagFeedback.hidden = true;
-		this.diagnosticsFeedbackEl = diagFeedback;
-		diagSection.appendChild(diagFeedback);
-
-		root.appendChild(diagSection);
-
-		this.rootEl = root;
-		parent.insertBefore(root, nextSibling);
-		this.domNodes.push(root);
-
-		this.syncInputsFromState();
-		this.updateDryRunPreview();
-		this.renderRuleList();
-		this.refreshDiagnostics();
-	};
-
-	/**
-	 * Selectively refreshes diagnostics, rule list, or dry-run preview without clobbering form inputs.
-	 * @param {Record<string, unknown>} changedTiddlers - Map of changed tiddler titles.
-	 * @returns {boolean}
-	 */
-	PushRulesWidget.prototype.refresh = function (changedTiddlers) {
-		if (!this.rootEl) return false;
-		const keys = Object.keys(changedTiddlers || {});
-		if (keys.length === 0) return false;
-
-		let diagChanged = false;
-		let contentChanged = false;
-
-		for (const title of keys) {
-			if (
-				title === STATUS_PUSH_SUPPORTED ||
-				title === STATUS_PUSH_SUBSCRIBED ||
-				title === STATUS_PUSH_PERMISSION ||
-				title === STATUS_PUSH_RESULT ||
-				title === STATUS_SERVER_COUNT
-			) {
-				diagChanged = true;
-			} else if (
-				!title.startsWith('$:/temp/') &&
-				!title.startsWith('$:/state/') &&
-				!title.startsWith('$:/status/')
-			) {
-				contentChanged = true;
-			}
+			const variantClass = kind === 'success'
+				? 'tiddlypwa-callout-success'
+				: kind === 'danger'
+				? 'tiddlypwa-callout-danger'
+				: kind === 'warning'
+				? 'tiddlypwa-callout-warning'
+				: 'tiddlypwa-callout-info';
+			this.feedbackEl.className = `${variantClass} tiddlypwa-push-feedback`;
+			this.feedbackEl.textContent = message;
+			this.feedbackEl.hidden = false;
 		}
 
-		if (diagChanged) {
-			this.refreshDiagnostics();
+		/**
+		 * Populates form inputs from `this.formState`.
+		 */
+		syncInputsFromState() {
+			const s = this.formState;
+			if (this.inputs.title) this.inputs.title.value = s.title;
+			if (this.inputs.ruleId) this.inputs.ruleId.value = s.ruleId;
+			if (this.inputs.filter) this.inputs.filter.value = s.filter;
+			if (this.inputs.dateField) this.inputs.dateField.value = s.dateField;
+			if (this.inputs.defaultTime) this.inputs.defaultTime.value = s.defaultTime;
+			if (this.inputs.offsetMinutes) this.inputs.offsetMinutes.value = s.offsetMinutes;
+			if (this.inputs.titleTemplate) this.inputs.titleTemplate.value = s.titleTemplate;
+			if (this.inputs.bodyTemplate) this.inputs.bodyTemplate.value = s.bodyTemplate;
+			if (this.inputs.actionableButtons) this.inputs.actionableButtons.checked = Boolean(s.actionableButtons);
 		}
-		if (contentChanged) {
+
+		/**
+		 * Reads current form input values into `this.formState`.
+		 */
+		readStateFromInputs() {
+			const inp = this.inputs;
+			if (inp.title) this.formState.title = inp.title.value;
+			if (inp.ruleId) this.formState.ruleId = inp.ruleId.value;
+			if (inp.filter) this.formState.filter = inp.filter.value;
+			if (inp.dateField) this.formState.dateField = inp.dateField.value;
+			if (inp.defaultTime) this.formState.defaultTime = inp.defaultTime.value;
+			if (inp.offsetMinutes) this.formState.offsetMinutes = inp.offsetMinutes.value;
+			if (inp.titleTemplate) this.formState.titleTemplate = inp.titleTemplate.value;
+			if (inp.bodyTemplate) this.formState.bodyTemplate = inp.bodyTemplate.value;
+			if (inp.actionableButtons) this.formState.actionableButtons = inp.actionableButtons.checked;
+		}
+
+		/**
+		 * Evaluates the current form state and updates the live dry-run preview DOM.
+		 */
+		updateDryRunPreview() {
+			if (!this.dryRunEl) return;
+			const doc = this.document;
+			this.dryRunEl.textContent = '';
+
+			const result = evaluateRuleDryRun(this.formState, this.wiki, Date.now(), DEFAULT_DRY_RUN_LIMIT);
+
+			const headerRow = createEl(doc, 'div', 'tiddlypwa-push-preview-head');
+			headerRow.appendChild(createEl(doc, 'strong', '', 'Live Dry-Run Preview (Next 5 Triggers)'));
+			const countText = result.valid
+				? `Showing ${result.matches.length} of ${result.totalMatched} upcoming trigger${
+					result.totalMatched === 1 ? '' : 's'
+				}`
+				: 'Validation required';
+			const countBadge = createEl(doc, 'span', 'tiddlypwa-push-count-badge', countText);
+			countBadge.setAttribute('data-testid', 'push-rule-match-count');
+			headerRow.appendChild(countBadge);
+			this.dryRunEl.appendChild(headerRow);
+
+			if (result.errors.length > 0) {
+				const errBox = createEl(doc, 'div', 'tiddlypwa-callout-danger tiddlypwa-push-messages');
+				errBox.setAttribute('data-testid', 'push-rule-errors');
+				errBox.setAttribute('role', 'alert');
+				for (const msg of result.errors) {
+					errBox.appendChild(createEl(doc, 'div', '', msg));
+				}
+				this.dryRunEl.appendChild(errBox);
+			}
+
+			if (result.warnings.length > 0) {
+				const warnBox = createEl(doc, 'div', 'tiddlypwa-callout-warning tiddlypwa-push-messages');
+				warnBox.setAttribute('data-testid', 'push-rule-warnings');
+				for (const msg of result.warnings.slice(0, 5)) {
+					warnBox.appendChild(createEl(doc, 'div', '', msg));
+				}
+				if (result.warnings.length > 5) {
+					warnBox.appendChild(
+						createEl(doc, 'div', 'tiddlypwa-text-muted', `+ ${result.warnings.length - 5} more warning(s)`),
+					);
+				}
+				this.dryRunEl.appendChild(warnBox);
+			}
+
+			const list = createEl(doc, 'ul', 'tiddlypwa-push-preview-list');
+			list.setAttribute('data-testid', 'push-rule-preview-list');
+
+			if (result.valid && result.matches.length === 0) {
+				const emptyItem = createEl(
+					doc,
+					'li',
+					'tiddlypwa-push-preview-empty',
+					'No upcoming triggers matched. Check your filter, date field, or tiddler due dates.',
+				);
+				list.appendChild(emptyItem);
+			} else {
+				for (const item of result.matches) {
+					const li = createEl(doc, 'li', 'tiddlypwa-push-preview-item');
+					li.setAttribute('data-testid', 'push-rule-preview-item');
+					li.setAttribute('data-fire-at-iso', item.fireAtIso);
+					li.setAttribute('data-tiddler-title', item.title);
+
+					const topRow = createEl(doc, 'div', 'tiddlypwa-push-preview-top');
+					topRow.appendChild(createEl(doc, 'span', 'tiddlypwa-push-preview-title', item.renderedTitle));
+					const timeEl = createEl(doc, 'time', 'tiddlypwa-push-preview-time', formatLocalTimestamp(item.fireAtMs));
+					timeEl.setAttribute('datetime', item.fireAtIso);
+					topRow.appendChild(timeEl);
+					li.appendChild(topRow);
+
+					if (item.renderedBody) {
+						li.appendChild(createEl(doc, 'div', 'tiddlypwa-push-preview-body', item.renderedBody));
+					}
+
+					const metaEl = createEl(
+						doc,
+						'div',
+						'tiddlypwa-push-preview-meta',
+						`Tiddler: ${item.title} | UTC: ${item.fireAtIso}`,
+					);
+					li.appendChild(metaEl);
+
+					list.appendChild(li);
+				}
+			}
+
+			this.dryRunEl.appendChild(list);
+		}
+
+		/**
+		 * Saves the current form state as a `$:/tags/NotificationRule` tiddler in `$tw.wiki`.
+		 */
+		handleSaveRule() {
+			this.readStateFromInputs();
+			const dryRun = evaluateRuleDryRun(this.formState, this.wiki, Date.now(), DEFAULT_DRY_RUN_LIMIT);
+			if (!dryRun.valid) {
+				this.setFormFeedback(dryRun.errors.join(' '), 'danger');
+				this.updateDryRunPreview();
+				return;
+			}
+
+			const existing = this.editingTitle ? this.wiki.getTiddler(this.editingTitle) : null;
+			const builtFields = buildRuleTiddlerFields({
+				...this.formState,
+				tags: existing && existing.fields ? /** @type {string | string[]} */ (existing.fields.tags) : undefined,
+			});
+
+			/** @type {Record<string, unknown>} */
+			const nextFields = existing && existing.fields ? Object.assign({}, existing.fields, builtFields) : builtFields;
+			if (!this.formState.actionableButtons) {
+				delete nextFields['actions-json'];
+			}
+			delete nextFields.disabled;
+
+			this.wiki.addTiddler(nextFields);
+			this.editingTitle = builtFields.title;
+			this.formState.title = builtFields.title;
+			this.formState.ruleId = builtFields['rule-id'];
+			this.syncInputsFromState();
+
+			this.setFormFeedback(
+				`Saved rule "${builtFields.title}" (${dryRun.totalMatched} upcoming trigger${
+					dryRun.totalMatched === 1 ? '' : 's'
+				}).`,
+				'success',
+			);
 			this.renderRuleList();
 			this.updateDryRunPreview();
 		}
-		return diagChanged || contentChanged;
-	};
+
+		/**
+		 * Loads an existing `$:/tags/NotificationRule` tiddler into the form for editing.
+		 * @param {string} ruleTitle - Tiddler title to edit.
+		 */
+		loadRuleForEdit(ruleTitle) {
+			const tiddler = this.wiki.getTiddler(ruleTitle);
+			if (!tiddler || !tiddler.fields) return;
+			const f = /** @type {Record<string, unknown>} */ (tiddler.fields);
+			const rawActions = typeof f['actions-json'] === 'string' ? f['actions-json'].trim() : '';
+			this.editingTitle = ruleTitle;
+			this.formState = {
+				title: ruleTitle,
+				ruleId: String(f['rule-id'] || ''),
+				filter: String(f.filter || DEFAULT_FILTER),
+				dateField: String(f['date-field'] || DEFAULT_DATE_FIELD),
+				defaultTime: String(f['default-time'] || DEFAULT_TIME),
+				offsetMinutes: String(f['offset-minutes'] ?? '0'),
+				titleTemplate: String(f['title-template'] || f['notify-title'] || DEFAULT_TITLE_TEMPLATE),
+				bodyTemplate: String(f['body-template'] || f['notify-body'] || ''),
+				actionableButtons: rawActions.length > 0,
+				enabled: f.disabled !== 'yes' && f.enabled !== 'no',
+			};
+			this.syncInputsFromState();
+			this.setFormFeedback(`Editing rule "${ruleTitle}".`, 'info');
+			this.updateDryRunPreview();
+		}
+
+		/**
+		 * Renders the list of existing `$:/tags/NotificationRule` tiddlers with edit/toggle/delete controls.
+		 */
+		renderRuleList() {
+			if (!this.ruleListEl) return;
+			const doc = this.document;
+			this.ruleListEl.textContent = '';
+
+			const ruleTitles = this.wiki.filterTiddlers(
+				`[all[tiddlers+shadows]tag[${RULE_TAG}]!has[draft.of]sort[title]]`,
+			);
+
+			if (ruleTitles.length === 0) {
+				this.ruleListEl.appendChild(
+					createEl(doc, 'p', 'tiddlypwa-text-muted', 'No notification rules saved yet. Create one above.'),
+				);
+				return;
+			}
+
+			for (const ruleTitle of ruleTitles) {
+				const tiddler = this.wiki.getTiddler(ruleTitle);
+				if (!tiddler || !tiddler.fields) continue;
+				const f = /** @type {Record<string, unknown>} */ (tiddler.fields);
+				const isEnabled = f.disabled !== 'yes' && f.enabled !== 'no';
+
+				const card = createEl(doc, 'div', 'tiddlypwa-push-rule-card');
+				card.setAttribute('data-testid', 'push-rule-item');
+				card.setAttribute('data-rule-title', ruleTitle);
+
+				const head = createEl(doc, 'div', 'tiddlypwa-push-rule-head');
+				const titleWrap = createEl(doc, 'div', 'tiddlypwa-push-rule-title-wrap');
+				titleWrap.appendChild(createEl(doc, 'strong', 'tiddlypwa-push-rule-name', ruleTitle));
+
+				const badge = createEl(
+					doc,
+					'span',
+					`tiddlypwa-push-badge ${isEnabled ? 'tiddlypwa-push-badge-ok' : 'tiddlypwa-push-badge-muted'}`,
+					isEnabled ? 'Enabled' : 'Disabled',
+				);
+				titleWrap.appendChild(badge);
+				head.appendChild(titleWrap);
+
+				const actions = createEl(doc, 'div', 'tiddlypwa-push-rule-actions');
+
+				const editBtn = createEl(doc, 'button', 'tc-btn-small', 'Edit');
+				editBtn.setAttribute('type', 'button');
+				editBtn.setAttribute('data-testid', 'push-rule-edit-btn');
+				editBtn.addEventListener('click', () => {
+					this.loadRuleForEdit(ruleTitle);
+				});
+				actions.appendChild(editBtn);
+
+				const toggleBtn = createEl(doc, 'button', 'tc-btn-small', isEnabled ? 'Disable' : 'Enable');
+				toggleBtn.setAttribute('type', 'button');
+				toggleBtn.setAttribute('data-testid', 'push-rule-toggle-btn');
+				toggleBtn.addEventListener('click', () => {
+					const updated = Object.assign({}, f, {
+						title: ruleTitle,
+						enabled: isEnabled ? 'no' : 'yes',
+					});
+					delete updated.disabled;
+					this.wiki.addTiddler(updated);
+					this.renderRuleList();
+				});
+				actions.appendChild(toggleBtn);
+
+				const deleteBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-danger', 'Delete');
+				deleteBtn.setAttribute('type', 'button');
+				deleteBtn.setAttribute('data-testid', 'push-rule-delete-btn');
+				deleteBtn.addEventListener('click', () => {
+					this.wiki.deleteTiddler(ruleTitle);
+					if (this.editingTitle === ruleTitle) {
+						this.editingTitle = null;
+					}
+					this.setFormFeedback(`Deleted rule "${ruleTitle}".`, 'info');
+					this.renderRuleList();
+				});
+				actions.appendChild(deleteBtn);
+
+				head.appendChild(actions);
+				card.appendChild(head);
+
+				const meta = createEl(
+					doc,
+					'div',
+					'tiddlypwa-push-rule-meta',
+					`Filter: ${String(f.filter || '')} | Field: ${String(f['date-field'] || DEFAULT_DATE_FIELD)} | Time: ${
+						String(f['default-time'] || DEFAULT_TIME)
+					} | Offset: ${String(f['offset-minutes'] ?? '0')}m`,
+				);
+				card.appendChild(meta);
+
+				this.ruleListEl.appendChild(card);
+			}
+		}
+
+		/**
+		 * Queries browser Service Worker, PushManager, and wiki status tiddlers to render Push Diagnostics.
+		 */
+		async refreshDiagnostics() {
+			if (!this.diagnosticsBodyEl) return;
+			const gen = ++this.diagGeneration;
+			const doc = this.document;
+
+			const serverCountRaw = Number(this.wiki.getTiddlerText(STATUS_SERVER_COUNT, '0').trim());
+			const serverCount = Number.isFinite(serverCountRaw) ? serverCountRaw : 0;
+
+			const browserPushSupported = typeof navigator !== 'undefined' &&
+				'serviceWorker' in navigator &&
+				typeof globalThis.PushManager !== 'undefined' &&
+				typeof globalThis.Notification !== 'undefined' &&
+				Boolean(globalThis.isSecureContext);
+
+			const wikiSupported = this.wiki.getTiddlerText(STATUS_PUSH_SUPPORTED, '').trim();
+			const pushSupported = wikiSupported ? wikiSupported === 'yes' : browserPushSupported;
+
+			const wikiPerm = this.wiki.getTiddlerText(STATUS_PUSH_PERMISSION, '').trim();
+			const permission = wikiPerm ||
+				(typeof globalThis.Notification !== 'undefined' ? globalThis.Notification.permission : 'unsupported');
+
+			const wikiSubscribed = this.wiki.getTiddlerText(STATUS_PUSH_SUBSCRIBED, '').trim();
+
+			let swState = 'Unsupported';
+			let subscribedState = wikiSubscribed === 'yes' ? 'Subscribed' : 'Not subscribed';
+			let vapidState = 'Unavailable';
+
+			if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
+				try {
+					const reg = await navigator.serviceWorker.getRegistration();
+					if (!reg) {
+						swState = 'Not registered';
+					} else if (reg.active) {
+						swState = 'Active';
+					} else if (reg.waiting) {
+						swState = 'Waiting';
+					} else if (reg.installing) {
+						swState = 'Installing';
+					} else {
+						swState = 'Registered';
+					}
+
+					if (reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function') {
+						const sub = await reg.pushManager.getSubscription();
+						if (sub) {
+							subscribedState = 'Subscribed';
+							vapidState = sub.options && sub.options.applicationServerKey ? 'Configured (active key)' : 'Active';
+						} else {
+							subscribedState = wikiSubscribed === 'yes' ? 'Subscribed' : 'Not subscribed';
+							vapidState = serverCount > 0 ? 'Ready on server (not subscribed)' : 'Requires sync server';
+						}
+					}
+				} catch (_err) {
+					swState = 'Unavailable';
+				}
+			}
+
+			if (gen !== this.diagGeneration || !this.diagnosticsBodyEl) return;
+			this.diagnosticsBodyEl.textContent = '';
+
+			const grid = createEl(doc, 'div', 'tiddlypwa-push-diag-grid');
+
+			/**
+			 * Appends a single diagnostic metric card.
+			 * @param {string} label
+			 * @param {string} value
+			 * @param {string} testId
+			 * @param {'ok' | 'warn' | 'muted'} tone
+			 */
+			const addDiagCard = (label, value, testId, tone) => {
+				const card = createEl(doc, 'div', 'tiddlypwa-push-diag-card');
+				card.setAttribute('data-testid', testId);
+				card.appendChild(createEl(doc, 'div', 'tiddlypwa-push-diag-label', label));
+				const badgeClass = tone === 'ok'
+					? 'tiddlypwa-push-badge tiddlypwa-push-badge-ok'
+					: tone === 'warn'
+					? 'tiddlypwa-push-badge tiddlypwa-push-badge-warn'
+					: 'tiddlypwa-push-badge tiddlypwa-push-badge-muted';
+				card.appendChild(createEl(doc, 'span', badgeClass, value));
+				grid.appendChild(card);
+			};
+
+			addDiagCard(
+				'Push Support',
+				pushSupported ? 'Supported' : 'Not supported',
+				'push-diag-supported',
+				pushSupported ? 'ok' : 'warn',
+			);
+			addDiagCard(
+				'Permission',
+				permission,
+				'push-diag-permission',
+				permission === 'granted' ? 'ok' : permission === 'denied' ? 'warn' : 'muted',
+			);
+			addDiagCard(
+				'Service Worker',
+				swState,
+				'push-diag-sw',
+				swState === 'Active' ? 'ok' : swState === 'Not registered' ? 'muted' : 'warn',
+			);
+			addDiagCard(
+				'Subscription',
+				subscribedState,
+				'push-diag-subscription',
+				subscribedState === 'Subscribed' ? 'ok' : 'muted',
+			);
+			addDiagCard(
+				'VAPID Key',
+				vapidState,
+				'push-diag-vapid',
+				vapidState.startsWith('Configured') ? 'ok' : 'muted',
+			);
+
+			this.diagnosticsBodyEl.appendChild(grid);
+
+			const pushResult = this.wiki.getTiddlerText(STATUS_PUSH_RESULT, '').trim();
+			if (this.diagnosticsFeedbackEl && pushResult) {
+				this.diagnosticsFeedbackEl.textContent = pushResult;
+				this.diagnosticsFeedbackEl.hidden = false;
+			}
+		}
+
+		/**
+		 * Builds a labeled text/number/time field and registers the input in `this.inputs`.
+		 * @param {Document} doc
+		 * @param {string} key
+		 * @param {string} labelText
+		 * @param {string} testId
+		 * @param {string} inputType
+		 * @param {string} placeholder
+		 * @returns {HTMLElement}
+		 */
+		createFormField(doc, key, labelText, testId, inputType, placeholder) {
+			const wrap = createEl(doc, 'label', 'tiddlypwa-push-field');
+			wrap.appendChild(createEl(doc, 'span', 'tiddlypwa-push-field-label', labelText));
+			const input = doc.createElement('input');
+			input.type = inputType;
+			input.className = 'tiddlypwa-push-input';
+			input.placeholder = placeholder;
+			input.setAttribute('data-testid', testId);
+			input.addEventListener('input', () => {
+				this.readStateFromInputs();
+				this.updateDryRunPreview();
+			});
+			input.addEventListener('change', () => {
+				this.readStateFromInputs();
+				this.updateDryRunPreview();
+			});
+			this.inputs[key] = input;
+			wrap.appendChild(input);
+			return wrap;
+		}
+
+		/**
+		 * Renders the full Push Rule Builder, Live Dry-Run Preview, Existing Rules, and Diagnostics Panel.
+		 * @param {HTMLElement} parent - Parent container element.
+		 * @param {Node | null} nextSibling - Reference sibling node.
+		 */
+		render(parent, nextSibling) {
+			this.parentDomNode = parent;
+			this.computeAttributes();
+			this.execute();
+
+			const doc = this.document;
+			const root = createEl(doc, 'div', 'tiddlypwa-push-rules-root');
+			root.setAttribute('data-testid', 'push-rules-root');
+
+			// 1. Visual Notification Rule Builder section
+			const builderSection = createEl(doc, 'section', 'tiddlypwa-push-section');
+			builderSection.setAttribute('data-testid', 'push-rule-builder');
+			builderSection.appendChild(createEl(doc, 'h3', 'tiddlypwa-push-heading', 'Notification Rule Builder'));
+			builderSection.appendChild(
+				createEl(
+					doc,
+					'p',
+					'tiddlypwa-text-muted',
+					'Author $:/tags/NotificationRule tiddlers visually and preview the next 5 upcoming trigger timestamps before saving.',
+				),
+			);
+
+			const formGrid = createEl(doc, 'div', 'tiddlypwa-push-form-grid');
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'title',
+					'Rule Tiddler Title',
+					'push-rule-title',
+					'text',
+					'$:/config/TiddlyPWA/NotificationRules/task-due',
+				),
+			);
+			formGrid.appendChild(
+				this.createFormField(doc, 'ruleId', 'Rule ID', 'push-rule-id', 'text', 'task-due'),
+			);
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'filter',
+					'TiddlyWiki Filter Expression',
+					'push-rule-filter',
+					'text',
+					DEFAULT_FILTER,
+				),
+			);
+			formGrid.appendChild(
+				this.createFormField(doc, 'dateField', 'Date Field', 'push-rule-date-field', 'text', DEFAULT_DATE_FIELD),
+			);
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'defaultTime',
+					'Default Time (HH:MM)',
+					'push-rule-default-time',
+					'text',
+					DEFAULT_TIME,
+				),
+			);
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'offsetMinutes',
+					'Lead Time / Offset (minutes)',
+					'push-rule-offset-minutes',
+					'number',
+					'-15',
+				),
+			);
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'titleTemplate',
+					'Notification Title Template',
+					'push-rule-title-template',
+					'text',
+					DEFAULT_TITLE_TEMPLATE,
+				),
+			);
+			formGrid.appendChild(
+				this.createFormField(
+					doc,
+					'bodyTemplate',
+					'Notification Body Template',
+					'push-rule-body-template',
+					'text',
+					DEFAULT_BODY_TEMPLATE,
+				),
+			);
+			builderSection.appendChild(formGrid);
+
+			const toggleRow = createEl(doc, 'label', 'tiddlypwa-push-checkbox-row');
+			const actionsCheckbox = doc.createElement('input');
+			actionsCheckbox.type = 'checkbox';
+			actionsCheckbox.className = 'tiddlypwa-push-checkbox';
+			actionsCheckbox.setAttribute('data-testid', 'push-rule-actions-toggle');
+			actionsCheckbox.addEventListener('change', () => {
+				this.readStateFromInputs();
+			});
+			this.inputs.actionableButtons = actionsCheckbox;
+			toggleRow.appendChild(actionsCheckbox);
+			toggleRow.appendChild(
+				createEl(doc, 'span', '', 'Include actionable notification buttons (Open & Snooze 1h)'),
+			);
+			builderSection.appendChild(toggleRow);
+
+			const actionBar = createEl(doc, 'div', 'tiddlypwa-push-actions');
+			const saveBtn = createEl(doc, 'button', 'tiddlypwa-btn-primary tiddlypwa-push-btn-inline', 'Save Rule');
+			saveBtn.setAttribute('type', 'button');
+			saveBtn.setAttribute('data-testid', 'push-rule-save-btn');
+			saveBtn.addEventListener('click', () => {
+				this.handleSaveRule();
+			});
+			actionBar.appendChild(saveBtn);
+
+			const resetBtn = createEl(doc, 'button', 'tiddlypwa-btn-secondary tiddlypwa-push-btn-inline', 'New Rule');
+			resetBtn.setAttribute('type', 'button');
+			resetBtn.setAttribute('data-testid', 'push-rule-reset-btn');
+			resetBtn.addEventListener('click', () => {
+				this.editingTitle = null;
+				this.formState = createDefaultFormState();
+				this.syncInputsFromState();
+				this.setFormFeedback('', 'info');
+				this.updateDryRunPreview();
+			});
+			actionBar.appendChild(resetBtn);
+			builderSection.appendChild(actionBar);
+
+			const feedbackEl = createEl(doc, 'div', 'tiddlypwa-callout-info tiddlypwa-push-feedback');
+			feedbackEl.setAttribute('data-testid', 'push-rule-feedback');
+			feedbackEl.setAttribute('role', 'status');
+			feedbackEl.hidden = true;
+			this.feedbackEl = feedbackEl;
+			builderSection.appendChild(feedbackEl);
+
+			// Live dry-run preview box
+			const dryRunEl = createEl(doc, 'div', 'tiddlypwa-push-preview');
+			dryRunEl.setAttribute('data-testid', 'push-rule-dry-run');
+			this.dryRunEl = dryRunEl;
+			builderSection.appendChild(dryRunEl);
+
+			root.appendChild(builderSection);
+
+			// 2. Existing saved rules list
+			const listSection = createEl(doc, 'section', 'tiddlypwa-push-section');
+			listSection.appendChild(createEl(doc, 'h4', 'tiddlypwa-push-subheading', 'Saved Notification Rules'));
+			const ruleListEl = createEl(doc, 'div', 'tiddlypwa-push-rule-list');
+			ruleListEl.setAttribute('data-testid', 'push-rule-list');
+			this.ruleListEl = ruleListEl;
+			listSection.appendChild(ruleListEl);
+			root.appendChild(listSection);
+
+			// 3. Push Diagnostics Panel
+			const diagSection = createEl(doc, 'section', 'tiddlypwa-push-section');
+			diagSection.setAttribute('data-testid', 'push-diagnostics-panel');
+
+			const diagHead = createEl(doc, 'div', 'tiddlypwa-push-diag-head');
+			diagHead.appendChild(createEl(doc, 'h3', 'tiddlypwa-push-heading', 'Push Diagnostics'));
+			const diagActions = createEl(doc, 'div', 'tiddlypwa-push-rule-actions');
+
+			const refreshDiagBtn = createEl(doc, 'button', 'tc-btn-small', 'Refresh');
+			refreshDiagBtn.setAttribute('type', 'button');
+			refreshDiagBtn.setAttribute('data-testid', 'push-diag-refresh-btn');
+			refreshDiagBtn.addEventListener('click', () => {
+				this.refreshDiagnostics();
+			});
+			diagActions.appendChild(refreshDiagBtn);
+
+			const testPushBtn = createEl(
+				doc,
+				'button',
+				'tiddlypwa-btn-secondary tiddlypwa-push-btn-inline',
+				'Send Test Notification',
+			);
+			testPushBtn.setAttribute('type', 'button');
+			testPushBtn.setAttribute('data-testid', 'push-diag-test-btn');
+			testPushBtn.addEventListener('click', () => {
+				const serverCount = Number(this.wiki.getTiddlerText(STATUS_SERVER_COUNT, '0').trim());
+				if (!Number.isFinite(serverCount) || serverCount <= 0) {
+					if (this.diagnosticsFeedbackEl) {
+						this.diagnosticsFeedbackEl.textContent =
+							'No sync server configured yet. Add a sync server in Synchronization to deliver remote Web Push test notifications.';
+						this.diagnosticsFeedbackEl.hidden = false;
+					}
+					return;
+				}
+				this.dispatchEvent({ type: 'tiddlypwa-test-push' });
+				if (this.diagnosticsFeedbackEl) {
+					this.diagnosticsFeedbackEl.textContent = 'Test notification requested via TiddlyPWA sync server.';
+					this.diagnosticsFeedbackEl.hidden = false;
+				}
+			});
+			diagActions.appendChild(testPushBtn);
+			diagHead.appendChild(diagActions);
+			diagSection.appendChild(diagHead);
+
+			const diagBody = createEl(doc, 'div', 'tiddlypwa-push-diag-body');
+			this.diagnosticsBodyEl = diagBody;
+			diagSection.appendChild(diagBody);
+
+			const diagFeedback = createEl(doc, 'div', 'tiddlypwa-text-muted tiddlypwa-push-diag-feedback');
+			diagFeedback.setAttribute('data-testid', 'push-diag-feedback');
+			diagFeedback.setAttribute('role', 'status');
+			diagFeedback.hidden = true;
+			this.diagnosticsFeedbackEl = diagFeedback;
+			diagSection.appendChild(diagFeedback);
+
+			root.appendChild(diagSection);
+
+			this.rootEl = root;
+			parent.insertBefore(root, nextSibling);
+			this.domNodes.push(root);
+
+			this.syncInputsFromState();
+			this.updateDryRunPreview();
+			this.renderRuleList();
+			this.refreshDiagnostics();
+		}
+
+		/**
+		 * Selectively refreshes diagnostics, rule list, or dry-run preview without clobbering form inputs.
+		 * @param {Record<string, unknown>} changedTiddlers - Map of changed tiddler titles.
+		 * @returns {boolean}
+		 */
+		refresh(changedTiddlers) {
+			if (!this.rootEl) return false;
+			const keys = Object.keys(changedTiddlers || {});
+			if (keys.length === 0) return false;
+
+			let diagChanged = false;
+			let contentChanged = false;
+
+			for (const title of keys) {
+				if (
+					title === STATUS_PUSH_SUPPORTED ||
+					title === STATUS_PUSH_SUBSCRIBED ||
+					title === STATUS_PUSH_PERMISSION ||
+					title === STATUS_PUSH_RESULT ||
+					title === STATUS_SERVER_COUNT
+				) {
+					diagChanged = true;
+				} else if (
+					!title.startsWith('$:/temp/') &&
+					!title.startsWith('$:/state/') &&
+					!title.startsWith('$:/status/')
+				) {
+					contentChanged = true;
+				}
+			}
+
+			if (diagChanged) {
+				this.refreshDiagnostics();
+			}
+			if (contentChanged) {
+				this.renderRuleList();
+				this.updateDryRunPreview();
+			}
+			return diagChanged || contentChanged;
+		}
+	}
 
 	exports['tiddlypwa-push-rules'] = PushRulesWidget;
 	exports.parseRuleDate = parseRuleDate;

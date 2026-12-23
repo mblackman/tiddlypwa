@@ -23,10 +23,7 @@ const ONE_PIXEL_PNG_B64 =
 	'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 test.describe('IndexedDB Persistence & Durability', () => {
-	test('CRUD and rapid save-then-reload within TW5 throttle window persist offline @smoke', async ({
-		browser,
-		diagnostics,
-	}) => {
+	test('CRUD and rapid save-then-reload within TW5 throttle window persist offline @smoke', async ({ browser, diagnostics }) => {
 		const server = await startTestServer({ enableFaultProxy: true });
 		const session = await openWikiSession(browser, { diagnostics });
 		try {
@@ -42,8 +39,12 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
 			// Cut network completely (page + TCP proxy so WebKit SW cannot hit server either)
-			diagnostics.allowConsoleError(/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i);
-			diagnostics.allowRequestFailed(/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i);
+			diagnostics.allowConsoleError(
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i,
+			);
+			diagnostics.allowRequestFailed(
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i,
+			);
 			await session.context.setOffline(true);
 			server.setNetworkCut(true);
 
@@ -96,9 +97,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 		}
 	});
 
-	test('hard reload and full browser-context restart durability with remembered session', async ({
-		persistentProfile,
-	}) => {
+	test('hard reload and full browser-context restart durability with remembered session', async ({ persistentProfile }) => {
 		const server = await startTestServer({ enableFaultProxy: true });
 		try {
 			const wiki = await server.createWiki('idb-persistent-restart');
@@ -112,7 +111,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			// Enable remembered session (persists non-extractable CryptoKeys into IDB session store)
 			page.once('dialog', (dialog) => dialog.accept());
 			await page.evaluate(() => {
-				window.$tw.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
+				globalThis.$tw!.rootWidget.dispatchEvent({ type: 'tiddlypwa-remember' });
 			});
 			await expect
 				.poll(async () => (await inspectIndexedDb(page)).hasSession, { timeout: 10_000 })
@@ -132,7 +131,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			const verifyPngHydrated = async (targetPage: typeof page) => {
 				const byteLen = await targetPage.evaluate(async (title: string) => {
 					const fields = await new Promise<Record<string, string>>((resolve, reject) => {
-						window.$tw.syncadaptor.loadTiddler(title, (err: unknown, f: Record<string, string>) => {
+						globalThis.$tw!.syncadaptor.loadTiddler(title, (err: unknown, f?: Record<string, string>) => {
 							if (err) reject(err);
 							else resolve(f || {});
 						});
@@ -181,11 +180,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 		}
 	});
 
-	test('recovers from corrupted 0-store ghost DBs and completes dropDb() with sibling tab open', async ({
-		browser,
-		server,
-		diagnostics,
-	}) => {
+	test('recovers from corrupted 0-store ghost DBs and completes dropDb() with sibling tab open', async ({ browser, server, diagnostics }) => {
 		const wiki = await server.createWiki('idb-ghost-and-drop');
 		const session = await openWikiSession(browser, { diagnostics });
 		try {
@@ -232,7 +227,7 @@ test.describe('IndexedDB Persistence & Durability', () => {
 			await Promise.all([
 				session.page.waitForEvent('load', { timeout: 20_000 }),
 				session.page.evaluate(() => {
-					window.$tw.syncadaptor.dropDb();
+					globalThis.$tw!.syncadaptor.dropDb();
 				}),
 			]);
 			await expect(session.page.locator('#tiddlypwa-password')).toBeVisible({ timeout: 20_000 });

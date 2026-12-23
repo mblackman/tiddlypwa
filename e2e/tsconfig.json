@@ -5,6 +5,10 @@
 		"moduleResolution": "Bundler",
 		"allowImportingTsExtensions": true,
 		"strict": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noImplicitReturns": true,
+		"noFallthroughCasesInSwitch": true,
 		"noEmit": true,
 		"types": ["node"]
 	},

@@ -168,10 +168,11 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 		await waitForWikiReady(page);
 
 		const expectedJournalTitle = await page.evaluate(() => {
-			const fmt = window.$tw.wiki.getTiddlerText('$:/config/TiddlyPWA/Capture/JournalFormat') ||
-				window.$tw.wiki.getTiddlerText('$:/config/NewJournal/Title') ||
+			const tw = globalThis.$tw!;
+			const fmt = tw.wiki.getTiddlerText('$:/config/TiddlyPWA/Capture/JournalFormat') ||
+				tw.wiki.getTiddlerText('$:/config/NewJournal/Title') ||
 				'YYYY-0MM-0DD';
-			return window.$tw.utils.formatDateString(new Date(), fmt.trim());
+			return tw.utils.formatDateString(new Date(), fmt.trim());
 		});
 
 		await expect.poll(async () => {
@@ -181,7 +182,7 @@ test.describe('Wave 3: OS Integration, Virtual Manifest & Frictionless Capture',
 
 		await expect.poll(async () => {
 			return await page.evaluate((title) => {
-				const list = window.$tw.wiki.getTiddlerList('$:/StoryList');
+				const list = globalThis.$tw!.wiki.getTiddlerList('$:/StoryList');
 				return list.includes(title);
 			}, expectedJournalTitle);
 		}).toBe(true);
