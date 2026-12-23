@@ -232,10 +232,10 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 
 			// Write 40 tiddlers locally, then issue SIGKILL the instant the bulk sync_push hits /tid.dly
 			diagnostics.allowConsoleError(
-				/^Error$|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+				/^Error$|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|network connection was lost|WebKit encountered an internal error/i,
+				/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 
 			const TOTAL_NOTES = 40;
@@ -538,10 +538,10 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 				// QA-08: Sever real TCP traffic through the fault proxy so on-demand `get_tiddlers` fails cleanly
 				// across Chromium, Firefox, AND WebKit (Playwright route() does not intercept SW-controlled WebKit fetches).
 				diagnostics.allowConsoleError(
-					/^Error$|ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|Failed to fetch|FetchError: fetch failed|get_tiddlers|network connection was lost|WebKit encountered an internal error|Load failed|cancelled/i,
+					/^Error$|ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|Failed to fetch|FetchError: fetch failed|get_tiddlers|network connection was lost|WebKit encountered an internal error|Load failed|cancelled|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 				);
 				diagnostics.allowRequestFailed(
-					/ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_FAILURE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|NS_ERROR_CONNECTION_REFUSED|failed|cancelled|network connection was lost|WebKit encountered an internal error/i,
+					/ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_FAILURE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|NS_ERROR_CONNECTION_REFUSED|failed|cancelled|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 				);
 				let failedTidDlyCount = 0;
 				const onReqFailed = (req: { url: () => string }) => {
