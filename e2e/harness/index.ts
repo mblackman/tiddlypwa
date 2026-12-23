@@ -1,7 +1,11 @@
-import { expect, test as base } from '@playwright/test';
+import { expect, test as base, type Browser } from '@playwright/test';
 import { DiagnosticsCollector } from './diagnostics.ts';
-import { startTestServer, type TestServer } from './server.ts';
-import { createPersistentProfile, type PersistentProfileHandle } from './session.ts';
+import { onTestServerStarted, startTestServer, type TestServer } from './server.ts';
+import {
+	createPersistentProfile,
+	setActiveDiagnosticsCollector,
+	type PersistentProfileHandle,
+} from './session.ts';
 
 export interface HarnessFixtures {
 	server: TestServer;
@@ -19,13 +23,58 @@ export const test = base.extend<HarnessFixtures>({
 		}
 	},
 	diagnostics: [
-		async ({ context, page, server }, use, testInfo) => {
+		async ({ browser, context, page, server }, use, testInfo) => {
 			const collector = new DiagnosticsCollector();
 			collector.attachContext(context);
 			collector.attachPage(page);
+			collector.attachServer(server);
+
+			const unsubscribeServers = onTestServerStarted((srv) => {
+				collector.attachServer(srv);
+			});
+			setActiveDiagnosticsCollector(collector);
+
+			// Hook browser.newContext and browser.newPage for the test lifetime so every
+			// spec-created BrowserContext / Page is monitored even when bypassing openWikiSession().
+			const browserRecord = browser as unknown as Record<string, unknown>;
+			const hadOwnNewContext = Object.prototype.hasOwnProperty.call(browser, 'newContext');
+			const hadOwnNewPage = Object.prototype.hasOwnProperty.call(browser, 'newPage');
+			const savedNewContext = browser.newContext;
+			const savedNewPage = browser.newPage;
+
+			const origNewContext = savedNewContext.bind(browser);
+			const origNewPage = savedNewPage.bind(browser);
+
+			const patchedNewContext: Browser['newContext'] = async (...args) => {
+				const createdContext = await origNewContext(...args);
+				collector.attachContext(createdContext);
+				return createdContext;
+			};
+			const patchedNewPage: Browser['newPage'] = async (...args) => {
+				const createdPage = await origNewPage(...args);
+				collector.attachContext(createdPage.context());
+				collector.attachPage(createdPage);
+				return createdPage;
+			};
+
+			browser.newContext = patchedNewContext;
+			browser.newPage = patchedNewPage;
+
 			try {
 				await use(collector);
 			} finally {
+				if (hadOwnNewContext) {
+					browser.newContext = savedNewContext;
+				} else {
+					delete browserRecord.newContext;
+				}
+				if (hadOwnNewPage) {
+					browser.newPage = savedNewPage;
+				} else {
+					delete browserRecord.newPage;
+				}
+				unsubscribeServers();
+				setActiveDiagnosticsCollector(null);
 				await collector.finalize(testInfo, server);
 			}
 		},
@@ -44,7 +93,14 @@ export const test = base.extend<HarnessFixtures>({
 
 export { expect };
 export { ensureDefaultAppBuilt, type EnsureBuildOptions } from './build.ts';
-export { DiagnosticsCollector, type ConsoleRecord, type PageErrorRecord } from './diagnostics.ts';
+export {
+	DiagnosticsCollector,
+	type ConsoleRecord,
+	type HttpErrorRecord,
+	type PageErrorRecord,
+	type RequestFailedRecord,
+	type ServerStderrRecord,
+} from './diagnostics.ts';
 export {
 	inspectAllOriginIndexedDbs,
 	inspectIndexedDb,

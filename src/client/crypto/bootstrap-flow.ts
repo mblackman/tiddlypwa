@@ -15,7 +15,6 @@ import {
 	type BiometricSessionRecord,
 	getManualLockStorageKey,
 	getTw,
-	MANUAL_LOCK_SESSION_KEY,
 	type PwaStorageHost,
 	utfenc,
 } from '../shared/runtime.ts';
@@ -41,16 +40,22 @@ interface PrebootSessionGlobal {
 		watcherSignKey?: CryptoKey | null;
 		watcherPubKeyB64?: string | null;
 	};
+	__TIDDLYPWA_PREBOOT_URL_SECRETS__?: {
+		searchToken?: string | null;
+		hashToken?: string | null;
+		hashTicket?: string | null;
+	};
 }
 
 function clearManualLockFlag(host: PwaStorageHost): void {
+	const manualLockKey = getManualLockStorageKey(host.getScopePath());
 	try {
-		globalThis.sessionStorage?.removeItem(MANUAL_LOCK_SESSION_KEY);
+		globalThis.sessionStorage?.removeItem(manualLockKey);
 	} catch (_e) {
 		// ignore sessionStorage errors
 	}
 	try {
-		globalThis.localStorage?.removeItem(getManualLockStorageKey(host.getScopePath()));
+		globalThis.localStorage?.removeItem(manualLockKey);
 	} catch (_e) {
 		// ignore localStorage errors
 	}
@@ -70,6 +75,21 @@ export async function runGetStatus(
 	let pairSessionParam: { sessionId: string; qrSec: string | null } | null = null;
 	let searchToken: string | null = null;
 	let isPaired = false;
+
+	const gPre = globalThis as unknown as PrebootSessionGlobal;
+	if (typeof globalThis !== 'undefined' && gPre.__TIDDLYPWA_PREBOOT_URL_SECRETS__) {
+		const preSecrets = gPre.__TIDDLYPWA_PREBOOT_URL_SECRETS__;
+		delete gPre.__TIDDLYPWA_PREBOOT_URL_SECRETS__;
+		if (preSecrets.searchToken) searchToken = preSecrets.searchToken;
+		if (preSecrets.hashToken) {
+			pairToken = preSecrets.hashToken;
+			isPaired = true;
+		}
+		if (preSecrets.hashTicket) {
+			host._pendingPairingTicket = preSecrets.hashTicket;
+			isPaired = true;
+		}
+	}
 
 	if (location.search && location.search.length > 1) {
 		try {
@@ -192,13 +212,13 @@ export async function runGetStatus(
 
 	let manualLockRequired = false;
 	try {
-		manualLockRequired = globalThis.localStorage?.getItem(getManualLockStorageKey(host.getScopePath())) === '1' ||
-			globalThis.sessionStorage?.getItem(MANUAL_LOCK_SESSION_KEY) === '1';
+		const manualLockKey = getManualLockStorageKey(host.getScopePath());
+		manualLockRequired = globalThis.localStorage?.getItem(manualLockKey) === '1' ||
+			globalThis.sessionStorage?.getItem(manualLockKey) === '1';
 	} catch (_e) {
 		manualLockRequired = false;
 	}
 
-	const gPre = globalThis as unknown as PrebootSessionGlobal;
 	if (!host.enckeys && typeof globalThis !== 'undefined' && gPre.__TIDDLYPWA_PREBOOT_SESSION__) {
 		const preSession = gPre.__TIDDLYPWA_PREBOOT_SESSION__;
 		delete gPre.__TIDDLYPWA_PREBOOT_SESSION__;

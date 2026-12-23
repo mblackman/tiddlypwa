@@ -12,6 +12,7 @@ export type Wiki = {
 	key_envelope_version?: number;
 	require_device_auth?: number;
 	vault_admin_key?: string | null;
+	reauth_required?: number;
 };
 
 export type UpdateKeyEnvelopeResult =
@@ -21,6 +22,7 @@ export type UpdateKeyEnvelopeResult =
 export type WikiSummary = {
 	token: string;
 	hasAuthcode: boolean;
+	reauthRequired: boolean;
 	salt?: string;
 	note?: string;
 	watcher_pubkey?: string;
@@ -181,6 +183,7 @@ export interface Datastore {
 		salt?: string,
 	): UpdateKeyEnvelopeResult;
 	clearWikiAuth(token: string): void;
+	clearWikiReauthRequired(token: string): void;
 	deleteWiki(token: string): void;
 	getTiddler(token: string, thash: Uint8Array): Tiddler | undefined;
 	getTiddlersByThashes(token: string, thashes: Uint8Array[]): Tiddler[];

@@ -17,6 +17,8 @@ function makeApp() {
 	const app = new TiddlyPWASyncApp(db, '', '', '', 'mailto:noreply@example.com', {
 		sseHeartbeatMs: 0,
 	});
+	app.resolveDnsFn = (host, type) =>
+		Promise.resolve(type === 'A' && host === 'push.example.com' ? ['93.184.216.34'] : []);
 	return { db, sseBroker: app.sseBroker, app };
 }
 
@@ -126,7 +128,7 @@ Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and 
 		const db = new SQLiteDatastore(dbPath);
 		try {
 			const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-			assertEquals(ver, 12);
+			assertEquals(ver, 13);
 
 			const wiki = db.getWiki('legacy-wiki-token-1234567890');
 			assertExists(wiki);

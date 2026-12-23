@@ -14,7 +14,6 @@ import {
 	getTw,
 	isDraftTiddler,
 	LOCKED_REASON_SESSION_KEY,
-	MANUAL_LOCK_SESSION_KEY,
 	PRESERVE_DRAFTS_SESSION_KEY,
 	type PwaStorageHost,
 	toBufferSource,
@@ -1201,6 +1200,10 @@ export function readAutoLockConfig(
 	};
 }
 
+function getLockedReasonStorageKey(scopePath: string): string {
+	return `${LOCKED_REASON_SESSION_KEY}:${scopePath || '/'}`;
+}
+
 export function initVaultLock(
 	host: PwaStorageHost,
 	vaultLockMod?: VaultLockModLike | null,
@@ -1223,9 +1226,10 @@ export function initVaultLock(
 	});
 	host.vaultLock.start();
 	try {
-		const prevReason = globalThis.sessionStorage?.getItem(LOCKED_REASON_SESSION_KEY);
+		const lockedReasonKey = getLockedReasonStorageKey(host.getScopePath());
+		const prevReason = globalThis.sessionStorage?.getItem(lockedReasonKey);
 		if (prevReason) {
-			globalThis.sessionStorage.removeItem(LOCKED_REASON_SESSION_KEY);
+			globalThis.sessionStorage.removeItem(lockedReasonKey);
 			host.wiki.addTiddler({
 				title: '$:/status/TiddlyPWALockNotice',
 				text: prevReason === 'manual' ? 'Wiki was locked manually.' : `Wiki was auto-locked (${prevReason}).`,
@@ -1296,12 +1300,15 @@ export async function lockVault(
 			}
 		}
 		try {
+			const scopePath = host.getScopePath();
+			const manualLockKey = getManualLockStorageKey(scopePath);
+			const lockedReasonKey = getLockedReasonStorageKey(scopePath);
 			globalThis.sessionStorage?.setItem(PRESERVE_DRAFTS_SESSION_KEY, '1');
-			globalThis.sessionStorage?.setItem(LOCKED_REASON_SESSION_KEY, String(reason));
+			globalThis.sessionStorage?.setItem(lockedReasonKey, String(reason));
 			if (reason === 'manual' && isInstantOpenMode(host)) {
-				globalThis.sessionStorage?.setItem(MANUAL_LOCK_SESSION_KEY, '1');
+				globalThis.sessionStorage?.setItem(manualLockKey, '1');
 				try {
-					globalThis.localStorage?.setItem(getManualLockStorageKey(host.getScopePath()), '1');
+					globalThis.localStorage?.setItem(manualLockKey, '1');
 				} catch (_lsErr) {
 					// ignore localStorage errors
 				}

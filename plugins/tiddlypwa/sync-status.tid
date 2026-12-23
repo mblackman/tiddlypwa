@@ -3,6 +3,14 @@ title: $:/plugins/mblackman/tiddlypwa/sync-status
 \define tv-wikilinks() no
 
 <div class="tiddlypwa-sync-status-wrap">
+<$reveal type="gt" state="$:/status/TiddlyPWAOversizedCount" text="0" tag="div">
+<div class="tiddlypwa-callout-warning tiddlypwa-status-callout" data-testid="oversized-sync-warning">
+<div><strong>{{$:/status/TiddlyPWAOversizedCount}} tiddler(s) skipped (exceeds server size limit):</strong> Edit to reduce size or delete to resume syncing these items.</div>
+<$list filter="[enlist{$:/status/TiddlyPWAOversizedTitles}]" variable="oversizedTitle">
+<div><$link to=<<oversizedTitle>>><$text text=<<oversizedTitle>>/></$link></div>
+</$list>
+</div>
+</$reveal>
 <$reveal type="match" state="$:/status/TiddlyPWASyncState" text="error" tag="div">
 <div class="tiddlypwa-callout-danger tiddlypwa-status-callout">
 <div class="tiddlypwa-status-callout-row">

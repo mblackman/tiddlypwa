@@ -56,10 +56,11 @@ const syncPull = (token: string, authcode: string, sinceSeq = 0, extra: Record<s
 
 Deno.test('basic syncing works', async () => {
 	const tok = await createWiki();
+	const testIv = 'QUFBQUFBQUFBQUFB';
 	// Basic write, with and without an mtime
 	const res = await syncPush(tok, 'test', [
-		{ thash: 'T3dP', ct: '1111' },
-		{ thash: 'VXdV', ct: '11111111', mtime: new Date(69) },
+		{ thash: 'T3dP', iv: testIv, ct: '1111' },
+		{ thash: 'VXdV', iv: testIv, ct: '11111111', mtime: new Date(69) },
 	]);
 	assertEquals(res.conflicts, []);
 	assertEquals(res.headSeq, 2);
@@ -81,7 +82,7 @@ Deno.test('basic syncing works', async () => {
 	assertEquals(readRes.changes.length, 2);
 	assertEquals(readRes.changes.find((c: any) => c.thash === 'T3dP'), {
 		thash: 'T3dP',
-		iv: null,
+		iv: testIv,
 		ct: '1111',
 		sbiv: null,
 		sbct: null,
@@ -93,7 +94,7 @@ Deno.test('basic syncing works', async () => {
 	});
 	assertEquals(readRes.changes.find((c: any) => c.thash === 'VXdV'), {
 		thash: 'VXdV',
-		iv: null,
+		iv: testIv,
 		ct: '11111111',
 		sbiv: null,
 		sbct: null,
@@ -115,7 +116,7 @@ Deno.test('syncing a ton of tiddlers works', async () => {
 	const writeRes = await syncPush(
 		tok,
 		'test',
-		[...Array(20).keys()].map((_, i) => ({ thash: btoa(i.toString()), ct: 'T3dp' })),
+		[...Array(20).keys()].map((_, i) => ({ thash: btoa(i.toString()), iv: 'QUFBQUFBQUFBQUFB', ct: 'T3dp' })),
 	);
 	assertEquals(writeRes.conflicts, []);
 	assertEquals(writeRes.committed?.length, 20);
@@ -129,7 +130,7 @@ Deno.test('syncing a ton of tiddlers works', async () => {
 Deno.test('storing large data works', async () => {
 	const tok = await createWiki();
 	const bigdata = Array(5592407).join('A') + '==';
-	const writeRes = await syncPush(tok, 'test', [{ thash: 'T3dP', ct: bigdata }]);
+	const writeRes = await syncPush(tok, 'test', [{ thash: 'T3dP', iv: 'QUFBQUFBQUFBQUFB', ct: bigdata }]);
 	assertEquals(writeRes.conflicts, []);
 	assertEquals(writeRes.committed?.length, 1);
 
@@ -146,11 +147,15 @@ Deno.test('multi-tenant isolation with identical thash', async () => {
 	const time2 = new Date(2000);
 
 	// Sync identical thash with different content to tok1
-	const w1 = await syncPush(tok1, 'test', [{ thash: sharedThash, ct: 'd2lraTExMTE=', mtime: time1 }]);
+	const w1 = await syncPush(tok1, 'test', [
+		{ thash: sharedThash, iv: 'QUFBQUFBQUFBQUFB', ct: 'd2lraTExMTE=', mtime: time1 },
+	]);
 	assertEquals(w1.committed.length, 1);
 
 	// Sync identical thash with different content to tok2
-	const w2 = await syncPush(tok2, 'test', [{ thash: sharedThash, ct: 'd2lraTIyMjI=', mtime: time2 }]);
+	const w2 = await syncPush(tok2, 'test', [
+		{ thash: sharedThash, iv: 'QUFBQUFBQUFBQUFB', ct: 'd2lraTIyMjI=', mtime: time2 },
+	]);
 	assertEquals(w2.committed.length, 1);
 
 	// Verify tok1 receives only its own data
@@ -232,9 +237,9 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 	// Run migration
 	ds.migrate();
 
-	// Verify user_version is now 12
+	// Verify user_version is now 13
 	const ver = ds.query('PRAGMA user_version')[0][0] as number;
-	assertEquals(ver, 12);
+	assertEquals(ver, 13);
 
 	// Verify migrated row exists
 	const rows = ds.tiddlersChangedSinceSeq('wiki1', 0, Number.MAX_SAFE_INTEGER, 100);
@@ -358,22 +363,23 @@ Deno.test('basepath routing works with sub-paths', async () => {
 Deno.test('concurrent writes with stale baseSeq trigger conflict and return canonical serverRow', async () => {
 	const tok = await createWiki();
 	const sharedThash = 'RG9jdW1lbnQ='; // 'Document'
+	const testIv = 'QUFBQUFBQUFBQUFB';
 
 	// Initial commit: V0
 	const initRes = await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'dmVyc2lvbjA=', baseSeq: null },
+		{ thash: sharedThash, iv: testIv, ct: 'dmVyc2lvbjA=', baseSeq: null },
 	]);
 	const seq0 = initRes.committed[0].serverSeq;
 
 	// Device A updates Document to V1
 	const devARes = await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'dmVyc2lvbjE=', baseSeq: seq0 },
+		{ thash: sharedThash, iv: testIv, ct: 'dmVyc2lvbjE=', baseSeq: seq0 },
 	]);
 	const seq1 = devARes.committed[0].serverSeq;
 
 	// Device B concurrently attempts to update Document to V2 based on V0 (baseSeq = seq0)
 	const devBRes = await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'dmVyc2lvbjI=', baseSeq: seq0 },
+		{ thash: sharedThash, iv: testIv, ct: 'dmVyc2lvbjI=', baseSeq: seq0 },
 	]);
 	assertEquals(devBRes.committed.length, 0);
 	assertEquals(devBRes.conflicts.length, 1);
@@ -388,7 +394,7 @@ Deno.test('concurrent writes with stale baseSeq trigger conflict and return cano
 
 	// Device B resolves conflict and syncs V3 based on Device A's V1 (baseSeq = seq1)
 	const devBResolved = await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'dmVyc2lvbjM=', baseSeq: seq1 },
+		{ thash: sharedThash, iv: testIv, ct: 'dmVyc2lvbjM=', baseSeq: seq1 },
 	]);
 	assertEquals(devBResolved.conflicts, []);
 	assertEquals(devBResolved.committed.length, 1);
@@ -404,17 +410,18 @@ Deno.test('concurrent writes with stale baseSeq trigger conflict and return cano
 Deno.test('fallback conflict detection without baseSeq/baseMtime protects against older writes', async () => {
 	const tok = await createWiki();
 	const sharedThash = 'VGVzdERvYw==';
+	const testIv = 'QUFBQUFBQUFBQUFB';
 	const time1 = new Date(2000);
 	const olderTime = new Date(1500);
 
 	// Commit newer version
 	await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'bmV3ZXI=', mtime: time1 },
+		{ thash: sharedThash, iv: testIv, ct: 'bmV3ZXI=', mtime: time1 },
 	]);
 
 	// Attempt to overwrite with older timestamp and no baseSeq/baseMtime
 	const staleRes = await syncPush(tok, 'test', [
-		{ thash: sharedThash, ct: 'b2xkZXI=', mtime: olderTime },
+		{ thash: sharedThash, iv: testIv, ct: 'b2xkZXI=', mtime: olderTime },
 	]);
 	assertEquals(staleRes.conflicts.length, 1);
 	assertEquals(staleRes.conflicts[0].thash, sharedThash);
@@ -686,12 +693,18 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(bootBefore.salt, 'c2FsdDE=');
 
 	// Reauth clears authcode, salt, watcher_pubkey, and watcher_modules (and wiki_devices)
-	await testApp.handle(
+	// and mints a one-time re-enrollment pairing ticket
+	const reauthResp = await testApp.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'reauth', atoken: 'test', token }),
 		}),
-	).then((r) => r.json());
+	);
+	assertEquals(reauthResp.status, 200);
+	assertEquals(reauthResp.headers.get('cache-control'), 'no-store');
+	const reauthData = await reauthResp.json();
+	assertEquals(typeof reauthData.ticket, 'string');
+	assertEquals(typeof reauthData.expiresAt, 'number');
 	assertEquals(db.listWatcherModules(token).length, 0);
 
 	const bootCleared = await testApp.handle(new Request(`http://example.com/${half}/bootstrap.json`)).then((r) =>
@@ -700,8 +713,20 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(bootCleared.state, 'fresh');
 	assertEquals(bootCleared.salt, null);
 
-	// Re-register device and re-pair with new authcode and new salt
-	await registerTestDevice(testApp, token, 'auth-two', TEST_DEV);
+	// Re-registering without the reauth pairing ticket is rejected with 403 EPAIRINGREQUIRED
+	const ticketlessReg = await postSignedRpc(testApp, TEST_DEV, {
+		op: 'device_register',
+		token,
+		authcode: 'auth-two',
+		deviceId: TEST_DEV.deviceId,
+		publicKey: TEST_DEV.publicKey,
+		vaultAdminKey: TEST_DEV.vaultAdminKey,
+	});
+	assertEquals(ticketlessReg.status, 403);
+	assertEquals(await ticketlessReg.json(), { error: 'EPAIRINGREQUIRED' });
+
+	// Re-register device with the one-time ticket and re-pair with new authcode and new salt
+	await registerTestDevice(testApp, token, 'auth-two', TEST_DEV, { pairingTicket: reauthData.ticket });
 	await postSignedRpc(testApp, TEST_DEV, {
 		op: 'sync_pull',
 		token,
@@ -900,6 +925,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	// 3. Multi-page bounded sync_pull (42 tiddlers across pages of 16)
 	const batch = Array.from({ length: 42 }, (_, i) => ({
 		thash: btoa(`tid_${String(i).padStart(3, '0')}`),
+		iv: 'QUFBQUFBQUFBQUFB',
 		ct: btoa(`body_${i}`),
 		baseSeq: null,
 	}));

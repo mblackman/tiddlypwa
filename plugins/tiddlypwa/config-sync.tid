@@ -32,6 +32,12 @@ Sync changes automatically in real time
 </$checkbox>
 </label>
 <div class="tiddlypwa-field-hint">Keeps open tabs and paired devices updated as soon as changes are saved.</div>
+<label class="tiddlypwa-toggle-row">
+<$checkbox tiddler="$:/config/TiddlyPWA/LazyBlobDownloads" field="text" checked="yes" unchecked="no" default="no">
+Download large binary attachments on demand
+</$checkbox>
+</label>
+<div class="tiddlypwa-field-hint">Saves bandwidth and local storage by fetching large attachments only when opened (requires an active connection to view uncached files).</div>
 </div>
 </div>
 </$reveal>

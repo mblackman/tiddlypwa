@@ -933,7 +933,10 @@ Deno.test('3-way auto-merge in _syncOneUnlocked merges disjoint edits cleanly wi
 	assertEquals(h.$tw.utils.parseStringArray(wikiTid.fields.tags), ['BaseTag', 'Multi Word Tag']);
 
 	const idbRec = h.idbStores.tiddlers.get(thashKey);
-	assertEquals(idbRec.baseEnc, undefined, 'baseEnc must be pruned on auto-merge');
+	assert(
+		idbRec.baseEnc && idbRec.baseEnc.iv && idbRec.baseEnc.ct,
+		'baseEnc must be preserved from remote ancestor on auto-merge until pushed (QA-25)',
+	);
 	assertEquals(idbRec.dirty, 1, 'auto-merged record must stay dirty for push');
 	const decIdb = await h.adaptor._loadTiddler('AutoMergeDoc');
 	assertEquals(decIdb.text, 'Line 1 (local)\nLine 2\nLine 3 (remote)');

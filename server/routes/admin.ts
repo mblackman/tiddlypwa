@@ -327,6 +327,7 @@ export async function handleAdminRpc(
 			resp = found.response;
 		} else {
 			ctx.db.deleteWiki(found.token);
+			ctx.sseBroker.disconnectWiki(found.token);
 			resp = Response.json({}, { headers: ctx.corsHeaders(), status: 200 });
 		}
 	} else if (op === 'reauth') {
@@ -335,7 +336,12 @@ export async function handleAdminRpc(
 			resp = found.response;
 		} else {
 			ctx.db.clearWikiAuth(found.token);
-			resp = Response.json({}, { headers: ctx.corsHeaders(), status: 200 });
+			ctx.sseBroker.disconnectWiki(found.token);
+			const { ticket, expiresAt } = ctx.mintPairingTicket(found.token);
+			resp = Response.json(
+				{ ticket, expiresAt },
+				{ headers: noStoreHeaders, status: 200 },
+			);
 		}
 	} else if (op === 'admin_pairing_ticket') {
 		const found = lookupWiki(ctx, data, 'EEXIST');

@@ -9,6 +9,21 @@ import { arrayEq, getTw, isDraftTiddler, type PwaStorageHost, utfenc } from '../
 import type { PrimarySyncServerRecord } from '../storage/idb-store.ts';
 import { type BroadcastEvent, SseClient, TabCoordinator } from '../sync/tab-coord.ts';
 import type { Tw5Tiddler } from '../tw5/tw5-bridge.ts';
+import { handleDeviceUnregistered } from './devices-sharing.ts';
+
+const monitorGenMap = new WeakMap<PwaStorageHost, number>();
+const sseHasConnectedOnceMap = new WeakMap<PwaStorageHost, boolean>();
+const lastSseRevMap = new WeakMap<PwaStorageHost, number>();
+
+function bumpMonitorGen(host: PwaStorageHost): number {
+	const next = (monitorGenMap.get(host) ?? 0) + 1;
+	monitorGenMap.set(host, next);
+	return next;
+}
+
+function isMonitorGenActive(host: PwaStorageHost, gen: number): boolean {
+	return monitorGenMap.get(host) === gen && !host.deviceRevoked && isRealtimeSyncEnabled(host);
+}
 
 export async function initServiceWorker(host: PwaStorageHost): Promise<void> {
 	const $tw = getTw();
@@ -1328,7 +1343,7 @@ export function ensureTabCoordinator(host: PwaStorageHost): TabCoordinator | nul
 			clientId,
 		});
 		host.tabCoordUnsub = host.tabCoord.subscribe((evt) => {
-			void handleTabCoordEvent(host, evt);
+			void handleTabCoordEvent(host, evt).catch(() => {});
 		});
 	}
 	return host.tabCoord;
@@ -1376,7 +1391,7 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 			$tw.syncer?.syncFromServer?.();
 			clearTimeout(host.tabChangesReflTimer);
 			host.tabChangesReflTimer = setTimeout(() => {
-				host.reflectSyncServers();
+				host.reflectSyncServers().catch(() => {});
 				host.reflectStorageInfo();
 				host.refreshUnsyncedCount().catch(() => {});
 				if (deletedTitles.length > 0) {
@@ -1396,7 +1411,7 @@ export async function handleTabCoordEvent(host: PwaStorageHost, evt: BroadcastEv
 			}
 		}
 	} else if (evt.type === 'servers-updated') {
-		host.reflectSyncServers();
+		host.reflectSyncServers().catch(() => {});
 	} else if (evt.type === 'session-updated') {
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWARemembered',
@@ -1478,7 +1493,9 @@ export function setRealtimeStatus(
 }
 
 export function buildSseUrl(server: PrimarySyncServerRecord): string {
-	const baseHref = typeof document !== 'undefined' && document.location ? document.location.href : location.href;
+	const baseHref = typeof document !== 'undefined' && document.location
+		? document.location.href
+		: (typeof location !== 'undefined' && location.href ? location.href : 'https://localhost/');
 	const parsed = new URL(server.url, baseHref);
 	parsed.search = '';
 	parsed.hash = '';
@@ -1497,7 +1514,7 @@ export function buildSseUrl(server: PrimarySyncServerRecord): string {
 }
 
 export function scheduleRealtimePull(host: PwaStorageHost, delayMs = 250): void {
-	if (!navigator.onLine || !host.isReady()) return;
+	if ((typeof navigator !== 'undefined' && navigator.onLine === false) || !host.isReady()) return;
 	if (host.realtimePullTimer) clearTimeout(host.realtimePullTimer);
 	host.realtimePullTimer = setTimeout(() => {
 		host.realtimePullTimer = null;
@@ -1505,21 +1522,27 @@ export function scheduleRealtimePull(host: PwaStorageHost, delayMs = 250): void 
 	}, delayMs);
 }
 
+function disconnectSseClient(host: PwaStorageHost): void {
+	if (host.sseClient) {
+		host.sseClient.disconnect();
+		host.sseClient = null;
+	}
+}
+
 export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<void> {
+	const gen = bumpMonitorGen(host);
 	if (!isRealtimeSyncEnabled(host)) {
 		setRealtimeStatus(host, 'disabled', 'disabled', { broadcast: true });
 		return;
 	}
 	if (!host.db) return;
 	const servers = await host.getSyncServers();
+	if (!isMonitorGenActive(host, gen)) return;
 	if (servers.length === 0) {
 		setRealtimeStatus(host, 'disabled', 'no sync servers', { broadcast: true });
 		return;
 	}
-	if (host.sseClient) {
-		host.sseClient.disconnect();
-		host.sseClient = null;
-	}
+	disconnectSseClient(host);
 	const server = servers[~~(Math.random() * servers.length)];
 	if (host.deviceRevoked) {
 		setRealtimeStatus(host, 'disabled', 'revoked (EDEVICEREVOKED)', { broadcast: true });
@@ -1527,6 +1550,7 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 	}
 	const sseUrl = buildSseUrl(server);
 	const authcode = host.mackey ? await b64enc(await host.titlehash(server.token)).catch(() => null) : null;
+	if (!isMonitorGenActive(host, gen)) return;
 	const getHeaders = async () => {
 		const signed = await host.buildSignedDeviceHeaders({
 			method: 'GET',
@@ -1556,16 +1580,21 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 	const serverKey = host.getServerSyncKey(server);
 	const injected = host.getTabCoordModule?.();
 	const SseCtor = typeof injected?.SseClient === 'function' ? injected.SseClient : SseClient;
-	host.sseClient = new SseCtor({
+	if (!isMonitorGenActive(host, gen)) return;
+	disconnectSseClient(host);
+	const client = new SseCtor({
 		url: sseUrl,
 		getHeaders,
 		clientId: host.browserToken || '',
 		fetchFn: async (input, init) => {
+			if (!isMonitorGenActive(host, gen)) {
+				return new Response(null, { status: 499 });
+			}
 			if (!host._registeredDeviceServers?.has(serverKey) && !host.deviceRevoked) {
 				try {
 					await host.ensureDeviceRegistered(server);
 				} catch (_e) {
-					// If revoked, deviceRevoked is set; otherwise let fetch/SSE backoff retry
+					// If revoked or unregistered, handle below or let backoff retry
 				}
 			}
 			if (host.deviceRevoked) {
@@ -1592,7 +1621,7 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 					.json()
 					.then((d: Record<string, unknown>) => d)
 					.catch(() => ({} as Record<string, unknown>));
-				if (errJson?.error === 'ETIMESYNC') {
+				if (errJson?.error === 'ETIMESYNC' || errJson?.error === 'EREPLAY') {
 					const freshHeaders = await getHeaders();
 					resp = await fetch(input, { ...init, headers: freshHeaders });
 				}
@@ -1605,18 +1634,7 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 					.catch(() => ({} as Record<string, unknown>));
 				const errCode = typeof errJson?.error === 'string' ? errJson.error : null;
 				if (errCode === 'EDEVICEUNREGISTERED') {
-					if (host._registeredDeviceServers?.has(serverKey) && !host.deviceRevoked) {
-						host._registeredDeviceServers.delete(serverKey);
-						try {
-							await host.ensureDeviceRegistered(server);
-							if (!host.deviceRevoked) {
-								const freshHeaders = await getHeaders();
-								resp = await fetch(input, { ...init, headers: freshHeaders });
-							}
-						} catch (_e) {
-							// Registration failed; caller will handle status
-						}
-					}
+					handleDeviceUnregistered(host, server);
 				} else if (errCode === 'EDEVICEREVOKED') {
 					await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 				}
@@ -1624,12 +1642,37 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 			return resp;
 		},
 		onEvent: (evt) => {
-			if (!evt) return;
+			if (!evt || !isMonitorGenActive(host, gen)) return;
 			if (evt.event === 'sync') {
+				if (typeof evt.rev === 'number') {
+					lastSseRevMap.set(host, evt.rev);
+				}
 				if (evt.origin && host.browserToken && evt.origin === host.browserToken) {
 					return;
 				}
 				scheduleRealtimePull(host);
+			} else if (evt.event === 'connected') {
+				const wasConnectedBefore = sseHasConnectedOnceMap.get(host) === true;
+				const prevRev = lastSseRevMap.get(host);
+				sseHasConnectedOnceMap.set(host, true);
+				if (typeof evt.rev === 'number') {
+					lastSseRevMap.set(host, evt.rev);
+				}
+				if (wasConnectedBefore || (typeof evt.rev === 'number' && prevRev !== undefined && evt.rev !== prevRev)) {
+					scheduleRealtimePull(host);
+				} else if (typeof evt.rev === 'number') {
+					host.getPrimarySyncServer().then((srv) => {
+						if (!isMonitorGenActive(host, gen)) return;
+						const localSeq = typeof srv?.lastSeq === 'number' ? srv.lastSeq : (server.lastSeq || 0);
+						if (evt.rev! > localSeq) {
+							scheduleRealtimePull(host);
+						}
+					}).catch(() => {
+						if (isMonitorGenActive(host, gen)) {
+							scheduleRealtimePull(host);
+						}
+					});
+				}
 			} else if (evt.event === 'pairing_request') {
 				const pairingEvt = evt as unknown as { sessionId?: string; deviceHint?: string | null };
 				if (typeof pairingEvt.sessionId === 'string') {
@@ -1639,7 +1682,7 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 			}
 		},
 		onStateChange: (state) => {
-			if (!host.isRealtimeLeader) return;
+			if (!host.isRealtimeLeader || !isMonitorGenActive(host, gen)) return;
 			const statusMap: Record<string, string> = {
 				connecting: `connecting to ${sseUrl}`,
 				connected: `connected to ${sseUrl}`,
@@ -1650,7 +1693,8 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 			setRealtimeStatus(host, state, statusText, { broadcast: true });
 		},
 	});
-	host.sseClient.connect();
+	host.sseClient = client;
+	client.connect();
 }
 
 export function startRealtimeMonitor(host: PwaStorageHost): void {
@@ -1667,12 +1711,31 @@ export function startRealtimeMonitor(host: PwaStorageHost): void {
 	host.startedMonitor = true;
 	host.isRealtimeLeader = false;
 	setRealtimeStatus(host, 'follower', 'connected (via leader tab)');
+	let promotedFromFollower = false;
+	const leaderLoopStartedAt = Date.now();
 	coord.startLeaderLoop(
 		() => {
 			host.isRealtimeLeader = true;
-			void startRealtimeMonitorInner(host);
+			void startRealtimeMonitorInner(host).catch(() => {});
+			// Catch-up sync on leadership failover or if orphaned dirty IDB records exist
+			// from a crashed prior leader.
+			const acquiredAfterWait = promotedFromFollower || (Date.now() - leaderLoopStartedAt >= 20);
+			if (acquiredAfterWait) {
+				scheduleRealtimePull(host);
+			} else if (typeof host.refreshUnsyncedCount === 'function') {
+				host.refreshUnsyncedCount().then((countStr) => {
+					const dirtyCount = Number(countStr) || host.lastUnsyncedCount || 0;
+					if (dirtyCount > 0 && host.startedMonitor && host.isRealtimeLeader) {
+						scheduleRealtimePull(host);
+					}
+				}).catch(() => {});
+			}
 		},
 		() => {
+			promotedFromFollower = true;
+			bumpMonitorGen(host);
+			sseHasConnectedOnceMap.delete(host);
+			lastSseRevMap.delete(host);
 			host.isRealtimeLeader = false;
 			if (host.sseClient) {
 				host.sseClient.disconnect();
@@ -1686,6 +1749,9 @@ export function startRealtimeMonitor(host: PwaStorageHost): void {
 }
 
 export function stopRealtimeMonitor(host: PwaStorageHost, reasonState = 'disabled'): void {
+	bumpMonitorGen(host);
+	sseHasConnectedOnceMap.delete(host);
+	lastSseRevMap.delete(host);
 	if (host.realtimePullTimer) {
 		clearTimeout(host.realtimePullTimer);
 		host.realtimePullTimer = null;

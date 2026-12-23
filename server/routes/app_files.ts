@@ -101,6 +101,33 @@ export function decompressBrotliAsync(compressed: Uint8Array): Promise<Uint8Arra
 	});
 }
 
+export function handleAppScopeRedirect(
+	ctx: ServerContext,
+	req: Request,
+	halftoken: string,
+): Response {
+	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	if (req.method === 'OPTIONS') {
+		return ctx.preflightResp('GET, HEAD, OPTIONS');
+	}
+	const search = new URL(req.url).search;
+	return new Response(null, {
+		status: 302,
+		headers: {
+			...ctx.corsHeaders(),
+			'location': `./app.html${search}`,
+			'cache-control': 'no-cache',
+			'referrer-policy': 'no-referrer',
+		},
+	});
+}
+
 export async function handleAppFile(
 	ctx: ServerContext,
 	req: Request,

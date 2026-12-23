@@ -52,7 +52,7 @@ Deno.test('sync_push assigns monotonic serverSeq and sync_pull advances nextSeq'
 		token,
 		authcode: 'test',
 		changes: [
-			{ thash: 'T3dP', ct: '1111', baseSeq: null },
+			{ thash: 'T3dP', iv: 'QUFBQUFBQUFBQUFB', ct: '1111', baseSeq: null },
 		],
 	});
 	assertEquals(writeResp.status, 200);

@@ -5,6 +5,8 @@
  */
 
 import { SKINNY_IMAGE_PLACEHOLDER_URI } from '../blobs/blob-manager.ts';
+import type { ExtendedConflictMeta } from '../conflicts/conflict-manager.ts';
+import { handleDeviceUnregistered } from '../pwa/devices-sharing.ts';
 import { processInChunks } from '../shared/blob_cache.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
@@ -14,7 +16,6 @@ import {
 	adb,
 	adbiter,
 	arrayEq,
-	type ConflictMeta,
 	FetchError,
 	getTw,
 	isCurrentUrl,
@@ -163,42 +164,118 @@ export function markPreserveDraftsIfOpen(host: PwaStorageHost): void {
 	}
 }
 
+async function readDirtyRecords(host: PwaStorageHost): Promise<Array<Record<string, unknown>>> {
+	if (!host.db) return [];
+	if (host.store && host.store.db === host.db) {
+		try {
+			return (await host.store.getDirtyTiddlers()) as unknown as Array<Record<string, unknown>>;
+		} catch (_e) {
+			// Fall through to IDB transaction fallback
+		}
+	}
+	try {
+		const store = host.db.transaction('tiddlers').objectStore('tiddlers');
+		if (typeof store.index === 'function') {
+			try {
+				return (await adb(store.index('by_dirty').getAll(1))) as Array<Record<string, unknown>>;
+			} catch (_e) {
+				// Fall through to getAll() scan for mock IDB stores
+			}
+		}
+		const all = (await adb(store.getAll()).catch(() => [])) as Array<Record<string, unknown>>;
+		return all.filter((tid) => tid && (tid.dirty === 1 || (tid.dirty === undefined && isLegacyRecordDirty(tid))));
+	} catch (_e) {
+		return [];
+	}
+}
+
+export async function refreshOversizedStatus(
+	host: PwaStorageHost,
+	dirtyRecords?: Array<Record<string, unknown>>,
+): Promise<{ count: number; titles: string[] }> {
+	const $tw = getTw();
+	const records = dirtyRecords ?? (await readDirtyRecords(host));
+	const oversized = records.filter((rec) => rec && rec.oversizedError === true && rec.thash);
+	const titles: string[] = [];
+	for (const rec of oversized) {
+		const thash = rec.thash as ArrayBuffer | Uint8Array;
+		const b64hash = await b64enc(thash);
+		let title = host.hashB64ToTitle.get(b64hash) || '';
+		if (!title && rec.iv && rec.ct && host.enckeys) {
+			try {
+				const parsed = await host.parseEncryptedTiddler({
+					thash,
+					iv: rec.iv as Uint8Array | ArrayBuffer,
+					ct: rec.ct as ArrayBuffer | Uint8Array,
+				});
+				if (typeof parsed?.title === 'string' && parsed.title) {
+					title = parsed.title;
+					host.registerTitleHash(title, toBufferSource(thash).buffer, b64hash);
+				}
+			} catch (_e) {
+				// Fallback to hash
+			}
+		}
+		titles.push(title || b64hash);
+	}
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: String(titles.length) });
+	host.wiki.addTiddler({
+		title: '$:/status/TiddlyPWAOversizedTitles',
+		text: $tw?.utils?.stringifyList ? $tw.utils.stringifyList(titles) : titles.join(' '),
+	});
+	return { count: titles.length, titles };
+}
+
 export async function refreshUnsyncedCount(
 	host: PwaStorageHost,
 	overrides: Record<string, unknown> = {},
 ): Promise<string> {
 	if (!host.db) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
 		return updateSyncUiStatus(host, { ...overrides, serverCount: 0, unsyncedCount: 0 });
 	}
 	const server = await host.getPrimarySyncServer();
 	const serverCount = server ? 1 : 0;
 	let unsyncedCount = 0;
+	let dirtyRecords: Array<Record<string, unknown>> | undefined;
 	if (serverCount > 0) {
+		let rawDirtyCount = 0;
 		if (host.store && host.store.db === host.db) {
 			try {
-				unsyncedCount = await host.store.countDirtyFromIndex();
+				rawDirtyCount = await host.store.countDirtyFromIndex();
 			} catch (_e) {
-				unsyncedCount = host.store.dirtyCount;
+				rawDirtyCount = host.store.dirtyCount;
 			}
 		} else {
-			try {
-				const store = host.db.transaction('tiddlers').objectStore('tiddlers');
-				if (typeof store.index === 'function') {
-					try {
-						unsyncedCount = await adb(store.index('by_dirty').count(1));
-					} catch (_e) {
-						const all = (await adb(store.getAll()).catch(() => [])) as Array<Record<string, unknown>>;
-						for (const tid of all) {
-							if (host.storyListHash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)) continue;
-							if (tid.dirty === 1 || (tid.dirty === undefined && isLegacyRecordDirty(tid))) {
-								unsyncedCount++;
-							}
-						}
-					}
-				}
-			} catch (_e) {
-				unsyncedCount = 0;
+			dirtyRecords = await readDirtyRecords(host);
+			rawDirtyCount = dirtyRecords.filter(
+				(tid) =>
+					!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
+			).length;
+		}
+		if (rawDirtyCount > 0) {
+			if (!dirtyRecords) {
+				dirtyRecords = await readDirtyRecords(host);
 			}
+			const oversizedRes = await refreshOversizedStatus(host, dirtyRecords);
+			unsyncedCount = Math.max(
+				0,
+				dirtyRecords.filter(
+					(tid) =>
+						tid.oversizedError !== true &&
+						!(host.storyListHash && tid.thash && arrayEq(tid.thash as ArrayBuffer | Uint8Array, host.storyListHash)),
+				).length,
+			);
+			if (oversizedRes.count === 0 && rawDirtyCount > 0 && unsyncedCount === 0) {
+				unsyncedCount = rawDirtyCount;
+			}
+		} else {
+			if (host.wiki.getTiddlerText('$:/status/TiddlyPWAOversizedCount', '0') !== '0') {
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedCount', text: '0' });
+				host.wiki.addTiddler({ title: '$:/status/TiddlyPWAOversizedTitles', text: '' });
+			}
+			unsyncedCount = 0;
 		}
 	}
 	return updateSyncUiStatus(host, {
@@ -209,7 +286,7 @@ export async function refreshUnsyncedCount(
 }
 
 export async function reflectSyncServers(host: PwaStorageHost): Promise<void> {
-	host.ensureLocalDeviceIdentity();
+	host.ensureLocalDeviceIdentity().catch(() => {});
 	host.startRealtimeMonitor();
 	for (const tidname of host.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAServer')) {
 		host.wiki.deleteTiddler(tidname);
@@ -416,6 +493,12 @@ interface RemoteIdbWriteRecord {
 	deleted: boolean;
 	syncedSeq: number;
 	_isAutoMerged?: boolean;
+	_baseEnc?: {
+		iv: ArrayBuffer | Uint8Array;
+		ct: ArrayBuffer | Uint8Array;
+		sbiv?: ArrayBuffer | Uint8Array;
+		sbct?: ArrayBuffer | Uint8Array;
+	};
 }
 
 export async function syncOneUnlocked(
@@ -433,7 +516,6 @@ export async function syncOneUnlocked(
 	const initialLastSeq = typeof server.lastSeq === 'number' && Number.isInteger(server.lastSeq) && server.lastSeq >= 0
 		? server.lastSeq
 		: 0;
-	const serverKey = getServerSyncKey(server);
 	host.logger.log('sync v2 started', url, 'sinceSeq:', initialLastSeq, 'all:', all);
 	host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncingWith', text: url });
 	await host.ensureDeviceRegistered(server);
@@ -478,6 +560,7 @@ export async function syncOneUnlocked(
 	for (const tid of changes) {
 		const thash = tid.thash as ArrayBuffer | Uint8Array | undefined;
 		if (!thash || (host.storyListHash && arrayEq(thash, host.storyListHash))) continue;
+		if (tid.oversizedError === true) continue;
 		const iv = tid.iv as ArrayBuffer | Uint8Array | undefined;
 		const ct = tid.ct as ArrayBuffer | Uint8Array | undefined;
 		const mtime = tid.mtime;
@@ -542,7 +625,6 @@ export async function syncOneUnlocked(
 	const wantKeepalive = Boolean(
 		options?.keepalive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'),
 	);
-	let retryDeviceAuth = false;
 
 	const rpc: SyncRpcCaller = {
 		postJson: async <T>(body: Record<string, unknown>, rpcOpts: { keepalive?: boolean } = {}): Promise<T> => {
@@ -558,7 +640,7 @@ export async function syncOneUnlocked(
 			const bodyStr = JSON.stringify(body);
 			const bodyBytes = utfenc.encode(bodyStr).byteLength;
 			const useKeepalive = Boolean((rpcOpts.keepalive ?? wantKeepalive) && bodyBytes < KEEPALIVE_MAX_BYTES);
-			const doPost = async (retriedTimeSync = false): Promise<T> => {
+			const doPost = async (retriedTimeSync = false, retriedReplay = false): Promise<T> => {
 				const signedHeaders = await host.buildSignedDeviceHeaders({
 					method: 'POST',
 					url,
@@ -588,25 +670,30 @@ export async function syncOneUnlocked(
 						.json()
 						.then((d: Record<string, unknown>) => d)
 						.catch(() => ({} as Record<string, unknown>));
-					const errCode = typeof errJson?.error === 'string' ? errJson.error : null;
+					const errCode = typeof errJson?.error === 'string'
+						? errJson.error
+						: (resp.status === 413 ? 'ETOOLARGE' : null);
 					if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
 						host.handleUpgradeRequired?.();
 						throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
 					}
 					if (errCode === 'ETIMESYNC' && !retriedTimeSync) {
-						return await doPost(true);
+						return await doPost(true, retriedReplay);
+					}
+					if (resp.status === 401 && errCode === 'EREPLAY' && !retriedReplay) {
+						return await doPost(retriedTimeSync, true);
 					}
 					if (errCode === 'EDEVICEUNREGISTERED') {
-						if (!options?._deviceRetry && host._registeredDeviceServers?.has(serverKey)) {
-							retryDeviceAuth = true;
-							throw Object.assign(new Error('EDEVICEUNREGISTERED_RETRY'), { _deviceRetry: true });
-						}
+						handleDeviceUnregistered(host, server);
 					} else if (errCode === 'EDEVICEREVOKED') {
 						await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 					}
-					throw new Error(
+					const err = new Error(
 						(errCode && (KNOWN_ERRORS[errCode] || errCode)) || 'Server returned error ' + resp.status,
-					);
+					) as Error & { status?: number; code?: string };
+					err.status = resp.status;
+					if (errCode) err.code = errCode;
+					throw err;
 				}
 				const json = (await resp.json()) as T;
 				if (Array.isArray(body.ackPatches) && body.ackPatches.length > 0) {
@@ -617,11 +704,11 @@ export async function syncOneUnlocked(
 				return json;
 			};
 			try {
-				return await doPost(false);
+				return await doPost(false, false);
 			} catch (e) {
-				const errObj = e as { _deviceRetry?: boolean; name?: string; message?: string } | null;
-				if (errObj?._deviceRetry) throw e;
+				const errObj = e as { status?: number; code?: string; name?: string; message?: string } | null;
 				if (errObj?.name === 'AbortError') throw e;
+				if (errObj?.status === 413 || errObj?.code === 'ETOOLARGE') throw e;
 				if (errObj?.message && Object.values(KNOWN_ERRORS).includes(errObj.message)) throw e;
 				throw new FetchError(e);
 			} finally {
@@ -637,6 +724,8 @@ export async function syncOneUnlocked(
 	const syncedModifiedTitles: string[] = [];
 	const syncedDeletedTitles: string[] = [];
 	const handledConflictHashes = new Set<string>();
+	let syncedConflictTiddlersChanged = false;
+	let syncedConflictTiddlersAdded = false;
 	let autoMergedInPass = false;
 	let remoteTier2Changed = false;
 	const remoteTier1Titles: string[] = [];
@@ -672,7 +761,9 @@ export async function syncOneUnlocked(
 								current.syncedSeq = tid.syncedSeq || (current.syncedSeq as number) || 0;
 								current.baseMtime = serverCanonicalMtime;
 								current.dirty = 1;
-								if (!isAutoMerged && !tid.deleted && tid.iv && tid.ct) {
+								if (tid._baseEnc) {
+									current.baseEnc = tid._baseEnc;
+								} else if (!isAutoMerged && !tid.deleted && tid.iv && tid.ct) {
 									current.baseEnc = {
 										iv: tid.iv,
 										ct: tid.ct,
@@ -702,6 +793,7 @@ export async function syncOneUnlocked(
 							dirty: isAutoMerged ? 1 : 0,
 							syncedSeq: tid.syncedSeq || 0,
 							baseMtime: serverCanonicalMtime,
+							...(isAutoMerged && tid._baseEnc ? { baseEnc: tid._baseEnc } : {}),
 							...(!hasBlobsStore && tid.sbiv && tid.sbct ? { sbiv: tid.sbiv, sbct: tid.sbct } : {}),
 						};
 						store.put(recordToStore);
@@ -834,6 +926,13 @@ export async function syncOneUnlocked(
 									syncedSeq: remotetid.syncedSeq,
 									deleted: false,
 									_isAutoMerged: true,
+									_baseEnc: (!remotetid.deleted && remotetid.iv && remotetid.ct)
+										? {
+											iv: remotetid.iv,
+											ct: remotetid.ct,
+											...(remotetid.sbiv && remotetid.sbct ? { sbiv: remotetid.sbiv, sbct: remotetid.sbct } : {}),
+										}
+										: undefined,
 								};
 								host.revokeTempBlob(baseDecrypted);
 								host.revokeTempBlob(localDecrypted);
@@ -852,11 +951,12 @@ export async function syncOneUnlocked(
 							const conflictKind = mergeResult?.kind && mergeResult.kind !== 'merged'
 								? mergeResult.kind
 								: (isDeleteConflict ? 'delete-conflict' : 'field-conflict');
-							const conflictMeta: ConflictMeta = {
+							const conflictMeta: ExtendedConflictMeta = {
 								kind: conflictKind,
 								deleteSide,
 								conflictingFields: mergeResult?.conflictingFields || (isDeleteConflict ? ['*'] : []),
 								autoMergedFields: mergeResult?.autoMergedFields || [],
+								canonicalSeq: remotetid.syncedSeq || null,
 								base: baseDecrypted || null,
 								local: localDecrypted || null,
 								remote: remoteDecrypted || null,
@@ -1023,6 +1123,18 @@ export async function syncOneUnlocked(
 				continue;
 			}
 			if (title === '$:/config/TiddlyPWA/RemovedBundledPlugins') {
+				const prevWikiTid = host.wiki.getTiddler(title);
+				const wasConflictTid = Boolean(
+					prevWikiTid &&
+						$tw.utils.parseStringArray(prevWikiTid.fields.tags || '').includes('$:/tags/TiddlyPWA/Conflict'),
+				);
+				const isConflictTid = $tw.utils.parseStringArray(resolvedTid.tags || '').includes('$:/tags/TiddlyPWA/Conflict');
+				if (wasConflictTid || isConflictTid) {
+					syncedConflictTiddlersChanged = true;
+					if (isConflictTid && !wasConflictTid) {
+						syncedConflictTiddlersAdded = true;
+					}
+				}
 				$tw.syncer?.storeTiddler?.(resolvedTid);
 				await host.syncRemovedBaseToPluginsDb();
 				remoteTier2Changed = true;
@@ -1045,6 +1157,17 @@ export async function syncOneUnlocked(
 					delete $tw.syncer.titlesHaveBeenLazyLoaded[title];
 				}
 			}
+			const prevWikiTid = host.wiki.getTiddler(title);
+			const wasConflictTid = Boolean(
+				prevWikiTid && $tw.utils.parseStringArray(prevWikiTid.fields.tags || '').includes('$:/tags/TiddlyPWA/Conflict'),
+			);
+			const isConflictTid = $tw.utils.parseStringArray(resolvedTid.tags || '').includes('$:/tags/TiddlyPWA/Conflict');
+			if (wasConflictTid || isConflictTid) {
+				syncedConflictTiddlersChanged = true;
+				if (isConflictTid && !wasConflictTid) {
+					syncedConflictTiddlersAdded = true;
+				}
+			}
 			$tw.syncer?.storeTiddler?.(resolvedTid);
 			if (remoteTier === 'tier1-live') {
 				remoteTier1Titles.push(title);
@@ -1056,6 +1179,7 @@ export async function syncOneUnlocked(
 	let pushResult: RunPushResult = {
 		committedByHash: new Map(),
 		conflictsByHash: new Map(),
+		quarantinedHashes: [],
 		headSeq: initialLastSeq,
 		batchCount: 0,
 	};
@@ -1072,6 +1196,37 @@ export async function syncOneUnlocked(
 				changes: pushPayloads,
 				ackPatches: ackPatchesPayload,
 				keepalive: wantKeepalive,
+				onItemOversized: async (item) => {
+					const snap = localChangesByHash.get(item.thash);
+					const rawThash = snap?.thash ? toBufferSource(snap.thash as ArrayBuffer | Uint8Array) : b64dec(item.thash);
+					if (!rawThash || !host.db) return;
+					const snapMs = snap?.mtime instanceof Date
+						? snap.mtime.getTime()
+						: (snap?.mtime ? new Date(snap.mtime as string | number).getTime() : 0);
+					await new Promise<void>((resolve, reject) => {
+						const txn = host.db!.transaction('tiddlers', 'readwrite');
+						const store = txn.objectStore('tiddlers');
+						const getReq = store.get(rawThash);
+						getReq.onsuccess = () => {
+							const current = getReq.result as Record<string, unknown> | undefined;
+							if (!current) return;
+							const curMs = current.mtime instanceof Date
+								? current.mtime.getTime()
+								: new Date((current.mtime as string | number) || 0).getTime();
+							// Only quarantine if not concurrently edited during fetch.
+							if (!snapMs || curMs === snapMs) {
+								current.oversizedError = true;
+								store.put(current);
+							}
+						};
+						txn.oncomplete = () => resolve();
+						txn.onerror = () => reject(txn.error);
+					});
+					const knownTitle = host.hashB64ToTitle.get(item.thash) || item.thash;
+					host.logger.alert(
+						`Skipped oversized tiddler "${knownTitle}" (413 ETOOLARGE). Edit to reduce size or delete to resume syncing it.`,
+					);
+				},
 				onBatchCommitted: async (res) => {
 					const committedItems = (res.committed || [])
 						.map((c) => {
@@ -1121,7 +1276,14 @@ export async function syncOneUnlocked(
 			});
 		}
 
+		if (pushResult.quarantinedHashes.length > 0) {
+			await refreshOversizedStatus(host);
+		}
+
 		const conflictSet = new Set(pushResult.conflictsByHash.keys());
+		const lazyBlobDownloadsRaw = host.wiki.getTiddlerText('$:/config/TiddlyPWA/LazyBlobDownloads', 'no');
+		const lazyBlobDownloads = typeof lazyBlobDownloadsRaw === 'string' &&
+			lazyBlobDownloadsRaw.trim().toLowerCase() === 'yes';
 
 		pullResult = await runPagedSyncPull({
 			rpc,
@@ -1129,7 +1291,7 @@ export async function syncOneUnlocked(
 			authcode,
 			saltB64,
 			sinceSeq: initialLastSeq,
-			includeBlobs: true,
+			includeBlobs: !lazyBlobDownloads,
 			ackPatches: pushPayloads.length === 0 ? ackPatchesPayload : undefined,
 			onPage: async (page) => {
 				const incomingRows = (page.changes || []).filter((row) => {
@@ -1205,16 +1367,6 @@ export async function syncOneUnlocked(
 		if (unhandledConflicts.length > 0) {
 			await applyWireChanges(unhandledConflicts, conflictSet);
 		}
-	} catch (e) {
-		if (retryDeviceAuth && !options?._deviceRetry) {
-			host._registeredDeviceServers.delete(serverKey);
-			await host.ensureDeviceRegistered(server);
-			if (host.keyEnvelope && host.keyEnvelopeVersion) {
-				host.keyEnvelopeVersion = 0;
-			}
-			return await syncOneUnlocked(host, wakeLockMod, server, all, { ...options, _deviceRetry: true });
-		}
-		throw e;
 	} finally {
 		if (acquiredSyncWakeLock && wakeLockMod) {
 			host.wakeLock?.releaseWakeLock?.(wakeLockMod.WAKE_LOCK_REASONS.SYNC).catch(() => {});
@@ -1250,8 +1402,6 @@ export async function syncOneUnlocked(
 		host.wiki.addTiddler(conflictTid);
 	}
 	if (conflictTiddlersToAdd.length > 0) {
-		host.updateConflictCount(true);
-		host.wiki.deleteTiddler('$:/temp/HideConflictBanner');
 		host.logger.log(`Sync conflict detected: ${conflictTiddlersToAdd.length} conflict copies preserved.`);
 	}
 
@@ -1259,6 +1409,12 @@ export async function syncOneUnlocked(
 		const unresolved = new Set<string>();
 		const handleDeletedTitle = async (title: string, b64Hash: string) => {
 			const existingTid = host.wiki.getTiddler(title);
+			if (
+				existingTid &&
+				$tw.utils.parseStringArray(existingTid.fields.tags || '').includes('$:/tags/TiddlyPWA/Conflict')
+			) {
+				syncedConflictTiddlersChanged = true;
+			}
 			if (existingTid && classifyPluginTiddler(existingTid.fields) === 'tier2-boot') {
 				const rawHash = b64dec(b64Hash);
 				if (rawHash) {
@@ -1288,6 +1444,13 @@ export async function syncOneUnlocked(
 					await handleDeletedTitle(title, h);
 				}
 			}
+		}
+	}
+
+	if (conflictTiddlersToAdd.length > 0 || syncedConflictTiddlersChanged) {
+		host.updateConflictCount(true);
+		if (conflictTiddlersToAdd.length > 0 || syncedConflictTiddlersAdded) {
+			host.wiki.deleteTiddler('$:/temp/HideConflictBanner');
 		}
 	}
 
@@ -1360,7 +1523,7 @@ export async function syncManyUnlocked(
 				if (wasFirstSync && host.sseClient && !host.monitorUsingHalftoken && host.isRealtimeLeader) {
 					host.sseClient.disconnect();
 					host.sseClient = null;
-					void host._startRealtimeMonitor();
+					void host._startRealtimeMonitor().catch(() => {});
 				}
 				hadSuccess = true;
 			} catch (e) {
@@ -1386,18 +1549,23 @@ export async function syncManyUnlocked(
 		if (!lastError && hadSuccess) {
 			host.hadFetchError = false;
 		}
+		const prevConflictCountText = host.wiki.getTiddlerText('$:/status/TiddlyPWAConflictsCount', '0');
 		$tw.syncer?.syncFromServer?.();
-		await reflectSyncServers(host);
-		await host.updateTrashCount(true);
+		const nextConflictCount = host.wiki.filterTiddlers('[tag[$:/tags/TiddlyPWA/Conflict]]').length;
+		if (String(nextConflictCount) !== prevConflictCountText) {
+			host.updateConflictCount(true);
+		}
+		await reflectSyncServers(host).catch(() => {});
+		await host.updateTrashCount(true).catch(() => {});
 		host.reflectStorageInfo();
 		if (host.afterSyncOnceHook && hadSuccess) {
 			host.afterSyncOnceHook();
 			delete host.afterSyncOnceHook;
 		}
 		if (Array.isArray(host.deferredPushClicks) && host.deferredPushClicks.length > 0) {
-			await host.firstChange();
+			await host.firstChange().catch(() => {});
 		}
-		await host.drainPendingPushClicks(true);
+		await host.drainPendingPushClicks(true).catch(() => {});
 		host.scheduleNotificationRuleSync();
 		host.scheduleWatcherSync();
 	} finally {
@@ -1406,7 +1574,7 @@ export async function syncManyUnlocked(
 			$tw.utils.removeClass(document.body, 'tiddlypwa-syncing');
 		}
 		host.isSyncing = false;
-		await refreshUnsyncedCount(host, { syncing: false, error: lastError });
+		await refreshUnsyncedCount(host, { syncing: false, error: lastError }).catch(() => {});
 		if (host.wantResync) {
 			host.wantResync = false;
 			host.backgroundSync();

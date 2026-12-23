@@ -11,7 +11,16 @@ import {
 	processInChunks,
 } from '../shared/blob_cache.ts';
 import { b64dec, b64enc, b64encSync, decodeDataToBytes } from '../shared/encoding.ts';
-import { formatBytes, getTw, isDraftTiddler, isSkinnyFields, type PwaStorageHost, utfenc } from '../shared/runtime.ts';
+import {
+	FetchError,
+	formatBytes,
+	getTw,
+	isDraftTiddler,
+	isSkinnyFields,
+	KNOWN_ERRORS,
+	type PwaStorageHost,
+	utfenc,
+} from '../shared/runtime.ts';
 import { wrapSaverHandlerForDownloadHydration } from '../tw5/tw5-bridge.ts';
 
 export const SKINNY_IMAGE_PLACEHOLDER_URI =
@@ -487,7 +496,10 @@ export async function fetchMissingBodyFromServer(
 	thash: ArrayBuffer,
 	b64thash: string,
 ): Promise<{ sbiv: ArrayBuffer; sbct: ArrayBuffer } | null> {
-	if (!navigator.onLine || !host.db || !host.salt || typeof fetch !== 'function') return null;
+	if (!host.db || !host.salt || typeof fetch !== 'function') return null;
+	if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+		throw new FetchError(new Error('Offline: unable to fetch missing attachment body'));
+	}
 	const server = await host.getPrimarySyncServer();
 	if (!server?.url || !server?.token) return null;
 	try {
@@ -500,56 +512,51 @@ export async function fetchMissingBodyFromServer(
 			authcode,
 			thashes: [b64thash],
 		});
-		const signedHeaders = await host.buildSignedDeviceHeaders({
-			method: 'POST',
-			url: server.url,
-			op: 'get_tiddlers',
-			bodyStr,
-		});
-		let resp = await fetch(server.url, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-				...signedHeaders,
-			},
-			body: bodyStr,
-		});
-		const serverTimeRaw = resp.headers?.get?.('x-server-time');
-		if (serverTimeRaw) {
-			const serverMs = Number(serverTimeRaw);
-			if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
-				host._serverClockOffsetMs = serverMs - Date.now();
+		const doGet = async (retriedTimeSync = false, retriedReplay = false): Promise<Response> => {
+			const signedHeaders = await host.buildSignedDeviceHeaders({
+				method: 'POST',
+				url: server.url,
+				op: 'get_tiddlers',
+				bodyStr,
+			});
+			const resp = await fetch(server.url, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
+					...signedHeaders,
+				},
+				body: bodyStr,
+			});
+			const serverTimeRaw = resp.headers?.get?.('x-server-time');
+			if (serverTimeRaw) {
+				const serverMs = Number(serverTimeRaw);
+				if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+					host._serverClockOffsetMs = serverMs - Date.now();
+				}
 			}
-		}
-		if (resp.status === 401) {
-			const errJson = await resp
-				.clone()
-				.json()
-				.then((d: Record<string, unknown>) => d)
-				.catch(() => ({} as Record<string, unknown>));
-			if (errJson?.error === 'ETIMESYNC') {
-				const retryHeaders = await host.buildSignedDeviceHeaders({
-					method: 'POST',
-					url: server.url,
-					op: 'get_tiddlers',
-					bodyStr,
-				});
-				resp = await fetch(server.url, {
-					method: 'POST',
-					headers: {
-						'Content-Type': 'application/json',
-						...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-						...retryHeaders,
-					},
-					body: bodyStr,
-				});
+			if (resp.status === 401) {
+				const errJson = await resp
+					.clone()
+					.json()
+					.then((d: Record<string, unknown>) => d)
+					.catch(() => ({} as Record<string, unknown>));
+				if (errJson?.error === 'ETIMESYNC' && !retriedTimeSync) {
+					return await doGet(true, retriedReplay);
+				}
+				if (errJson?.error === 'EREPLAY' && !retriedReplay) {
+					return await doGet(retriedTimeSync, true);
+				}
 			}
-		}
+			return resp;
+		};
+		const resp = await doGet(false, false);
 		if (!resp.ok) {
 			if (resp.status === 426) {
 				host.handleUpgradeRequired?.();
-			} else if (resp.status === 403) {
+				throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
+			}
+			if (resp.status === 403) {
 				const errJson = await resp
 					.clone()
 					.json()
@@ -557,9 +564,13 @@ export async function fetchMissingBodyFromServer(
 					.catch(() => ({} as Record<string, unknown>));
 				if (errJson?.error === 'EDEVICEREVOKED') {
 					await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
+					throw new Error(KNOWN_ERRORS.EDEVICEREVOKED);
+				}
+				if (errJson?.error === 'EDEVICEUNREGISTERED') {
+					throw new Error(KNOWN_ERRORS.EDEVICEUNREGISTERED);
 				}
 			}
-			return null;
+			throw new FetchError(new Error('Failed to fetch missing body: HTTP ' + resp.status));
 		}
 		const respJson = (await resp.json()) as {
 			tiddlers?: Array<{ thash?: string; sbiv?: string; sbct?: string; deleted?: boolean }>;
@@ -573,8 +584,10 @@ export async function fetchMissingBodyFromServer(
 			await host.putBlobRecord(thash, sbiv, sbct);
 			return { sbiv, sbct };
 		}
-	} catch (_e) {
-		// Ignore transient fetch errors during lazy hydration
+		return null;
+	} catch (e) {
+		if (e instanceof FetchError) throw e;
+		if (e instanceof Error && Object.values(KNOWN_ERRORS).includes(e.message)) throw e;
+		throw new FetchError(e);
 	}
-	return null;
 }

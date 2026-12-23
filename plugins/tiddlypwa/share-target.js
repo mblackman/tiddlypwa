@@ -360,6 +360,7 @@ Formatted with `deno fmt`.
 	 *   Tiddler?: new (fields: Record<string, unknown>) => unknown,
 	 *   registerBinaryBlob?: (title: string, bytes: Uint8Array, mimeType: string) => Promise<string>,
 	 *   navigate?: boolean,
+	 *   adaptor?: { flushLocalWrites?: () => Promise<void> },
 	 *   onWebClip?: (item: Record<string, unknown>) => boolean | Promise<boolean>,
 	 * }} [options]
 	 * @returns {Promise<{ drainedCount: number, createdTitles: string[], failedIds: string[] }>}
@@ -376,6 +377,8 @@ Formatted with `deno fmt`.
 		let drainedCount = 0;
 		const createdTitles = [];
 		const failedIds = [];
+		const adaptor = opts.adaptor ||
+			(typeof $tw !== 'undefined' ? (($tw.syncer && $tw.syncer.syncadaptor) || $tw.syncadaptor) : null);
 
 		for (const item of items) {
 			if (!item || !item.id) continue;
@@ -397,6 +400,9 @@ Formatted with `deno fmt`.
 						navigate: opts.navigate,
 					});
 					createdTitles.push(...res.createdTitles);
+				}
+				if (adaptor && typeof adaptor.flushLocalWrites === 'function') {
+					await adaptor.flushLocalWrites();
 				}
 				if (typeof store.deleteCaptureItem === 'function') {
 					await store.deleteCaptureItem(item.id, storeOptions);

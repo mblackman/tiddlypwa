@@ -55,6 +55,9 @@ Formatted with `deno fmt`.
 	 * @property {string[]} [conflictingFields]
 	 * @property {string[]} [autoMergedFields]
 	 * @property {'local' | 'remote' | null} [deleteSide]
+	 * @property {string | null} [originDeviceId]
+	 * @property {string | null} [originDeviceLabel]
+	 * @property {number | null} [canonicalSeq]
 	 * @property {Record<string, unknown> | null} [base]
 	 * @property {Record<string, unknown> | null} [local]
 	 * @property {Record<string, unknown> | null} [remote]
@@ -311,6 +314,53 @@ Formatted with `deno fmt`.
 	}
 
 	/**
+	 * Compares two tiddler field maps for semantic differences (ignoring volatile metadata).
+	 * @param {Record<string, unknown> | null | undefined} a - First field map.
+	 * @param {Record<string, unknown> | null | undefined} b - Second field map.
+	 * @param {MergeEngineApi | null} engine - Optional merge engine.
+	 * @returns {boolean}
+	 */
+	function tiddlersDiffer(a, b, engine) {
+		if (!a && !b) return false;
+		if (!a || !b) return true;
+		const cleanA = stripConflictMetadata(a);
+		const cleanB = stripConflictMetadata(b);
+		if ((cleanA.text || '') !== (cleanB.text || '')) return true;
+		const ignored = new Set([
+			'modified',
+			'created',
+			'revision',
+			'revision-tag',
+			'text',
+			'title',
+			'draft.of',
+			'draft.title',
+			'_is_skinny',
+			'_blob_size',
+		]);
+		const uriA = typeof cleanA._canonical_uri === 'string' ? cleanA._canonical_uri : '';
+		const uriB = typeof cleanB._canonical_uri === 'string' ? cleanB._canonical_uri : '';
+		if (uriA.startsWith('blob:') && uriB.startsWith('blob:')) {
+			ignored.add('_canonical_uri');
+		}
+		const normVal = (key, val) => {
+			if (key === 'tags') {
+				const list = parseList(val, engine);
+				return list.join('\0');
+			}
+			if (val instanceof Date) return val.toISOString();
+			return String(val ?? '');
+		};
+		const keysA = Object.keys(cleanA).filter((k) => !ignored.has(k) && cleanA[k] !== undefined && cleanA[k] !== '');
+		const keysB = Object.keys(cleanB).filter((k) => !ignored.has(k) && cleanB[k] !== undefined && cleanB[k] !== '');
+		if (keysA.length !== keysB.length) return true;
+		for (const key of keysA) {
+			if (normVal(key, cleanA[key]) !== normVal(key, cleanB[key])) return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Creates a DOM element with optional className and textContent.
 	 * @param {Document} doc - Owner document.
 	 * @param {string} tag - Tag name.
@@ -403,6 +453,13 @@ Formatted with `deno fmt`.
 	 *   kind: 'field-conflict' | 'binary-conflict' | 'delete-conflict',
 	 *   deleteSide: 'local' | 'remote',
 	 *   hasPayload: boolean,
+	 *   originDeviceId: string | null,
+	 *   originDeviceLabel: string | null,
+	 *   canonicalSeq: number | null,
+	 *   isOriginDevice: boolean,
+	 *   localLabel: string,
+	 *   remoteLabel: string,
+	 *   canonicalDiverged: boolean,
 	 *   baseFields: Record<string, unknown> | null,
 	 *   localFields: Record<string, unknown> | null,
 	 *   remoteFields: Record<string, unknown> | null,
@@ -476,6 +533,49 @@ Formatted with `deno fmt`.
 			}
 		}
 
+		const originDeviceId = payload && typeof payload.originDeviceId === 'string' && payload.originDeviceId.trim()
+			? payload.originDeviceId.trim()
+			: null;
+		const originDeviceLabel =
+			payload && typeof payload.originDeviceLabel === 'string' && payload.originDeviceLabel.trim()
+				? payload.originDeviceLabel.trim()
+				: null;
+		const canonicalSeq = payload && typeof payload.canonicalSeq === 'number' && Number.isFinite(payload.canonicalSeq)
+			? payload.canonicalSeq
+			: null;
+		const currentDeviceId = (this.wiki.getTiddlerText('$:/status/TiddlyPWADeviceId', '') || '').trim() || null;
+
+		let isOriginDevice = true;
+		let localLabel = 'Local';
+		let remoteLabel = 'Remote';
+		if (originDeviceId) {
+			isOriginDevice = Boolean(currentDeviceId && originDeviceId === currentDeviceId);
+			localLabel = isOriginDevice ? 'This device' : (originDeviceLabel || 'Other device');
+			remoteLabel = isOriginDevice ? 'Other device' : 'Synced version';
+		}
+
+		let canonicalDiverged = false;
+		if (payload && origTitle) {
+			if (payload.remote && typeof payload.remote === 'object') {
+				if (!origTiddler) {
+					canonicalDiverged = conflictSource === 'local';
+				} else {
+					const matchesRemote = !tiddlersDiffer(origTiddler.fields, payload.remote, engine);
+					const matchesLocal = Boolean(
+						payload.local && typeof payload.local === 'object' &&
+							!tiddlersDiffer(origTiddler.fields, payload.local, engine),
+					);
+					canonicalDiverged = !matchesRemote && !matchesLocal;
+				}
+			} else if (payload.remote === null && origTiddler) {
+				const matchesLocal = Boolean(
+					payload.local && typeof payload.local === 'object' &&
+						!tiddlersDiffer(origTiddler.fields, payload.local, engine),
+				);
+				canonicalDiverged = conflictSource === 'local' && !matchesLocal;
+			}
+		}
+
 		/** @type {'field-conflict' | 'binary-conflict' | 'delete-conflict'} */
 		let kind = 'field-conflict';
 		const rawKind = (payload && payload.kind) || kindField;
@@ -506,6 +606,13 @@ Formatted with `deno fmt`.
 			kind,
 			deleteSide,
 			hasPayload: payload !== null,
+			originDeviceId,
+			originDeviceLabel,
+			canonicalSeq,
+			isOriginDevice,
+			localLabel,
+			remoteLabel,
+			canonicalDiverged,
 			baseFields,
 			localFields,
 			remoteFields,
@@ -540,6 +647,9 @@ Formatted with `deno fmt`.
 		const card = createEl(doc, 'div', 'tiddlypwa-conflict-card');
 		card.setAttribute('data-conflict-kind', state.kind);
 		card.setAttribute('data-conflict-title', this.conflictTitle);
+		if (state.canonicalDiverged) {
+			card.setAttribute('data-conflict-diverged', 'true');
+		}
 
 		// Header with original title link and conflict kind badge
 		const header = createEl(doc, 'div', 'tiddlypwa-conflict-header');
@@ -570,8 +680,13 @@ Formatted with `deno fmt`.
 		meta.appendChild(doc.createTextNode('Original: '));
 		const origCode = createEl(doc, 'strong', '', displayTitle);
 		meta.appendChild(origCode);
-		meta.appendChild(doc.createTextNode(' \u2022 Branch: '));
-		meta.appendChild(createEl(doc, 'code', '', state.conflictSource));
+		if (state.originDeviceId) {
+			meta.appendChild(doc.createTextNode(' \u2022 Origin: '));
+			meta.appendChild(createEl(doc, 'code', '', state.isOriginDevice ? 'This device' : state.localLabel));
+		} else {
+			meta.appendChild(doc.createTextNode(' \u2022 Branch: '));
+			meta.appendChild(createEl(doc, 'code', '', state.conflictSource));
+		}
 		if (state.conflictDate) {
 			meta.appendChild(doc.createTextNode(` \u2022 Date: ${state.conflictDate}`));
 		}
@@ -579,6 +694,17 @@ Formatted with `deno fmt`.
 			meta.appendChild(doc.createTextNode(` \u2022 Auto-merged: ${state.autoMergedFields.join(', ')}`));
 		}
 		card.appendChild(meta);
+
+		if (state.canonicalDiverged) {
+			const divergedNotice = createEl(
+				doc,
+				'div',
+				'tiddlypwa-callout-warning tiddlypwa-conflict-diverged-notice',
+				`The current version of "${displayTitle}" has been updated since this conflict was recorded. "Keep Current" will preserve the newer live version and discard this conflict.`,
+			);
+			divergedNotice.setAttribute('data-testid', 'conflict-diverged-notice');
+			card.appendChild(divergedNotice);
+		}
 
 		if (state.kind === 'delete-conflict') {
 			this.renderDeleteConflict(doc, card, state);
@@ -600,9 +726,12 @@ Formatted with `deno fmt`.
 	 */
 	ConflictResolverWidget.prototype.renderDeleteConflict = function (doc, card, state) {
 		const notice = createEl(doc, 'div', 'tiddlypwa-delete-notice');
+		const originActor = state.isOriginDevice ? 'This device' : state.localLabel;
 		const summaryText = state.deleteSide === 'local'
-			? 'This device deleted this tiddler while another device edited it. Choose whether to restore the edited version or confirm deletion.'
-			: 'Another device deleted this tiddler while this device edited it. Choose whether to keep your edited version or confirm deletion.';
+			? `${originActor} deleted this tiddler while another device edited it. Choose whether to restore the edited version or confirm deletion.`
+			: `Another device deleted this tiddler while ${
+				state.isOriginDevice ? 'this device' : state.localLabel
+			} edited it. Choose whether to keep the edited version or confirm deletion.`;
 		notice.textContent = summaryText;
 		card.appendChild(notice);
 
@@ -616,7 +745,9 @@ Formatted with `deno fmt`.
 				doc,
 				'div',
 				'tiddlypwa-preview-label',
-				state.deleteSide === 'local' ? 'Edited content (Remote):' : 'Edited content (Local):',
+				state.deleteSide === 'local'
+					? `Edited content (${state.remoteLabel}):`
+					: `Edited content (${state.localLabel}):`,
 			);
 			previewWrap.appendChild(previewHeader);
 
@@ -714,8 +845,8 @@ Formatted with `deno fmt`.
 		card.appendChild(note);
 
 		const compare = createEl(doc, 'div', 'tiddlypwa-binary-compare');
-		compare.appendChild(this.buildBinaryPane(doc, 'Local Version', state.localFields));
-		compare.appendChild(this.buildBinaryPane(doc, 'Remote Version', state.remoteFields));
+		compare.appendChild(this.buildBinaryPane(doc, `${state.localLabel} Version`, state.localFields));
+		compare.appendChild(this.buildBinaryPane(doc, `${state.remoteLabel} Version`, state.remoteFields));
 		card.appendChild(compare);
 
 		const actions = createEl(doc, 'div', 'tiddlypwa-conflict-actions');
@@ -735,23 +866,35 @@ Formatted with `deno fmt`.
 			: state.conflictSource === 'local'
 			? 'keep-conflict'
 			: 'discard-conflict';
-		const keepRemoteAction = state.hasPayload
+		const keepRemoteAction = state.canonicalDiverged
+			? 'keep-current'
+			: state.hasPayload
 			? 'keep-remote'
 			: state.conflictSource === 'remote'
 			? 'keep-conflict'
 			: 'discard-conflict';
 
-		const keepLocalBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-keep-local', 'Keep Local');
+		const keepLocalLabel = state.originDeviceId ? `Keep ${state.localLabel}` : 'Keep Local';
+		const keepRemoteLabel = state.canonicalDiverged
+			? 'Keep Current'
+			: state.originDeviceId
+			? `Keep ${state.remoteLabel}`
+			: 'Keep Remote';
+
+		const keepLocalBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-keep-local', keepLocalLabel);
 		keepLocalBtn.setAttribute('type', 'button');
 		if (state.conflictSource === 'local') {
-			keepLocalBtn.setAttribute('aria-label', 'Keep Local (Keep This Version)');
+			keepLocalBtn.setAttribute('aria-label', `${keepLocalLabel} (Keep This Version)`);
 		}
 		keepLocalBtn.addEventListener('click', () => this.dispatchResolve(keepLocalAction));
 
-		const keepRemoteBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-keep-remote', 'Keep Remote');
+		const keepRemoteBtn = createEl(doc, 'button', 'tc-btn-small tiddlypwa-btn-keep-remote', keepRemoteLabel);
 		keepRemoteBtn.setAttribute('type', 'button');
-		if (state.conflictSource === 'remote') {
-			keepRemoteBtn.setAttribute('aria-label', 'Keep Remote (Keep This Version)');
+		if (state.canonicalDiverged) {
+			keepRemoteBtn.setAttribute('data-canonical-diverged', 'true');
+			keepRemoteBtn.setAttribute('aria-label', 'Keep Current (Preserve Newer Live Version)');
+		} else if (state.conflictSource === 'remote') {
+			keepRemoteBtn.setAttribute('aria-label', `${keepRemoteLabel} (Keep This Version)`);
 		}
 		keepRemoteBtn.addEventListener('click', () => this.dispatchResolve(keepRemoteAction));
 
@@ -760,13 +903,14 @@ Formatted with `deno fmt`.
 	};
 
 	/**
-	 * Builds a conflict hunk wrapper with per-hunk "Use Local" / "Use Remote" quick-pick chips.
+	 * Builds a conflict hunk wrapper with per-hunk quick-pick chips.
 	 * @param {Document} doc - Owner document.
 	 * @param {number} conflictIndex - Zero-based index of this colliding hunk.
 	 * @param {(hunkIndex: number, side: 'local' | 'remote') => void} [onPickHunk] - Callback when a chip is picked.
+	 * @param {{ localLabel?: string, remoteLabel?: string }} [sideLabels] - Display labels for the two sides.
 	 * @returns {HTMLElement}
 	 */
-	ConflictResolverWidget.prototype.buildConflictHunkBlock = function (doc, conflictIndex, onPickHunk) {
+	ConflictResolverWidget.prototype.buildConflictHunkBlock = function (doc, conflictIndex, onPickHunk, sideLabels) {
 		const block = createEl(doc, 'div', 'tiddlypwa-diff-hunk tiddlypwa-diff-hunk-conflict');
 		block.setAttribute('data-hunk-index', String(conflictIndex));
 
@@ -777,12 +921,15 @@ Formatted with `deno fmt`.
 		chips.setAttribute('role', 'group');
 		chips.setAttribute('aria-label', `Conflict #${conflictIndex + 1} quick pick`);
 
-		const localBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-local', 'Use Local');
+		const localTextLabel = sideLabels && sideLabels.localLabel ? `Use ${sideLabels.localLabel}` : 'Use Local';
+		const remoteTextLabel = sideLabels && sideLabels.remoteLabel ? `Use ${sideLabels.remoteLabel}` : 'Use Remote';
+
+		const localBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-local', localTextLabel);
 		localBtn.setAttribute('type', 'button');
 		localBtn.setAttribute('data-hunk-index', String(conflictIndex));
 		localBtn.setAttribute('data-side', 'local');
 
-		const remoteBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-remote', 'Use Remote');
+		const remoteBtn = createEl(doc, 'button', 'tiddlypwa-hunk-pick-btn tiddlypwa-hunk-pick-remote', remoteTextLabel);
 		remoteBtn.setAttribute('type', 'button');
 		remoteBtn.setAttribute('data-hunk-index', String(conflictIndex));
 		remoteBtn.setAttribute('data-side', 'remote');
@@ -835,8 +982,9 @@ Formatted with `deno fmt`.
 	 * @param {DiffHunk[]} hunks - Computed diff hunks.
 	 * @param {'unified' | 'split'} mode - Display mode.
 	 * @param {(hunkIndex: number, side: 'local' | 'remote') => void} [onPickHunk] - Callback when a conflict hunk chip is clicked.
+	 * @param {{ localLabel?: string, remoteLabel?: string }} [sideLabels] - Display labels for the two sides.
 	 */
-	ConflictResolverWidget.prototype.populateDiffView = function (doc, container, hunks, mode, onPickHunk) {
+	ConflictResolverWidget.prototype.populateDiffView = function (doc, container, hunks, mode, onPickHunk, sideLabels) {
 		container.textContent = '';
 		container.setAttribute('data-diff-mode', mode);
 		if (mode === 'split') {
@@ -850,12 +998,14 @@ Formatted with `deno fmt`.
 			return;
 		}
 
+		const localHeader = (sideLabels && sideLabels.localLabel) || 'Local';
+		const remoteHeader = (sideLabels && sideLabels.remoteLabel) || 'Remote';
 		let conflictIndex = 0;
 
 		if (mode === 'split') {
 			const headRow = createEl(doc, 'div', 'tiddlypwa-diff-split-header');
-			headRow.appendChild(createEl(doc, 'div', 'tiddlypwa-diff-split-col-title', 'Local'));
-			headRow.appendChild(createEl(doc, 'div', 'tiddlypwa-diff-split-col-title', 'Remote'));
+			headRow.appendChild(createEl(doc, 'div', 'tiddlypwa-diff-split-col-title', localHeader));
+			headRow.appendChild(createEl(doc, 'div', 'tiddlypwa-diff-split-col-title', remoteHeader));
 			container.appendChild(headRow);
 
 			for (const hunk of hunks) {
@@ -881,7 +1031,7 @@ Formatted with `deno fmt`.
 						container.appendChild(row);
 					}
 				} else if (hunk.type === 'conflict') {
-					const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk);
+					const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk, sideLabels);
 					conflictIndex++;
 					const localLines = Array.isArray(hunk.localLines) ? hunk.localLines : hunk.lines || [];
 					const remoteLines = Array.isArray(hunk.remoteLines) ? hunk.remoteLines : [];
@@ -931,7 +1081,7 @@ Formatted with `deno fmt`.
 					container.appendChild(this.buildDiffLine(doc, 'remote', '+R', line));
 				}
 			} else if (hunk.type === 'conflict') {
-				const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk);
+				const block = this.buildConflictHunkBlock(doc, conflictIndex, onPickHunk, sideLabels);
 				conflictIndex++;
 				const localLines = Array.isArray(hunk.localLines) ? hunk.localLines : hunk.lines || [];
 				const remoteLines = Array.isArray(hunk.remoteLines) ? hunk.remoteLines : [];
@@ -1012,13 +1162,13 @@ Formatted with `deno fmt`.
 				const localBtn = createEl(doc, 'button', 'tiddlypwa-field-picker-btn');
 				localBtn.setAttribute('type', 'button');
 				localBtn.setAttribute('data-side', 'local');
-				localBtn.appendChild(createEl(doc, 'span', 'tiddlypwa-field-picker-side', 'Local'));
+				localBtn.appendChild(createEl(doc, 'span', 'tiddlypwa-field-picker-side', state.localLabel));
 				localBtn.appendChild(createEl(doc, 'code', 'tiddlypwa-field-picker-val', localVal));
 
 				const remoteBtn = createEl(doc, 'button', 'tiddlypwa-field-picker-btn');
 				remoteBtn.setAttribute('type', 'button');
 				remoteBtn.setAttribute('data-side', 'remote');
-				remoteBtn.appendChild(createEl(doc, 'span', 'tiddlypwa-field-picker-side', 'Remote'));
+				remoteBtn.appendChild(createEl(doc, 'span', 'tiddlypwa-field-picker-side', state.remoteLabel));
 				remoteBtn.appendChild(createEl(doc, 'code', 'tiddlypwa-field-picker-val', remoteVal));
 
 				const syncSelection = () => {
@@ -1048,11 +1198,12 @@ Formatted with `deno fmt`.
 		}
 
 		// Visual line diff section
+		const sideLabels = { localLabel: state.localLabel, remoteLabel: state.remoteLabel };
 		const hunks = computeDiffHunks(localText, remoteText, baseText, engine);
 		const diffToolbar = createEl(doc, 'div', 'tiddlypwa-diff-toolbar');
 		const legend = createEl(doc, 'div', 'tiddlypwa-diff-legend');
-		legend.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-chip tiddlypwa-diff-chip-local', 'Local'));
-		legend.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-chip tiddlypwa-diff-chip-remote', 'Remote'));
+		legend.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-chip tiddlypwa-diff-chip-local', state.localLabel));
+		legend.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-chip tiddlypwa-diff-chip-remote', state.remoteLabel));
 		legend.appendChild(createEl(doc, 'span', 'tiddlypwa-diff-chip tiddlypwa-diff-chip-conflict', 'Conflict'));
 		diffToolbar.appendChild(legend);
 
@@ -1078,13 +1229,13 @@ Formatted with `deno fmt`.
 		};
 
 		const diffView = createEl(doc, 'div', 'tiddlypwa-diff-view');
-		this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk);
+		this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk, sideLabels);
 		card.appendChild(diffView);
 
 		toggleBtn.addEventListener('click', () => {
 			this.diffMode = this.diffMode === 'split' ? 'unified' : 'split';
 			toggleBtn.textContent = this.diffMode === 'split' ? 'Unified View' : 'Side-by-Side';
-			this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk);
+			this.populateDiffView(doc, diffView, hunks, this.diffMode, onPickHunk, sideLabels);
 		});
 
 		// Editable merged text area

@@ -349,6 +349,14 @@ Formatted with `deno fmt`.
 	 */
 	TrashWidget.prototype.handleRestore = async function (item, asCopy) {
 		if (this.isBusy) return;
+		if (item.bodyStripped) {
+			this.feedbackKind = 'warning';
+			this.feedbackMessage =
+				`Cannot restore "${item.title}": only metadata was retained because the binary body exceeded the 512 KiB trash cap.`;
+			this.restoredLinkTitle = null;
+			this.renderContent();
+			return;
+		}
 		const adaptor = getSyncAdaptor();
 		if (!adaptor || typeof adaptor.restoreTrashItem !== 'function') {
 			this.feedbackKind = 'warning';
@@ -383,6 +391,11 @@ Formatted with `deno fmt`.
 					this.previewHash = null;
 					this.previewData = null;
 				}
+			} else if (result && result.error === 'EBODYSTRIPPED') {
+				this.feedbackKind = 'warning';
+				this.feedbackMessage =
+					`Cannot restore "${item.title}": only metadata was retained because the binary body exceeded the 512 KiB trash cap.`;
+				this.restoredLinkTitle = null;
 			} else {
 				this.feedbackKind = 'warning';
 				this.feedbackMessage = (result && result.error) || `Could not restore "${item.title}".`;
@@ -495,13 +508,14 @@ Formatted with `deno fmt`.
 		}
 
 		const mime = (data.type || item.type || 'text/vnd.tiddlywiki').toLowerCase();
-		if (data.bodyTruncated || item.bodyStripped) {
+		const isMetadataOnly = Boolean(data.bodyTruncated || item.bodyStripped);
+		if (isMetadataOnly) {
 			drawer.appendChild(
 				createEl(
 					doc,
 					'div',
 					'tiddlypwa-callout-info',
-					'Binary body exceeded the 512 KiB trash retention cap and was omitted. Metadata fields can still be restored.',
+					'Only metadata was retained: the binary body exceeded the 512 KiB trash retention cap and was omitted. Restore is disabled; you can inspect or copy the retained metadata below, or permanently delete this entry.',
 				),
 			);
 		}
@@ -516,7 +530,39 @@ Formatted with `deno fmt`.
 			const pre = createEl(doc, 'pre', 'tiddlypwa-trash-preview-text', data.text);
 			drawer.appendChild(pre);
 		} else {
-			drawer.appendChild(createEl(doc, 'div', 'tiddlypwa-text-muted', '(Empty body)'));
+			drawer.appendChild(
+				createEl(
+					doc,
+					'div',
+					'tiddlypwa-text-muted',
+					isMetadataOnly ? '(Binary body omitted; metadata only)' : '(Empty body)',
+				),
+			);
+		}
+
+		const metadataObj = Object.create(null);
+		if (data.fields && typeof data.fields === 'object') {
+			for (const [k, v] of Object.entries(data.fields)) {
+				if (k === 'text') continue;
+				metadataObj[k] = v;
+			}
+		} else {
+			metadataObj.title = data.title || item.title;
+			metadataObj.type = data.type || item.type || 'text/vnd.tiddlywiki';
+			if (Array.isArray(data.tags) && data.tags.length > 0) {
+				metadataObj.tags = data.tags;
+			}
+		}
+
+		if (isMetadataOnly) {
+			const metaPre = createEl(
+				doc,
+				'pre',
+				'tiddlypwa-trash-preview-text',
+				JSON.stringify(metadataObj, null, 2),
+			);
+			metaPre.setAttribute('data-testid', 'trash-preview-metadata');
+			drawer.appendChild(metaPre);
 		}
 
 		if (data.fields && typeof data.fields === 'object') {
@@ -528,6 +574,44 @@ Formatted with `deno fmt`.
 				meta.textContent = `Fields: ${extraKeys.join(', ')}`;
 				drawer.appendChild(meta);
 			}
+		}
+
+		if (isMetadataOnly) {
+			const copyMetaBtn = createEl(
+				doc,
+				'button',
+				'tc-btn-small tiddlypwa-trash-copy-meta-btn',
+				'Copy Metadata',
+			);
+			copyMetaBtn.setAttribute('type', 'button');
+			copyMetaBtn.setAttribute('data-testid', 'trash-copy-metadata-btn');
+			copyMetaBtn.addEventListener('click', () => {
+				const serialized = JSON.stringify(metadataObj, null, 2);
+				if (
+					typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+				) {
+					navigator.clipboard.writeText(serialized).then(
+						() => {
+							this.feedbackKind = 'success';
+							this.feedbackMessage = `Copied metadata for "${item.title}" to clipboard.`;
+							this.restoredLinkTitle = null;
+							this.renderContent();
+						},
+						() => {
+							this.feedbackKind = 'warning';
+							this.feedbackMessage = `Could not access clipboard to copy metadata for "${item.title}".`;
+							this.restoredLinkTitle = null;
+							this.renderContent();
+						},
+					);
+				} else {
+					this.feedbackKind = 'info';
+					this.feedbackMessage = `Metadata JSON is shown in the preview drawer for "${item.title}".`;
+					this.restoredLinkTitle = null;
+					this.renderContent();
+				}
+			});
+			drawer.appendChild(copyMetaBtn);
 		}
 
 		return drawer;
@@ -773,8 +857,19 @@ Formatted with `deno fmt`.
 				formatBytes(item.byteSize),
 			];
 			if (expiryText) metaParts.push(expiryText);
-			if (item.bodyStripped) metaParts.push('binary body >512 KiB omitted');
+			if (item.bodyStripped) metaParts.push('only metadata retained (binary body >512 KiB omitted)');
 			info.appendChild(createEl(doc, 'div', 'tiddlypwa-trash-item-meta tiddlypwa-text-muted', metaParts.join(' | ')));
+
+			if (item.bodyStripped) {
+				const strippedNote = createEl(
+					doc,
+					'div',
+					'tiddlypwa-trash-item-note tiddlypwa-text-muted',
+					'Only metadata was retained because the binary body exceeded 512 KiB. Restore is unavailable; inspect/copy metadata via Preview or permanently delete.',
+				);
+				strippedNote.setAttribute('data-testid', 'trash-body-stripped-note');
+				info.appendChild(strippedNote);
+			}
 
 			const tags = normalizeTags(item.tags);
 			if (tags.length > 0) {
@@ -805,7 +900,13 @@ Formatted with `deno fmt`.
 			const restoreBtn = createEl(doc, 'button', 'tiddlypwa-btn-primary tiddlypwa-trash-restore-btn', 'Restore');
 			restoreBtn.setAttribute('type', 'button');
 			restoreBtn.setAttribute('data-testid', 'trash-restore-btn');
-			restoreBtn.disabled = this.isBusy;
+			restoreBtn.disabled = this.isBusy || Boolean(item.bodyStripped);
+			if (item.bodyStripped) {
+				restoreBtn.setAttribute(
+					'title',
+					'Restore unavailable: only metadata was retained (binary body exceeded 512 KiB cap).',
+				);
+			}
 			restoreBtn.addEventListener('click', () => {
 				this.handleRestore(item, false);
 			});
@@ -819,7 +920,13 @@ Formatted with `deno fmt`.
 			);
 			copyBtn.setAttribute('type', 'button');
 			copyBtn.setAttribute('data-testid', 'trash-restore-copy-btn');
-			copyBtn.disabled = this.isBusy;
+			copyBtn.disabled = this.isBusy || Boolean(item.bodyStripped);
+			if (item.bodyStripped) {
+				copyBtn.setAttribute(
+					'title',
+					'Restore as Copy unavailable: only metadata was retained (binary body exceeded 512 KiB cap).',
+				);
+			}
 			copyBtn.addEventListener('click', () => {
 				this.handleRestore(item, true);
 			});

@@ -213,7 +213,7 @@ Deno.test('Bug #5: v8->v12 migration preserves wiki_plugins and authenticated ge
 		);
 		raw.close();
 
-		// Open with SQLiteDatastore -> migrates v8 -> v12
+		// Open with SQLiteDatastore -> migrates v8 -> v13
 		const db = new SQLiteDatastore(dbPath);
 		const app = new TiddlyPWASyncApp(
 			db,
@@ -221,7 +221,7 @@ Deno.test('Bug #5: v8->v12 migration preserves wiki_plugins and authenticated ge
 			'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 		);
 		try {
-			assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 12);
+			assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 13);
 
 			// Unauthenticated get_legacy_plugins must fail
 			const unauthResp = await app.handle(
@@ -331,7 +331,7 @@ Deno.test('Bug #9: sync_push and sync_pull return numeric epoch ms in x-server-t
 			op: 'sync_push',
 			token,
 			authcode,
-			changes: [{ thash: 'T3dP', ct: '1111', baseSeq: null }],
+			changes: [{ thash: 'T3dP', iv: 'QUFBQUFBQUFBQUFB', ct: '1111', baseSeq: null }],
 		});
 		assertEquals(pushResp.status, 200);
 		const pushHeader = pushResp.headers.get('x-server-time');

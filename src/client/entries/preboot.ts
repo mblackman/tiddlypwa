@@ -68,6 +68,7 @@ interface PrfExtensionResults {
 
 interface PrebootWindow {
 	localStorage?: Storage;
+	history?: History;
 	addEventListener?: Window['addEventListener'];
 	removeEventListener?: Window['removeEventListener'];
 	$tw?: {
@@ -77,6 +78,11 @@ interface PrebootWindow {
 	__TIDDLYPWA_SAFE_MODE__?: boolean;
 	__TIDDLYPWA_PREBOOT_MANUAL__?: boolean;
 	__TIDDLYPWA_PREBOOT_SESSION__?: { basebits: Uint8Array<ArrayBuffer>; enckeys: CryptoKey[] };
+	__TIDDLYPWA_PREBOOT_URL_SECRETS__?: {
+		searchToken?: string | null;
+		hashToken?: string | null;
+		hashTicket?: string | null;
+	};
 	__TIDDLYPWA_PREBOOT_LOADED_TITLES__?: string[];
 	__TIDDLYPWA_PREBOOT_REMOVED_BASE__?: string[];
 	__TIDDLYPWA_PENDING_RECOVERY__?: { action: 'rollback' | 'disable-recent'; titles: string[] };
@@ -763,11 +769,80 @@ function runPreboot(): void {
 	}
 
 	let bootErrorListener: ((evt: ErrorEvent) => void) | null = null;
+	let bootRejectionListener: ((evt: PromiseRejectionEvent) => void) | null = null;
+
+	function recordBootError(err: unknown): void {
+		const cur = readBootState();
+		if (cur.status === 'booting') {
+			const msg = err instanceof Error ? err.message : (err && typeof err === 'object' && 'message' in err &&
+					typeof (err as { message?: unknown }).message === 'string')
+				? (err as { message: string }).message
+				: String(err || 'Startup error');
+			writeBootState({
+				status: 'booting',
+				crashCount: Math.max(cur.crashCount, 1),
+				lastChangedTitles: cur.lastChangedTitles,
+				lastError: msg.slice(0, 200),
+			});
+		}
+	}
+
+	function scrubSensitiveUrlParamsEarly(): void {
+		try {
+			const rawSearch = typeof location !== 'undefined' && typeof location.search === 'string' ? location.search : '';
+			const rawHash = typeof location !== 'undefined' && typeof location.hash === 'string' ? location.hash : '';
+			const scrubbed: { searchToken?: string | null; hashToken?: string | null; hashTicket?: string | null } = {};
+			let searchChanged = false;
+			let hashChanged = false;
+			let nextSearch = rawSearch;
+			let nextHash = rawHash;
+
+			if (rawSearch.length > 1) {
+				const sp = new URLSearchParams(rawSearch);
+				if (sp.has('token')) {
+					scrubbed.searchToken = sp.get('token');
+					sp.delete('token');
+					const remaining = sp.toString();
+					nextSearch = remaining ? '?' + remaining : '';
+					searchChanged = true;
+				}
+			}
+			if (rawHash.startsWith('#') && rawHash.length > 1) {
+				const hp = new URLSearchParams(rawHash.slice(1));
+				if (hp.has('token') || hp.has('ticket')) {
+					if (hp.has('token')) {
+						scrubbed.hashToken = hp.get('token');
+						hp.delete('token');
+					}
+					if (hp.has('ticket')) {
+						scrubbed.hashTicket = hp.get('ticket');
+						hp.delete('ticket');
+					}
+					const remaining = hp.toString();
+					nextHash = remaining ? '#' + remaining : '';
+					hashChanged = true;
+				}
+			}
+			if (searchChanged || hashChanged) {
+				win.__TIDDLYPWA_PREBOOT_URL_SECRETS__ = scrubbed;
+				const hist = win.history ?? (typeof history !== 'undefined' ? history : undefined);
+				if (hist && typeof hist.replaceState === 'function') {
+					hist.replaceState(null, '', (location.pathname || '') + nextSearch + nextHash);
+				}
+			}
+		} catch (_e) {
+			// Ignore malformed URL or restricted history environments
+		}
+	}
 
 	win.__tiddlypwaMarkBootHealthy = function () {
 		if (bootErrorListener) {
 			win.removeEventListener?.('error', bootErrorListener);
 			bootErrorListener = null;
+		}
+		if (bootRejectionListener) {
+			win.removeEventListener?.('unhandledrejection', bootRejectionListener);
+			bootRejectionListener = null;
 		}
 		const prev = readBootState();
 		writeBootState({
@@ -779,6 +854,7 @@ function runPreboot(): void {
 	};
 
 	async function startBoot(): Promise<void> {
+		scrubSensitiveUrlParamsEarly();
 		const params = new URLSearchParams(location.search);
 		const urlSafeMode = params.get('safe') === '1';
 		let safeMode = urlSafeMode;
@@ -818,17 +894,13 @@ function runPreboot(): void {
 				lastError: '',
 			});
 			bootErrorListener = (evt) => {
-				const cur = readBootState();
-				if (cur.status === 'booting') {
-					writeBootState({
-						status: 'booting',
-						crashCount: Math.max(cur.crashCount, 1),
-						lastChangedTitles: cur.lastChangedTitles,
-						lastError: String(evt?.message || 'Startup error').slice(0, 200),
-					});
-				}
+				recordBootError(evt?.error ?? evt?.message ?? 'Startup error');
+			};
+			bootRejectionListener = (evt) => {
+				recordBootError(evt?.reason ?? 'Unhandled startup rejection');
 			};
 			win.addEventListener?.('error', bootErrorListener);
+			win.addEventListener?.('unhandledrejection', bootRejectionListener);
 
 			try {
 				const pluginsDb = await openPluginsDb();
@@ -864,9 +936,9 @@ function runPreboot(): void {
 								let manualLockRequired = false;
 								try {
 									const scopePath = getScopePathname();
-									manualLockRequired =
-										globalThis.localStorage?.getItem(`tiddlypwa:manual-lock-required:${scopePath}`) === '1' ||
-										globalThis.sessionStorage?.getItem('tiddlypwa:manual-lock-required') === '1';
+									const manualLockKey = `tiddlypwa:manual-lock-required:${scopePath || '/'}`;
+									manualLockRequired = globalThis.localStorage?.getItem(manualLockKey) === '1' ||
+										globalThis.sessionStorage?.getItem(manualLockKey) === '1';
 								} catch (_e) {
 									manualLockRequired = false;
 								}
@@ -920,7 +992,12 @@ function runPreboot(): void {
 
 		if (win.$tw && win.$tw.boot && typeof win.$tw.boot.boot === 'function') {
 			win.$tw.boot.suppressBoot = false;
-			win.$tw.boot.boot();
+			try {
+				win.$tw.boot.boot();
+			} catch (err) {
+				recordBootError(err);
+				throw err;
+			}
 		}
 	}
 

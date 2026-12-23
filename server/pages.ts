@@ -35,13 +35,18 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 					tr:nth-child(even) { background: rgba(255,255,255,.08); }
 					#wikirows td:nth-of-type(2), #wikirows td:nth-of-type(3) { font-family: monospace; }
 					#createform, #passkeyform { margin: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-					#createform[hidden], #passkeyform[hidden], #passkeylogin[hidden] { display: none; }
+					#createform[hidden], #passkeyform[hidden], #passkeylogin[hidden], #ticketbox[hidden] { display: none; }
 					#passkeylogin { text-align: center; margin-bottom: 1rem; }
 					#passkeylogin button { padding: 0.45rem 1rem; font-weight: 600; cursor: pointer; }
 					#statusmsg { min-height: 1.4em; color: #ff8c7a; }
 					#statusmsg.ok { color: #8be28b; }
 					.toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
 					.muted { color: #b5b5b5; font-size: 0.9rem; }
+					.reauth-badge { display: inline-block; margin-left: 0.4rem; padding: 0.05rem 0.4rem; border-radius: 4px; background: rgba(255, 193, 7, 0.2); color: #ffd966; font-size: 0.78rem; font-weight: 600; }
+					#ticketbox { margin: 1rem 0; padding: 0.85rem 1rem; border: 1px solid #ffd966; border-radius: 6px; background: rgba(255, 217, 102, 0.08); }
+					#ticketbox h3 { margin: 0 0 0.4rem; font-size: 1rem; color: #ffd966; }
+					#ticketbox code { display: inline-block; padding: 0.15rem 0.35rem; background: rgba(0, 0, 0, 0.35); border-radius: 4px; word-break: break-all; }
+					#ticketbox .ticket-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.4rem 0; }
 				</style>
 			</head>
 			<body>
@@ -65,6 +70,24 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						<button id=logout type=button>Log out</button>
 					</div>
 					<h2>Wikis on the server:</h2>
+					<div id=ticketbox hidden role=region aria-label="One-time re-enrollment ticket">
+						<h3 id=ticketboxtitle>One-time Re-enrollment Ticket</h3>
+						<p id=ticketboxmeta class=muted></p>
+						<div class=ticket-row>
+							<span>Ticket:</span>
+							<code id=ticketboxcode></code>
+							<button id=ticketcopybtn type=button>Copy Ticket</button>
+						</div>
+						<div class=ticket-row>
+							<span>Launch URL:</span>
+							<code id=ticketboxurl></code>
+							<button id=ticketlinkcopybtn type=button>Copy Link</button>
+							<a id=ticketopenlink target=_blank rel="noopener noreferrer">Open Link</a>
+						</div>
+						<div class=ticket-row>
+							<button id=ticketdismissbtn type=button>Dismiss</button>
+						</div>
+					</div>
 					<div class=table-wrap>
 						<table>
 							<thead>
@@ -169,8 +192,54 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 					function wikiLaunchUrl(token) {
 						return new URL(token.slice(0, token.length / 2) + '/app.html#token=' + token, document.location).toString();
 					}
+					function hideTicketBox() {
+						const box = document.getElementById('ticketbox');
+						if (box) box.hidden = true;
+						const codeEl = document.getElementById('ticketboxcode');
+						if (codeEl) codeEl.textContent = '';
+						const urlEl = document.getElementById('ticketboxurl');
+						if (urlEl) urlEl.textContent = '';
+					}
+					function showReenrollmentTicket(token, ticket, expiresAt, heading) {
+						const url = wikiLaunchUrl(token) + '&ticket=' + encodeURIComponent(ticket);
+						const box = document.getElementById('ticketbox');
+						const titleEl = document.getElementById('ticketboxtitle');
+						const metaEl = document.getElementById('ticketboxmeta');
+						const codeEl = document.getElementById('ticketboxcode');
+						const urlEl = document.getElementById('ticketboxurl');
+						const copyTicketBtn = document.getElementById('ticketcopybtn');
+						const copyLinkBtn = document.getElementById('ticketlinkcopybtn');
+						const openLink = document.getElementById('ticketopenlink');
+						const dismissBtn = document.getElementById('ticketdismissbtn');
+						if (titleEl) titleEl.textContent = heading || 'One-time Re-enrollment Ticket';
+						if (metaEl) {
+							metaEl.textContent = 'Single-use ticket for wiki ' + token.slice(0, 12) + '... - expires ' + formatDate(expiresAt) + '. If it expires, click "Mint Re-enrollment Ticket" on that wiki row.';
+						}
+						if (codeEl) codeEl.textContent = ticket;
+						if (urlEl) urlEl.textContent = url;
+						if (openLink) openLink.href = url;
+						if (copyTicketBtn) {
+							copyTicketBtn.onclick = async () => {
+								await navigator.clipboard.writeText(ticket).catch(() => {});
+								setStatus('Re-enrollment ticket copied to clipboard.', 'ok');
+							};
+						}
+						if (copyLinkBtn) {
+							copyLinkBtn.onclick = async () => {
+								await navigator.clipboard.writeText(url).catch(() => {});
+								setStatus('Re-enrollment link copied to clipboard.', 'ok');
+							};
+						}
+						if (dismissBtn) {
+							dismissBtn.onclick = () => hideTicketBox();
+						}
+						if (box) box.hidden = false;
+						navigator.clipboard.writeText(url).catch(() => {});
+						setStatus((heading || 'Re-enrollment ticket ready') + ' (valid 5 min, single use): ' + url, 'ok');
+					}
 					function showLoggedOut(msg, kind) {
 						adminBearerToken = null;
+						hideTicketBox();
 						const atokenEl = document.getElementById('atoken');
 						if (atokenEl) atokenEl.value = '';
 						document.getElementById('loggedin').hidden = true;
@@ -457,10 +526,16 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						const { wikis } = await resp.json();
 						const wikirows = document.getElementById('wikirows');
 						wikirows.replaceChildren();
-						for (const { token, note, salt, tidsize } of wikis) {
+						for (const { token, note, salt, tidsize, reauthRequired } of wikis) {
 							const tr = document.createElement('tr');
 							const noteTd = document.createElement('td');
-							noteTd.innerText = note ?? '-';
+							noteTd.textContent = note ?? '-';
+							if (reauthRequired) {
+								const badge = document.createElement('span');
+								badge.className = 'reauth-badge';
+								badge.textContent = 'Re-enrollment required';
+								noteTd.appendChild(badge);
+							}
 							tr.appendChild(noteTd);
 							const tokenTd = document.createElement('td');
 							tokenTd.innerText = token;
@@ -489,19 +564,42 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							tr.appendChild(appsizeTd);
 							const btnsTd = document.createElement('td');
 							const btnOpen = document.createElement('button');
+							btnOpen.type = 'button';
 							btnOpen.innerText = 'Open App';
 							btnOpen.onclick = () => {
 								window.open(wikiLaunchUrl(token), '_blank', 'noopener,noreferrer');
 							};
 							btnsTd.appendChild(btnOpen);
 							const btnReauth = document.createElement('button');
+							btnReauth.type = 'button';
 							btnReauth.innerText = 'Clear Auth';
-							btnReauth.onclick = () => {
-								if (!confirm('Do you really want to clear authentication checks for the wiki with token ' + token + '?')) return;
-								serverReq({ op: 'reauth', token }).then(() => document.getElementById('refresh').click());
+							btnReauth.onclick = async () => {
+								if (!confirm('Do you really want to clear authentication checks and disconnect all devices for the wiki with token ' + token + '?')) return;
+								const rResp = await serverReq({ op: 'reauth', token });
+								if (!rResp) return;
+								const data = await rResp.json();
+								await refreshTokens();
+								if (data && data.ticket) {
+									showReenrollmentTicket(token, data.ticket, data.expiresAt, 'Auth cleared - one-time re-enrollment ticket');
+								}
 							};
 							btnsTd.appendChild(btnReauth);
+							if (reauthRequired) {
+								const btnMint = document.createElement('button');
+								btnMint.type = 'button';
+								btnMint.innerText = 'Mint Re-enrollment Ticket';
+								btnMint.onclick = async () => {
+									const mResp = await serverReq({ op: 'admin_pairing_ticket', token });
+									if (!mResp) return;
+									const data = await mResp.json();
+									if (data && data.ticket) {
+										showReenrollmentTicket(token, data.ticket, data.expiresAt, 'New re-enrollment ticket minted');
+									}
+								};
+								btnsTd.appendChild(btnMint);
+							}
 							const btnDel = document.createElement('button');
+							btnDel.type = 'button';
 							btnDel.innerText = 'Delete';
 							btnDel.onclick = () => {
 								if (!confirm('Do you really want to delete the wiki with token ' + token + '?')) return;
@@ -509,15 +607,14 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							};
 							btnsTd.appendChild(btnDel);
 							const btnPair = document.createElement('button');
+							btnPair.type = 'button';
 							btnPair.innerText = 'Pair Link';
 							btnPair.onclick = async () => {
 								const pResp = await serverReq({ op: 'admin_pairing_ticket', token });
 								if (!pResp) return;
-								const { ticket } = await pResp.json();
+								const { ticket, expiresAt } = await pResp.json();
 								if (!ticket) return;
-								const url = wikiLaunchUrl(token) + '&ticket=' + encodeURIComponent(ticket);
-								await navigator.clipboard.writeText(url).catch(() => {});
-								setStatus('Pairing link copied (valid 5 min, single use): ' + url, 'ok');
+								showReenrollmentTicket(token, ticket, expiresAt, 'Pairing ticket minted');
 							};
 							btnsTd.appendChild(btnPair);
 							tr.appendChild(btnsTd);

@@ -2,6 +2,8 @@ import { broadcastWikiPush, decodeBase64Flexible } from '../webpush.ts';
 import { validatePublicEndpointUrl } from '../watcher_runner.ts';
 import { constantTimeEqual, requireWikiAndDeviceAuth, type ServerContext } from './context.ts';
 
+const MAX_SCHEDULE_TRIGGER_AT_MS = 8_640_000_000_000_000;
+
 export async function handlePushInfo(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
@@ -193,9 +195,12 @@ export async function handleSyncSchedules(
 		const triggerAt = rec.triggerAt;
 		const payload = rec.payload;
 		const targetEndpoint = rec.targetEndpoint;
+		const flooredTriggerAt = typeof triggerAt === 'number' ? Math.floor(triggerAt) : NaN;
 		if (
 			typeof scheduleId !== 'string' || scheduleId.length === 0 || scheduleId.length > 255 ||
-			typeof triggerAt !== 'number' || !Number.isFinite(triggerAt) || triggerAt <= 0 ||
+			typeof triggerAt !== 'number' || !Number.isFinite(triggerAt) ||
+			!Number.isSafeInteger(flooredTriggerAt) ||
+			flooredTriggerAt <= 0 || flooredTriggerAt > MAX_SCHEDULE_TRIGGER_AT_MS ||
 			typeof payload !== 'object' || !payload ||
 			(targetEndpoint !== undefined && targetEndpoint !== null &&
 				(typeof targetEndpoint !== 'string' || targetEndpoint.length > 2048))
@@ -220,7 +225,7 @@ export async function handleSyncSchedules(
 		}
 		validUpserts.push({
 			scheduleId,
-			triggerAt: Math.floor(triggerAt),
+			triggerAt: flooredTriggerAt,
 			payloadJson,
 			targetEndpoint: typeof targetEndpoint === 'string' && targetEndpoint.length > 0 ? targetEndpoint : null,
 		});

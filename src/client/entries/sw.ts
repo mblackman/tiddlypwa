@@ -63,6 +63,29 @@ const DEFAULT_SW_META: SwPersistentMeta = {
 
 let cachedSwMeta: SwPersistentMeta = { ...DEFAULT_SW_META, cacheWriteGen: {} };
 let swMetaLoaded = false;
+const clientsOnCurrentProtocol = new Set<string>();
+const MAX_TRACKED_PROTOCOL_CLIENTS = 200;
+
+function markClientOnCurrentProtocol(clientId: string | undefined | null): void {
+	if (!clientId) return;
+	if (clientsOnCurrentProtocol.size >= MAX_TRACKED_PROTOCOL_CLIENTS && !clientsOnCurrentProtocol.has(clientId)) {
+		const oldest = clientsOnCurrentProtocol.values().next().value;
+		if (oldest !== undefined) clientsOnCurrentProtocol.delete(oldest);
+	}
+	clientsOnCurrentProtocol.add(clientId);
+}
+
+function isDocumentRequest(req: Request): boolean {
+	if (req.mode === 'navigate' || req.destination === 'document') return true;
+	const accept = req.headers?.get?.('accept') || '';
+	if (accept.includes('text/html')) return true;
+	try {
+		const u = new URL(req.url);
+		return u.pathname.endsWith('.html') || u.pathname === SCOPE_PATH;
+	} catch (_e) {
+		return false;
+	}
+}
 
 function stripWeakEtag(x: string | null | undefined): string | null {
 	return x ? (x.startsWith('W/') ? x.slice(2) : x) : null;
@@ -360,11 +383,15 @@ function getProtocolUpgradeRebroadcastDelayMs(): number {
 	return DEFAULT_PROTOCOL_UPGRADE_REBROADCAST_DELAY_MS;
 }
 
-function scheduleDelayedRefreshBroadcast(reason: string, delayMs: number): Promise<void> {
+function scheduleDelayedRefreshBroadcast(
+	reason: string,
+	delayMs: number,
+	excludeClientIds?: ReadonlySet<string>,
+): Promise<void> {
 	return new Promise<void>((resolve) => {
 		const timerId = setTimeout(() => {
 			clearTimeout(timerId);
-			broadcastToClients({ op: 'refresh', reason })
+			broadcastToClients({ op: 'refresh', reason }, excludeClientIds)
 				.catch(() => {})
 				.finally(() => resolve());
 		}, delayMs);
@@ -384,9 +411,13 @@ async function backfillActiveAppEtag(etag: string | null): Promise<void> {
 	));
 }
 
-async function broadcastToClients(msg: Record<string, unknown>): Promise<void> {
+async function broadcastToClients(
+	msg: Record<string, unknown>,
+	excludeClientIds?: ReadonlySet<string>,
+): Promise<void> {
 	const payload = { protocolVersion: SW_PROTOCOL_VERSION, ...msg };
 	for (const client of await self.clients.matchAll({ includeUncontrolled: true })) {
+		if (excludeClientIds && client.id && excludeClientIds.has(client.id)) continue;
 		client.postMessage(payload);
 	}
 }
@@ -484,6 +515,9 @@ async function fromNetFirst(evt: FetchEvent): Promise<Response> {
 		const cache = await caches.open(CACHE);
 		const cached = await cache.match(keyReq);
 		if (cached) return cached;
+		if (!isDocumentRequest(evt.request)) {
+			return new Response(null, { status: 404 });
+		}
 		throw e;
 	}
 }
@@ -497,7 +531,14 @@ async function fromCache(evt: FetchEvent): Promise<Response> {
 		evt.waitUntil(fromNetCaching(keyReq, headersOnly, { returnResponse: false }).catch(() => {}));
 		return response;
 	}
-	return await fromNetCaching(evt.request);
+	try {
+		return await fromNetCaching(evt.request);
+	} catch (e) {
+		if (!isDocumentRequest(evt.request)) {
+			return new Response(null, { status: 404 });
+		}
+		throw e;
+	}
 }
 
 async function handleShareTargetPost(evt: FetchEvent): Promise<Response> {
@@ -557,6 +598,7 @@ async function handleShareTargetPost(evt: FetchEvent): Promise<Response> {
 		try {
 			const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
 			for (const client of windowClients) {
+				if (evt.clientId && client.id === evt.clientId) continue;
 				if (client.url && client.url.startsWith(scopeHref)) {
 					client.postMessage({
 						protocolVersion: SW_PROTOCOL_VERSION,
@@ -590,13 +632,21 @@ async function handleShareTargetPost(evt: FetchEvent): Promise<Response> {
 async function handleManifestFetch(evt: FetchEvent): Promise<Response> {
 	const keyReq = cacheKeyFor(evt.request);
 	const cache = await caches.open(CACHE);
-	const cached = await cache.match(keyReq);
+	const cached = (await cache.match(keyReq, { ignoreSearch: true, ignoreVary: true })) ??
+		(await cache.match(keyReq.url));
 	if (cached) return cached;
-	const resp = await fetch(keyReq, { cache: 'no-cache', credentials: 'same-origin' });
-	if (resp.ok) {
-		await cache.put(keyReq, resp.clone());
+	try {
+		const resp = await fetch(keyReq, { cache: 'no-cache', credentials: 'same-origin' });
+		if (resp.ok) {
+			await cache.put(keyReq, resp.clone());
+		}
+		return resp;
+	} catch (_e) {
+		const retryCached = (await cache.match(keyReq, { ignoreSearch: true, ignoreVary: true })) ??
+			(await cache.match(keyReq.url));
+		if (retryCached) return retryCached;
+		return new Response(null, { status: 404 });
 	}
-	return resp;
 }
 
 async function updateCachedManifest(manifestPayload: unknown): Promise<void> {
@@ -623,6 +673,19 @@ self.addEventListener('message', (evt) =>
 	evt.waitUntil((async () => {
 		const data = evt.data as Record<string, unknown> | null;
 		if (!data || typeof data !== 'object') return;
+		const sourceClientId = evt.source && typeof (evt.source as Client).id === 'string'
+			? (evt.source as Client).id
+			: null;
+		if (data.op === 'skip-waiting') {
+			markClientOnCurrentProtocol(sourceClientId);
+			if (typeof self.skipWaiting === 'function') {
+				await self.skipWaiting();
+			}
+			if (evt.ports && evt.ports[0]) {
+				evt.ports[0].postMessage({ ok: true, protocolVersion: SW_PROTOCOL_VERSION });
+			}
+			return;
+		}
 		if (
 			typeof data.protocolVersion === 'number' &&
 			data.protocolVersion !== SW_PROTOCOL_VERSION
@@ -638,14 +701,10 @@ self.addEventListener('message', (evt) =>
 			await broadcastToClients({ op: 'refresh', reason: 'protocol-mismatch' });
 			return;
 		}
-		if (data.op === 'skip-waiting') {
-			if (typeof self.skipWaiting === 'function') {
-				await self.skipWaiting();
-			}
-			if (evt.ports && evt.ports[0]) {
-				evt.ports[0].postMessage({ ok: true, protocolVersion: SW_PROTOCOL_VERSION });
-			}
-		} else if (data.op === 'update') {
+		if (data.protocolVersion === SW_PROTOCOL_VERSION) {
+			markClientOnCurrentProtocol(sourceClientId);
+		}
+		if (data.op === 'update') {
 			const cache = await caches.open(CACHE);
 			for (const req of await cache.keys()) {
 				if (req.url === data.url) {
@@ -718,11 +777,19 @@ self.addEventListener('fetch', (evt) => {
 		!url.pathname.includes('/api/shares/') &&
 		!accept.includes('text/event-stream')
 	) {
+		if (evt.resultingClientId && isDocumentRequest(evt.request)) {
+			markClientOnCurrentProtocol(evt.resultingClientId);
+		}
 		if (url.searchParams.get('safe') === '1') {
 			evt.respondWith(
 				fetch(evt.request.url, { cache: 'no-store', credentials: 'same-origin' }).catch(async () => {
 					const cache = await caches.open(CACHE);
-					return (await cache.match(cacheKeyFor(evt.request))) || Response.error();
+					const cached = await cache.match(cacheKeyFor(evt.request));
+					if (cached) return cached;
+					if (!isDocumentRequest(evt.request)) {
+						return new Response(null, { status: 404 });
+					}
+					return Response.error();
 				}),
 			);
 		} else if (evt.request.cache === 'reload' || evt.request.cache === 'no-store') {
@@ -946,8 +1013,12 @@ self.addEventListener('activate', (evt) => {
 		});
 		await self.clients.claim();
 		if (upgradedProtocol) {
-			await broadcastToClients({ op: 'refresh', reason: 'protocol-upgrade' });
-			await scheduleDelayedRefreshBroadcast('protocol-upgrade', getProtocolUpgradeRebroadcastDelayMs());
+			await broadcastToClients({ op: 'refresh', reason: 'protocol-upgrade' }, clientsOnCurrentProtocol);
+			await scheduleDelayedRefreshBroadcast(
+				'protocol-upgrade',
+				getProtocolUpgradeRebroadcastDelayMs(),
+				clientsOnCurrentProtocol,
+			);
 		}
 	})());
 });

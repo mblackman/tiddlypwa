@@ -18,6 +18,8 @@ export const PAIRING_SESSION_TTL_MS = 180_000;
 export const PAIRING_APPROVED_TTL_MS = 60_000;
 export const MAX_PAIRING_ATTEMPTS = 3;
 export const MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI = 3;
+export const MAX_ACTIVE_TRUSTED_PAIRING_SESSIONS_PER_WIKI = MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI;
+export const MAX_ACTIVE_UNAUTH_PAIRING_REQUESTS_PER_WIKI = MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI;
 const MAX_ENC_PAYLOAD_BYTES = 65_536;
 const SHORT_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
@@ -111,7 +113,7 @@ export async function handlePairingInit(
 			created_at: nowMs,
 			expires_at: expiresAt,
 		},
-		MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI,
+		MAX_ACTIVE_TRUSTED_PAIRING_SESSIONS_PER_WIKI,
 	);
 	if (!created.ok) {
 		return Response.json(
@@ -177,7 +179,7 @@ export async function handlePairingRequestCreate(
 			created_at: nowMs,
 			expires_at: expiresAt,
 		},
-		MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI,
+		MAX_ACTIVE_UNAUTH_PAIRING_REQUESTS_PER_WIKI,
 	);
 	if (!created.ok) {
 		return Response.json(

@@ -10,6 +10,7 @@ import {
 	adb,
 	arrayEq,
 	DEFAULT_TRASH_RETENTION_DAYS,
+	FetchError,
 	getTw,
 	isDraftTiddler,
 	isEphemeralTitleForTrash,
@@ -788,6 +789,7 @@ export async function saveTiddlerImpl(
 				minTime = existing.mtime.getTime() + 1;
 			}
 			const isStoryList = Boolean(host.storyListHash && arrayEq(thash, host.storyListHash));
+			// Editing/saving a previously quarantined tiddler clears oversizedError by omitting it.
 			const tidRecord: Record<string, unknown> = {
 				thash,
 				iv,
@@ -960,12 +962,19 @@ export async function loadTiddlerImpl(
 	}
 
 	const hasRealCanonicalUri = Boolean(tid._canonical_uri && tid._canonical_uri !== SKINNY_IMAGE_PLACEHOLDER_URI);
-	if ((!sbiv || !sbct) && (obj.hasBlob || (isBinary && !tid.text && !hasRealCanonicalUri))) {
+	const needsSeparateBody = Boolean(obj.hasBlob || (isBinary && !tid.text && !hasRealCanonicalUri));
+	if ((!sbiv || !sbct) && needsSeparateBody) {
 		const fetched = await host._fetchMissingBodyFromServer(thash, b64thash);
 		if (fetched) {
 			sbiv = fetched.sbiv;
 			sbct = fetched.sbct;
 		}
+	}
+
+	if (needsSeparateBody && (!sbiv || !sbct)) {
+		// Preserve skinny state by failing load so TW5 does not mark this title lazy-loaded
+		// or render an unhydrated binary placeholder without a body.
+		throw new FetchError(new Error(`Encrypted body unavailable for "${title}"`));
 	}
 
 	if (sbiv && sbct) {
@@ -1247,6 +1256,15 @@ export async function restoreTrashItem(
 		iv: rec.iv as Uint8Array | ArrayBuffer,
 		ct: rec.ct as ArrayBuffer | Uint8Array,
 	});
+	const blobRec = rec.hasBlob ? await getBlobRecord(host, thash) : null;
+	const sbiv = blobRec?.sbiv || (rec.sbiv as ArrayBuffer | Uint8Array | undefined);
+	const sbct = blobRec?.sbct || (rec.sbct as ArrayBuffer | Uint8Array | undefined);
+	const tidType = typeof tid.type === 'string' && tid.type ? tid.type : 'text/vnd.tiddlywiki';
+	const hasSeparateBody = Boolean(sbiv && sbct);
+	const hasInlineText = typeof tid.text === 'string' && tid.text.length > 0;
+	if (host.isBinaryContentType(tidType) && !hasSeparateBody && !hasInlineText) {
+		return { ok: false, error: 'EBODYSTRIPPED' };
+	}
 	const origTitle = typeof tid.title === 'string' && tid.title ? tid.title : 'Restored Tiddler';
 	if (host.wiki.tiddlerExists(origTitle) && !options.asCopy) {
 		return { ok: false, conflict: true, existingTitle: origTitle };
@@ -1263,9 +1281,6 @@ export async function restoreTrashItem(
 	const restoredFields: Record<string, unknown> = { ...tid, title: targetTitle };
 	delete restoredFields._is_skinny;
 	delete restoredFields._blob_size;
-	const blobRec = rec.hasBlob ? await getBlobRecord(host, thash) : null;
-	const sbiv = blobRec?.sbiv || (rec.sbiv as ArrayBuffer | Uint8Array | undefined);
-	const sbct = blobRec?.sbct || (rec.sbct as ArrayBuffer | Uint8Array | undefined);
 	if (sbiv && sbct) {
 		const decryptedBuf = await crypto.subtle.decrypt(
 			{ name: 'AES-GCM', iv: toBufferSource(sbiv) },

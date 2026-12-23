@@ -226,13 +226,19 @@ export function formatConflictTitle(host: PwaStorageHost, baseTitle: string, dat
 	return candidate;
 }
 
+export interface ExtendedConflictMeta extends ConflictMeta {
+	originDeviceId?: string | null;
+	originDeviceLabel?: string | null;
+	canonicalSeq?: number | null;
+}
+
 export function createConflictTiddler(
 	host: PwaStorageHost,
 	sourceTid: Record<string, unknown>,
 	originalTitle: string,
 	source: string,
 	date: Date | string | number,
-	conflictMeta: ConflictMeta | null = null,
+	conflictMeta: ExtendedConflictMeta | null = null,
 ): Tw5Tiddler {
 	const $tw = getTw();
 	const conflictTitle = formatConflictTitle(host, originalTitle, date);
@@ -253,6 +259,20 @@ export function createConflictTiddler(
 		const conflictingFields = Array.isArray(conflictMeta.conflictingFields) ? conflictMeta.conflictingFields : [];
 		const autoMergedFields = Array.isArray(conflictMeta.autoMergedFields) ? conflictMeta.autoMergedFields : [];
 		const deleteSide = conflictMeta.deleteSide || null;
+		const fallbackDeviceId = host._localDeviceIdentity?.deviceId ||
+			(host.wiki.getTiddlerText('$:/status/TiddlyPWADeviceId', '') || '').trim() ||
+			null;
+		const fallbackDeviceLabel = host._localDeviceIdentity?.deviceName ||
+			host._localDeviceIdentity?.platform ||
+			(host.wiki.getTiddlerText('$:/status/TiddlyPWADeviceName', '') || '').trim() ||
+			null;
+		const originDeviceId = conflictMeta.originDeviceId !== undefined ? conflictMeta.originDeviceId : fallbackDeviceId;
+		const originDeviceLabel = conflictMeta.originDeviceLabel !== undefined
+			? conflictMeta.originDeviceLabel
+			: fallbackDeviceLabel;
+		const canonicalSeq = typeof conflictMeta.canonicalSeq === 'number' && Number.isFinite(conflictMeta.canonicalSeq)
+			? conflictMeta.canonicalSeq
+			: null;
 		conflictFields['tiddlypwa-conflict-kind'] = kind;
 		if (kind === 'delete-conflict' || deleteSide) {
 			conflictFields['tiddlypwa-conflict-delete-side'] = deleteSide || '';
@@ -263,6 +283,9 @@ export function createConflictTiddler(
 			conflictingFields,
 			autoMergedFields,
 			deleteSide,
+			originDeviceId,
+			originDeviceLabel,
+			canonicalSeq,
 			base: conflictMeta.base || null,
 			local: conflictMeta.local || null,
 			remote: conflictMeta.remote || null,
@@ -373,13 +396,51 @@ export function resolveConflictSync(
 				applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
 			}
 		}
-	} else if (action === 'keep-remote') {
+	} else if (action === 'keep-current') {
+		// Preserve live canonical tiddler as-is and discard the conflict tiddler cleanly.
+	} else if (action === 'restore-snapshot') {
 		if (origTitle) {
 			if (payload && payload.remote && typeof payload.remote === 'object') {
 				applyResolvedFields(origTitle, stripConflictMetadata(payload.remote, origTitle));
 			} else if (payload && payload.remote === null) {
 				deleteOriginalIfPresent(origTitle);
 			} else if (conflictTid.fields['tiddlypwa-conflict-source'] === 'remote') {
+				applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
+			}
+		}
+	} else if (action === 'keep-remote') {
+		if (origTitle) {
+			const conflictSource = conflictTid.fields['tiddlypwa-conflict-source'];
+			const liveCanonical = host.wiki.getTiddler(origTitle);
+			if (payload && payload.remote && typeof payload.remote === 'object') {
+				if (liveCanonical) {
+					const matchesRemote = tiddlersAreEqual(host, liveCanonical.fields, payload.remote);
+					const matchesLocal = Boolean(
+						payload.local &&
+							typeof payload.local === 'object' &&
+							tiddlersAreEqual(host, liveCanonical.fields, payload.local),
+					);
+					if (matchesRemote || (conflictSource === 'local' && !matchesLocal)) {
+						// Live canonical already matches payload.remote or has moved ahead (e.g. newer v2);
+						// preserve live canonical instead of overwriting backwards with stale v1.
+					} else {
+						applyResolvedFields(origTitle, stripConflictMetadata(payload.remote, origTitle));
+					}
+				} else if (conflictSource !== 'local') {
+					applyResolvedFields(origTitle, stripConflictMetadata(payload.remote, origTitle));
+				}
+			} else if (payload && payload.remote === null) {
+				if (liveCanonical) {
+					const matchesLocal = Boolean(
+						payload.local &&
+							typeof payload.local === 'object' &&
+							tiddlersAreEqual(host, liveCanonical.fields, payload.local),
+					);
+					if (!(conflictSource === 'local' && !matchesLocal)) {
+						deleteOriginalIfPresent(origTitle);
+					}
+				}
+			} else if (conflictSource === 'remote') {
 				applyResolvedFields(origTitle, stripConflictMetadata(conflictTid.fields, origTitle));
 			}
 		}

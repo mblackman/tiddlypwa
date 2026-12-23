@@ -25,6 +25,7 @@ import {
 	type ConflictMeta,
 	type DeviceIdentity,
 	getTw,
+	isSkinnyFields,
 	type MergeEngineLike,
 	PROTECTED_APP_PLUGIN_TITLES,
 	type PwaStorageHost,
@@ -172,7 +173,10 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		blobRegistry: Map<string, BlobRegistryEntry> = new Map();
 		titleBlobUrls: Map<string, string> = new Map();
 		savedBlobSha: Map<string, string> = new Map();
-		blobCache: BlobLruCache<BlobCacheEntry> = new BlobLruCache({ maxBytes: DEFAULT_BLOB_CACHE_MAX_BYTES });
+		blobCache: BlobLruCache<BlobCacheEntry> = new BlobLruCache({
+			maxBytes: DEFAULT_BLOB_CACHE_MAX_BYTES,
+			onEvict: (_key, entry, byteSize) => this._handleBlobCacheEvict(entry, byteSize),
+		});
 		binaryByteSizes: Map<string, number> = new Map();
 		titleToHashB64: Map<string, string> = new Map();
 		hashB64ToTitle: Map<string, string> = new Map();
@@ -323,6 +327,86 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			this.wiki.addTiddler({ title: '$:/status/TiddlyPWAOnline', text: navigator.onLine ? 'yes' : 'no' });
 		}
 
+		private _handleBlobCacheEvict(entry: BlobCacheEntry, byteSize: number): void {
+			if (!entry) return;
+			const title = typeof entry.title === 'string' ? entry.title : '';
+			if (!title) {
+				if (entry.blobUrl) this.revokeBlobUrlIfUnreferenced(entry.blobUrl);
+				return;
+			}
+			let isOpenInStory = false;
+			if (this.wiki) {
+				const storyTid = this.wiki.getTiddler('$:/StoryList');
+				const storyList = storyTid?.fields?.list;
+				if (Array.isArray(storyList)) {
+					isOpenInStory = storyList.includes(title);
+				} else if (typeof storyList === 'string' && storyList.trim()) {
+					isOpenInStory = $tw.utils.parseStringArray(storyList).includes(title);
+				}
+			}
+			const hasDraft = Boolean(
+				this.wiki &&
+					(this.wiki.findDraft?.(title) || this.wiki.tiddlerExists(`Draft of '${title}'`)),
+			);
+			const activeUrl = this.titleBlobUrls.get(title);
+			if (activeUrl && entry.blobUrl && activeUrl !== entry.blobUrl) {
+				this.revokeBlobUrlIfUnreferenced(entry.blobUrl);
+				return;
+			}
+			if (isOpenInStory || hasDraft) {
+				return;
+			}
+			const tid = this.wiki?.getTiddler(title);
+			const isBackedByStorage = Boolean(
+				this.titleToHashBuf.has(title) || this.titleToHashB64.has(title),
+			);
+			if (tid && tid.fields && !isSkinnyFields(tid.fields) && isBackedByStorage) {
+				const effectiveSize = entry.rawBytes?.byteLength || byteSize || this.binaryByteSizes.get(title) || 0;
+				const skinnyFields: Record<string, unknown> = { ...tid.fields };
+				delete skinnyFields.text;
+				delete skinnyFields._canonical_uri;
+				skinnyFields._is_skinny = '';
+				skinnyFields._blob_size = String(effectiveSize);
+				if (typeof skinnyFields.type === 'string' && skinnyFields.type.toLowerCase().startsWith('image/')) {
+					skinnyFields._canonical_uri = blobManager.SKINNY_IMAGE_PLACEHOLDER_URI;
+				}
+				this.binaryByteSizes.set(title, effectiveSize);
+				this.releaseBlobForTitle(title);
+				if ($tw.syncer?.titlesHaveBeenLazyLoaded) {
+					delete $tw.syncer.titlesHaveBeenLazyLoaded[title];
+				}
+				if ($tw.syncer?.storeTiddler) {
+					$tw.syncer.storeTiddler(skinnyFields);
+				} else {
+					this.wiki.addTiddler(new $tw.Tiddler(skinnyFields));
+				}
+			} else if (!tid) {
+				this.releaseBlobForTitle(title);
+			}
+			if (entry.blobUrl) {
+				this.revokeBlobUrlIfUnreferenced(entry.blobUrl);
+			}
+		}
+
+		private _reconcileOnlineStatus(triggerSyncOnRecovery = false): void {
+			const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+			const expected = isOnline ? 'yes' : 'no';
+			const prev = this.wiki.getTiddlerText('$:/status/TiddlyPWAOnline', '');
+			const syncState = this.wiki.getTiddlerText('$:/status/TiddlyPWASyncState', '');
+			if (prev !== expected) {
+				this.wiki.addTiddler({ title: '$:/status/TiddlyPWAOnline', text: expected });
+			}
+			if (prev !== expected || (isOnline && syncState === 'offline')) {
+				this.updateSyncUiStatus();
+			}
+			if (triggerSyncOnRecovery && isOnline && (prev === 'no' || syncState === 'offline') && this.db) {
+				this.backgroundSync();
+				if (this.isRealtimeSyncEnabled() && !this.startedMonitor) {
+					this.startRealtimeMonitor();
+				}
+			}
+		}
+
 		private _registerLifecycleListeners(): void {
 			globalThis.addEventListener('offline', () => {
 				this.wiki.addTiddler({ title: '$:/status/TiddlyPWAOnline', text: 'no' });
@@ -341,12 +425,35 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			});
 			const flushPendingSync = () => {
 				this.markPreserveDraftsIfOpen();
-				if (!this.isReady() || !navigator.onLine || this._isReloading) return;
+				if (!this.isReady() || this._isReloading) return;
 				try {
-					$tw.syncer?.processTaskQueue?.();
+					const syncer = $tw.syncer as
+						| {
+							processTaskQueue?: () => void;
+							tiddlerInfo?: Record<string, { timestampLastSaved?: number }>;
+							throttleInterval?: number;
+						}
+						| undefined;
+					if (syncer && typeof syncer.processTaskQueue === 'function') {
+						if (syncer.tiddlerInfo && typeof syncer.tiddlerInfo === 'object') {
+							for (const info of Object.values(syncer.tiddlerInfo)) {
+								if (info && typeof info === 'object' && 'timestampLastSaved' in info) {
+									info.timestampLastSaved = 0;
+								}
+							}
+						}
+						const origThrottle = syncer.throttleInterval;
+						if (typeof origThrottle === 'number') syncer.throttleInterval = 0;
+						try {
+							syncer.processTaskQueue();
+						} finally {
+							if (typeof origThrottle === 'number') syncer.throttleInterval = origThrottle;
+						}
+					}
 				} catch (_e) {
 					// ignore syncer flush error during teardown
 				}
+				if (!navigator.onLine) return;
 				clearTimeout(this.ruleSyncTimer);
 				this.syncNotificationRules().catch(() => {});
 				const syncerBusy = Boolean(
@@ -361,9 +468,11 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			};
 			document.addEventListener('visibilitychange', () => {
 				if (document.visibilityState === 'visible') {
+					this._reconcileOnlineStatus(false);
 					if (this.isReady()) this.syncAppBadge({ clearUnreadPush: true });
 					clearTimeout(this.visibilityTimer);
 					this.visibilityTimer = setTimeout(() => {
+						this._reconcileOnlineStatus(false);
 						this.backgroundSync();
 						if (this.db && this.isRealtimeSyncEnabled() && !this.startedMonitor) {
 							this.startRealtimeMonitor();
@@ -374,6 +483,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				}
 			});
 			globalThis.addEventListener('focus', () => {
+				this._reconcileOnlineStatus(true);
 				if (this.isReady()) this.syncAppBadge({ clearUnreadPush: true });
 			});
 			const cleanupOnUnload = () => {
@@ -457,9 +567,9 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				}
 				this.putPrimarySyncServer({ url, token, lastSeq: 0, lastSync: new Date(0) })
 					.then(() => {
+						this.backgroundSync();
 						this.reflectSyncServers();
 						this.broadcastTabEvent({ type: 'servers-updated' });
-						this.backgroundSync();
 					})
 					.catch((e) => this.logger.alert('Failed to save the sync server!', e));
 			});
@@ -718,6 +828,40 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			}
 			await new Promise((resolve) => setTimeout(resolve, 0));
 		}
+		private async _activateWaitingServiceWorker(timeoutMs = 2000): Promise<void> {
+			if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker) {
+				return;
+			}
+			const sw = navigator.serviceWorker;
+			let reg: ServiceWorkerRegistration | null | undefined = this.swRegistration;
+			if (!reg && typeof sw.getRegistration === 'function') {
+				try {
+					reg = await sw.getRegistration();
+				} catch (_e) {
+					reg = null;
+				}
+			}
+			const waiting = reg?.waiting;
+			if (!waiting || typeof waiting.postMessage !== 'function') return;
+			await new Promise<void>((resolve) => {
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					sw.removeEventListener?.('controllerchange', onControllerChange);
+					resolve();
+				};
+				const onControllerChange = () => finish();
+				const timer = setTimeout(finish, timeoutMs);
+				sw.addEventListener?.('controllerchange', onControllerChange);
+				try {
+					waiting.postMessage({ op: 'skip-waiting' });
+				} catch (_e) {
+					finish();
+				}
+			});
+		}
 		private async _reloadAfterFlush(timeoutMs = 60_000): Promise<void> {
 			if (this._isReloading) return;
 			this._isReloading = true;
@@ -733,6 +877,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 					console.warn('Failed to flush local writes before reload:', e);
 				}
 				this.syncAbort?.abort();
+				await this._activateWaitingServiceWorker(2000);
 				await new Promise((resolve) => setTimeout(resolve, 0));
 				suppressSyncerBeforeUnload($tw);
 				reloading = true;
@@ -1225,6 +1370,24 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			return pushWatcher.startRealtimeMonitorInner(this);
 		}
 		startRealtimeMonitor() {
+			if (this.startedMonitor) return;
+			if (this.db && (this.isSyncing || this.syncTimer !== null)) {
+				void this.getPrimarySyncServer()
+					.then((server) => {
+						if (this.startedMonitor) return;
+						const hasSyncedBefore = Boolean(
+							server?.lastSync && new Date(server.lastSync).getTime() > 0,
+						);
+						if (!hasSyncedBefore && (this.isSyncing || this.syncTimer !== null)) {
+							return;
+						}
+						pushWatcher.startRealtimeMonitor(this);
+					})
+					.catch(() => {
+						if (!this.startedMonitor) pushWatcher.startRealtimeMonitor(this);
+					});
+				return;
+			}
 			return pushWatcher.startRealtimeMonitor(this);
 		}
 		stopRealtimeMonitor(reasonState = 'disabled') {
@@ -1332,6 +1495,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			return syncOrchestrator.syncManyUnlocked(this, wakeLockMod, all, options);
 		}
 		sync(all = false, options: { keepalive?: boolean } = {}): Promise<void> | undefined {
+			this._reconcileOnlineStatus(false);
 			if (this.isSyncing) {
 				this.wantResync = true;
 				return;
@@ -1352,6 +1516,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			);
 		}
 		backgroundSync(): void {
+			this._reconcileOnlineStatus(false);
 			if (!navigator.onLine || !this.isReady() || this._isReloading) return;
 			if (this.syncTimer) clearTimeout(this.syncTimer);
 			this.syncTimer = setTimeout(() => {

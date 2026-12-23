@@ -34,7 +34,7 @@ async function openControlPanelTiddlyPwaTab(page: Page, subTabCaption: string): 
 }
 
 test.describe('PWA surfaces & auth flows', () => {
-	test('@smoke fresh unlock, password mismatch, wrong passphrase error, and re-unlock', async ({ page, server }) => {
+	test('@smoke fresh unlock, password mismatch, wrong passphrase error, and re-unlock', async ({ page, server, diagnostics }) => {
 		const wiki = await server.createWiki('auth-fresh-smoke');
 		const passphrase = 'correct-horse-battery-staple-99!';
 
@@ -79,6 +79,7 @@ test.describe('PWA surfaces & auth flows', () => {
 		await expect(submitBtn).toHaveText('Log in');
 
 		// Wrong passphrase shows error and keeps modal open
+		diagnostics.allowConsoleError(/Unlock failed:/);
 		await passInput.fill('definitely-wrong-passphrase');
 		await submitBtn.click();
 		await expect(page.locator('.tiddlypwa-form-error')).toContainText('Wrong password!');

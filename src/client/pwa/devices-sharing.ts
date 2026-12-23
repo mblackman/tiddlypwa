@@ -338,6 +338,74 @@ export async function handleDeviceRevoked(
 	}
 }
 
+const reenrollRequiredServers = new WeakMap<PwaStorageHost, Set<string>>();
+let pageTeardownInProgress = false;
+
+if (typeof globalThis !== 'undefined' && typeof globalThis.addEventListener === 'function') {
+	try {
+		globalThis.addEventListener('pagehide', () => {
+			pageTeardownInProgress = true;
+		});
+		globalThis.addEventListener('beforeunload', () => {
+			pageTeardownInProgress = true;
+		});
+		globalThis.addEventListener('pageshow', () => {
+			pageTeardownInProgress = false;
+		});
+	} catch (_e) {
+		// Ignore restricted global event target errors
+	}
+}
+
+function isTeardownInProgress(host: PwaStorageHost): boolean {
+	return pageTeardownInProgress || Boolean((host as unknown as { _isReloading?: boolean })._isReloading);
+}
+
+function isAbortLikeNetworkError(err: unknown): boolean {
+	if (!err || typeof err !== 'object') return false;
+	const e = err as { name?: unknown; message?: unknown };
+	if (e.name === 'AbortError') return true;
+	if (typeof e.message === 'string') {
+		const msg = e.message.toLowerCase();
+		if (
+			msg.includes('load failed') ||
+			msg.includes('cancelled') ||
+			msg.includes('canceled') ||
+			msg.includes('aborted') ||
+			msg.includes('networkerror')
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function handleDeviceUnregistered(
+	host: PwaStorageHost,
+	server?: PrimarySyncServerRecord | null,
+): void {
+	if (server) {
+		const serverKey = host.getServerSyncKey(server);
+		host._registeredDeviceServers?.delete(serverKey);
+		let set = reenrollRequiredServers.get(host);
+		if (!set) {
+			set = new Set();
+			reenrollRequiredServers.set(host, set);
+		}
+		set.add(serverKey);
+	}
+	host.stopRealtimeMonitor?.('paused');
+	const notice =
+		'This device is not registered on the sync server (EDEVICEUNREGISTERED). Re-enroll or pair this device to resume syncing.';
+	if (host.wiki) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADevicesNotice', text: notice });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWASyncError', text: KNOWN_ERRORS.EDEVICEUNREGISTERED });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWADeviceReenrollRequired', text: 'yes' });
+	}
+	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EDEVICEUNREGISTERED });
+	host.logger?.alert?.(notice);
+}
+
 export async function ensureDeviceRegistered(
 	host: PwaStorageHost,
 	server: PrimarySyncServerRecord,
@@ -347,6 +415,17 @@ export async function ensureDeviceRegistered(
 	if (!host._deviceRegisterPromises) host._deviceRegisterPromises = new Map();
 	const serverKey = host.getServerSyncKey(server);
 	if (host._registeredDeviceServers.has(serverKey)) return;
+	const blockedServers = reenrollRequiredServers.get(host);
+	if (blockedServers?.has(serverKey)) {
+		if (host._pendingPairingTicket) {
+			blockedServers.delete(serverKey);
+		} else {
+			const err = new Error(KNOWN_ERRORS.EDEVICEUNREGISTERED) as Error & { code?: string; status?: number };
+			err.code = 'EDEVICEUNREGISTERED';
+			err.status = 403;
+			throw err;
+		}
+	}
 	const inFlight = host._deviceRegisterPromises.get(serverKey);
 	if (inFlight) return await inFlight;
 	const promise = (async () => {
@@ -369,6 +448,10 @@ export async function ensureDeviceRegistered(
 		if (pairingTicket) {
 			host._pendingPairingTicket = null;
 		}
+		reenrollRequiredServers.get(host)?.delete(serverKey);
+		if (host.wiki) {
+			host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollRequired');
+		}
 		host._registeredDeviceServers.add(serverKey);
 	})();
 	host._deviceRegisterPromises.set(serverKey, promise);
@@ -385,7 +468,12 @@ export async function rpcToServer(
 	payload: Record<string, unknown>,
 	optsOrRetried:
 		| boolean
-		| { retriedDeviceAuth?: boolean; retriedTimeSync?: boolean; stepUpDek?: Uint8Array<ArrayBuffer> | null } = {},
+		| {
+			retriedDeviceAuth?: boolean;
+			retriedTimeSync?: boolean;
+			retriedReplay?: boolean;
+			stepUpDek?: Uint8Array<ArrayBuffer> | null;
+		} = {},
 ): Promise<Record<string, unknown>> {
 	const opts = typeof optsOrRetried === 'boolean' ? { retriedDeviceAuth: optsOrRetried } : (optsOrRetried || {});
 	if (!server || !host.mackey) {
@@ -425,6 +513,9 @@ export async function rpcToServer(
 			body: bodyStr,
 		});
 	} catch (e) {
+		if (isTeardownInProgress(host) && isAbortLikeNetworkError(e)) {
+			return { ok: false, aborted: true };
+		}
 		throw new FetchError(e);
 	}
 	updateServerClockOffset(host, resp);
@@ -437,13 +528,10 @@ export async function rpcToServer(
 			handleUpgradeRequired(host);
 		} else if (errCode === 'ETIMESYNC' && !opts.retriedTimeSync) {
 			return await rpcToServer(host, server, payload, { ...opts, retriedTimeSync: true });
+		} else if (resp.status === 401 && errCode === 'EREPLAY' && !opts.retriedReplay) {
+			return await rpcToServer(host, server, payload, { ...opts, retriedReplay: true });
 		} else if (errCode === 'EDEVICEUNREGISTERED') {
-			const serverKey = host.getServerSyncKey(server);
-			if (op !== 'device_register' && !opts.retriedDeviceAuth) {
-				host._registeredDeviceServers?.delete(serverKey);
-				await ensureDeviceRegistered(host, server);
-				return await rpcToServer(host, server, payload, { ...opts, retriedDeviceAuth: true });
-			}
+			handleDeviceUnregistered(host, server);
 		} else if (errCode === 'EDEVICEREVOKED') {
 			await handleDeviceRevoked(host, { wipeRequested: Boolean(json?.wipeRequested) });
 		}
@@ -772,10 +860,24 @@ export async function refreshShareLinks(
 	if (!shareLinkMod) return [];
 	const server = await host.getPrimarySyncServer();
 	if (!server) return [];
-	const shares = await shareLinkMod.listShareLinks({
-		rpcRequest: (payload: Record<string, unknown>) => rpcToServer(host, server, payload),
-		shareMetaKey: host.shareMetaKey,
-	});
+	let shares: Array<{
+		shareId: string;
+		title?: string;
+		expiresAt?: number;
+		maxViews?: number | null;
+		viewCount?: number;
+	}>;
+	try {
+		shares = await shareLinkMod.listShareLinks({
+			rpcRequest: (payload: Record<string, unknown>) => rpcToServer(host, server, payload),
+			shareMetaKey: host.shareMetaKey,
+		});
+	} catch (e) {
+		if (isTeardownInProgress(host) || isAbortLikeNetworkError(e)) {
+			return [];
+		}
+		throw e;
+	}
 	for (const oldTitle of host.wiki.getTiddlersWithTag('$:/temp/TiddlyPWAShareItem')) {
 		host.wiki.deleteTiddler(oldTitle);
 	}
@@ -800,9 +902,16 @@ export async function revokeEncryptedShare(
 	if (!shareLinkMod || !shareId) return;
 	const server = await host.getPrimarySyncServer();
 	if (!server) return;
-	await shareLinkMod.revokeShareLink({
-		rpcRequest: (payload: Record<string, unknown>) => rpcToServer(host, server, payload),
-		shareId,
-	});
+	try {
+		await shareLinkMod.revokeShareLink({
+			rpcRequest: (payload: Record<string, unknown>) => rpcToServer(host, server, payload),
+			shareId,
+		});
+	} catch (e) {
+		if (isTeardownInProgress(host) || isAbortLikeNetworkError(e)) {
+			return;
+		}
+		throw e;
+	}
 	await refreshShareLinks(host, shareLinkMod).catch(() => {});
 }

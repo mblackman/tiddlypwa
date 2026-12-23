@@ -24,7 +24,13 @@ import {
 	requireWikiAndDeviceAuth,
 	type ServerContext,
 } from './routes/context.ts';
-import { getGenericFallbackManifest, handleAppFile, handleHealthz, handleHomePage } from './routes/app_files.ts';
+import {
+	getGenericFallbackManifest,
+	handleAppFile,
+	handleAppScopeRedirect,
+	handleHealthz,
+	handleHomePage,
+} from './routes/app_files.ts';
 import { ADMIN_OPS, AdminAuthGuard, handleAdminRpc } from './routes/admin.ts';
 import {
 	handleClearLegacyPlugins,
@@ -63,11 +69,12 @@ import { handleListWatchers, handleRunWatcher, handleSyncWatchers } from './rout
 
 export { getGenericFallbackManifest };
 
-const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES = 72 * 1024 * 1024;
 const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 'ticket', 'deviceid', 'devicesecret']);
 
 const PAT_HEALTHZ = new URLPattern({ pathname: '/healthz' });
 const PAT_EVENTS = new URLPattern({ pathname: '/api/events' });
+const PAT_APP_SCOPE = new URLPattern({ pathname: '/:halftoken/' });
 const PAT_APP_FILE = new URLPattern({ pathname: '/:halftoken/:filename' });
 const PAT_API = new URLPattern({ pathname: '{/:halftoken}?/tid.dly' });
 const PAT_HOME = new URLPattern({ pathname: '/' });
@@ -386,7 +393,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		const devCheck = await this.checkDeviceAuth(wiki, undefined, req.headers);
 		if (!devCheck.ok) return devCheck.response;
 
-		const abortSignal = AbortSignal.any([this.#shutdownCtrl.signal, req.signal]);
+		const abortSignal = this.#shutdownCtrl.signal;
 		if (abortSignal.aborted) {
 			return new Response(null, { headers: this.corsHeaders(), status: 503 });
 		}
@@ -454,7 +461,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return this.shareRoutes.handleRpc(data.op, auth.token, data) ??
 				Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
-		const handler = RPC_HANDLERS[data.op];
+		const handler = Object.hasOwn(RPC_HANDLERS, data.op) ? RPC_HANDLERS[data.op] : undefined;
 		if (handler) {
 			return await handler(this, data, req.headers, info);
 		}
@@ -469,7 +476,11 @@ export class TiddlyPWASyncApp implements ServerContext {
 				if (url.pathname === this.basepath || url.pathname.startsWith(this.basepath + '/')) {
 					const strippedPath = url.pathname.slice(this.basepath.length) || '/';
 					url.pathname = strippedPath;
-					effectiveReq = new Request(url.toString(), req);
+					effectiveReq = new Request(url.toString(), {
+						method: req.method,
+						headers: req.headers,
+						body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+					});
 				} else {
 					return Response.json({ error: 'EEXIST' }, { headers: this.corsHeaders(), status: 404 });
 				}
@@ -490,6 +501,18 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 			if (PAT_EVENTS.test(effectiveReq.url)) {
 				return await this.#handleEvents(effectiveReq);
+			}
+
+			const scopeMatch = PAT_APP_SCOPE.exec(effectiveReq.url);
+			if (scopeMatch) {
+				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD' && effectiveReq.method !== 'OPTIONS') {
+					return this.#methodNotAllowed('GET, HEAD, OPTIONS');
+				}
+				return handleAppScopeRedirect(
+					this,
+					effectiveReq,
+					scopeMatch.pathname.groups.halftoken || '',
+				);
 			}
 
 			const appMatch = PAT_APP_FILE.exec(effectiveReq.url);

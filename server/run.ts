@@ -113,12 +113,14 @@ export async function listen(args: ListenArgs) {
 		Deno.removeSignalListener('SIGINT', onSignal);
 		scheduler.stop();
 		app.shutdown();
-		serveAbort.abort();
 		let drainTimer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
-			server.finished.catch(() => {}),
+			server.shutdown().catch(() => {}),
 			new Promise<void>((resolve) => {
-				drainTimer = setTimeout(resolve, 5000);
+				drainTimer = setTimeout(() => {
+					serveAbort.abort();
+					resolve();
+				}, 5000);
 			}),
 		]);
 		if (drainTimer !== undefined) clearTimeout(drainTimer);

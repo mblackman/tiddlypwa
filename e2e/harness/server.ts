@@ -75,6 +75,7 @@ export interface TestServer {
 	createWiki(note?: string): Promise<ProvisionedWiki>;
 	createPairingTicket(token: string): Promise<string>;
 	reauthWiki(token: string): Promise<void>;
+	reauthWikiWithTicket(token: string): Promise<string>;
 	deleteWiki(token: string): Promise<void>;
 	listWikis(): Promise<WikiListEntry[]>;
 	/** Cuts or restores all TCP traffic through the fault proxy (requires `enableFaultProxy: true`). */
@@ -261,6 +262,21 @@ async function startTcpFaultProxy(backendPort: number): Promise<TcpFaultProxy> {
 	};
 }
 
+type TestServerCreatedListener = (server: TestServer) => void;
+const testServerCreatedListeners = new Set<TestServerCreatedListener>();
+
+/**
+ * Registers a listener invoked whenever `startTestServer()` finishes booting a server.
+ * Returns an unsubscribe callback. Used by the `diagnostics` fixture so manually started
+ * servers are also scanned for stderr errors on test teardown.
+ */
+export function onTestServerStarted(listener: TestServerCreatedListener): () => void {
+	testServerCreatedListeners.add(listener);
+	return () => {
+		testServerCreatedListeners.delete(listener);
+	};
+}
+
 /**
  * Spawns a live TiddlyPWA Deno server on an ephemeral 127.0.0.1 port with an isolated
  * temp SQLite DB and deterministic admin credentials. Always call `server.stop()` on teardown.
@@ -287,7 +303,11 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		for (const line of text.split(/\r?\n/)) {
 			if (!line) continue;
 			logLines.push(`${prefix}${line}`);
-			if (logLines.length > 200) logLines.shift();
+			if (logLines.length > 1000) {
+				// Evict oldest stdout line first so [stderr] errors are never lost to noisy stdout.
+				const oldestStdoutIdx = logLines.findIndex((l) => !l.startsWith('[stderr] '));
+				logLines.splice(oldestStdoutIdx >= 0 ? oldestStdoutIdx : 0, 1);
+			}
 		}
 	};
 	const getLogs = () => logLines.join('\n');
@@ -420,10 +440,22 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 	};
 
 	const reauthWiki = async (token: string): Promise<void> => {
-		const { status, body } = await adminApi<{ error?: string }>('reauth', { token });
+		const { status, body } = await adminApi<{ ticket?: string; expiresAt?: number; error?: string }>('reauth', {
+			token,
+		});
 		if (status !== 200) {
 			throw new Error(`Failed to reauth wiki: status=${status}, body=${JSON.stringify(body)}`);
 		}
+	};
+
+	const reauthWikiWithTicket = async (token: string): Promise<string> => {
+		const { status, body } = await adminApi<{ ticket?: string; expiresAt?: number; error?: string }>('reauth', {
+			token,
+		});
+		if (status !== 200 || !body.ticket) {
+			throw new Error(`Failed to reauth wiki with ticket: status=${status}, body=${JSON.stringify(body)}`);
+		}
+		return body.ticket;
 	};
 
 	const deleteWiki = async (token: string): Promise<void> => {
@@ -493,7 +525,7 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		await waitForHealthz(backendBaseUrl, child, startupTimeoutMs, getLogs);
 	};
 
-	return {
+	const handle: TestServer = {
 		baseUrl,
 		loopbackIpUrl,
 		port: publicPort,
@@ -504,6 +536,7 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		createWiki,
 		createPairingTicket,
 		reauthWiki,
+		reauthWikiWithTicket,
 		deleteWiki,
 		listWikis,
 		setNetworkCut(cut: boolean) {
@@ -525,4 +558,10 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		stop,
 		getLogs,
 	};
+
+	for (const listener of Array.from(testServerCreatedListeners)) {
+		listener(handle);
+	}
+
+	return handle;
 }

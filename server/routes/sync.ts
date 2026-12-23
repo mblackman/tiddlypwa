@@ -126,10 +126,26 @@ export async function handleSyncPush(
 			}
 			seenThashes.add(canonicalThash);
 
+			const isDeleted = Boolean(deleted);
+			if (
+				(iv !== undefined && iv !== null && typeof iv !== 'string') ||
+				(ct !== undefined && ct !== null && typeof ct !== 'string') ||
+				(sbiv !== undefined && sbiv !== null && typeof sbiv !== 'string') ||
+				(sbct !== undefined && sbct !== null && typeof sbct !== 'string')
+			) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			if (!isDeleted && (typeof iv !== 'string' || iv.length === 0 || typeof ct !== 'string' || ct.length === 0)) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+
 			const decodedIv = typeof iv === 'string' && iv.length > 0 ? decodeBase64(iv) : undefined;
 			const decodedCt = typeof ct === 'string' && ct.length > 0 ? decodeBase64(ct) : undefined;
 			const decodedSbiv = typeof sbiv === 'string' && sbiv.length > 0 ? decodeBase64(sbiv) : undefined;
 			const decodedSbct = typeof sbct === 'string' && sbct.length > 0 ? decodeBase64(sbct) : undefined;
+			if (!isDeleted && (!decodedIv || decodedIv.byteLength < 1 || !decodedCt || decodedCt.byteLength < 1)) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
 			if (
 				(decodedIv && (decodedIv.byteLength < 1 || decodedIv.byteLength > 64)) ||
 				(decodedSbiv && (decodedSbiv.byteLength < 1 || decodedSbiv.byteLength > 64))
@@ -142,7 +158,22 @@ export async function handleSyncPush(
 				return Response.json({ error: 'ETOOLARGE' }, { headers: ctx.corsHeaders(), status: 413 });
 			}
 
-			const itemMtime = mtime ? new Date(mtime as string | number) : new Date(0);
+			let itemMtime: Date;
+			if (mtime === undefined || mtime === null) {
+				itemMtime = new Date(0);
+			} else if (typeof mtime === 'string') {
+				if (mtime.length === 0) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+				itemMtime = new Date(mtime);
+			} else if (typeof mtime === 'number') {
+				if (!Number.isFinite(mtime)) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+				itemMtime = new Date(mtime);
+			} else {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
 			if (!Number.isFinite(itemMtime.getTime())) {
 				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 			}
@@ -151,7 +182,7 @@ export async function handleSyncPush(
 			if (baseSeq === null) {
 				itemBaseSeq = null;
 			} else if (baseSeq !== undefined) {
-				if (typeof baseSeq !== 'number' || !Number.isInteger(baseSeq) || baseSeq < 0) {
+				if (typeof baseSeq !== 'number' || !Number.isSafeInteger(baseSeq) || baseSeq < 0) {
 					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 				}
 				itemBaseSeq = baseSeq;
@@ -161,13 +192,18 @@ export async function handleSyncPush(
 			if (baseMtime === null) {
 				itemBaseMtime = null;
 			} else if (baseMtime !== undefined) {
-				itemBaseMtime = new Date(baseMtime as string | number);
+				if (
+					(typeof baseMtime !== 'string' || baseMtime.length === 0) &&
+					(typeof baseMtime !== 'number' || !Number.isFinite(baseMtime))
+				) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+				itemBaseMtime = new Date(baseMtime);
 				if (!Number.isFinite(itemBaseMtime.getTime())) {
 					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 				}
 			}
 
-			const isDeleted = Boolean(deleted);
 			const wantRetainPayload = isDeleted && Boolean(retainPayload);
 			decodedChanges.push({
 				thash: decodedThash,
@@ -269,9 +305,9 @@ export async function handleSyncPull(
 	if (
 		!isValidAuthcode(authcode) ||
 		(salt !== undefined && salt !== null && (typeof salt !== 'string' || salt.length > 256)) ||
-		typeof sinceSeq !== 'number' || !Number.isInteger(sinceSeq) || sinceSeq < 0 ||
-		(maxSeq !== undefined && (typeof maxSeq !== 'number' || !Number.isInteger(maxSeq) || maxSeq < 0)) ||
-		(limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)) ||
+		typeof sinceSeq !== 'number' || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0 ||
+		(maxSeq !== undefined && (typeof maxSeq !== 'number' || !Number.isSafeInteger(maxSeq) || maxSeq < 0)) ||
+		(limit !== undefined && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)) ||
 		(maxBytes !== undefined && (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes < 1)) ||
 		(inlineBlobMaxBytes !== undefined &&
 			(typeof inlineBlobMaxBytes !== 'number' || !Number.isFinite(inlineBlobMaxBytes) || inlineBlobMaxBytes < 0)) ||
@@ -491,7 +527,7 @@ export async function handleUpdateKeyEnvelope(
 	const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
 	if (!stepUp.ok) return stepUp.response;
 	const { browserToken, keyEnvelope, expectedVersion } = data;
-	if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion) || expectedVersion < 0) {
+	if (typeof expectedVersion !== 'number' || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
 	const validated = validateKeyEnvelopeV2(keyEnvelope);

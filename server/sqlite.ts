@@ -93,10 +93,10 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
@@ -713,6 +713,22 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		const verAfterV12 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV12 < 13) {
+			const wikiCols = this.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
+			const addReauthRequiredSql = wikiCols.includes('reauth_required')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0;';
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				${addReauthRequiredSql}
+				PRAGMA user_version = 13;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -744,13 +760,14 @@ export class SQLiteDatastore implements Datastore {
 			{
 				token: string;
 				hasAuthcode: number;
+				reauthRequired: number;
 				salt?: string;
 				note?: string;
 				watcher_pubkey?: string;
 				tidsize: number;
 			}
 		>(sql`
-			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, salt, note, watcher_pubkey, (
+			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, (reauth_required != 0) AS reauthRequired, salt, note, watcher_pubkey, (
 				SELECT sum(length(thash) + COALESCE(length(iv), 0) + COALESCE(length(ct), 0) + COALESCE(length(sbiv), 0) + COALESCE(length(sbct), 0))
 				FROM tiddlers
 				WHERE tiddlers.token = wikis.token
@@ -758,6 +775,7 @@ export class SQLiteDatastore implements Datastore {
 		`).map((r) => ({
 			...r,
 			hasAuthcode: Boolean(r.hasAuthcode),
+			reauthRequired: Boolean(r.reauthRequired),
 		}));
 	}
 
@@ -858,13 +876,19 @@ export class SQLiteDatastore implements Datastore {
 	clearWikiAuth(token: string): void {
 		this.transaction(() => {
 			this.query(
-				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 1, vault_admin_key = NULL WHERE token = :token`,
+				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 1, vault_admin_key = NULL, reauth_required = 1 WHERE token = :token`,
 				{ token },
 			);
 			this.query(sql`DELETE FROM watcher_modules WHERE token = :token`, { token });
 			this.query(sql`DELETE FROM wiki_devices WHERE token = :token`, { token });
 			this.query(sql`DELETE FROM pairing_sessions WHERE token = :token`, { token });
+			this.query(sql`DELETE FROM push_subscriptions WHERE token = :token`, { token });
+			this.query(sql`DELETE FROM shared_tiddlers WHERE token = :token`, { token });
 		});
+	}
+
+	clearWikiReauthRequired(token: string): void {
+		this.query(sql`UPDATE wikis SET reauth_required = 0 WHERE token = :token`, { token });
 	}
 
 	deleteWiki(token: string) {
@@ -1617,8 +1641,8 @@ export class SQLiteDatastore implements Datastore {
 				return;
 			}
 			const activeCount = this.query<[number]>(
-				sql`SELECT count(*) FROM pairing_sessions WHERE token = :token AND expires_at > :nowMs`,
-				{ token: session.token, nowMs },
+				sql`SELECT count(*) FROM pairing_sessions WHERE token = :token AND flow_type = :flow_type AND expires_at > :nowMs`,
+				{ token: session.token, flow_type: session.flow_type, nowMs },
 			)[0][0];
 			if (Number(activeCount) >= maxActivePerWiki) {
 				result = { ok: false, reason: 'limit' };

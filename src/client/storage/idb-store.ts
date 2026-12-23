@@ -81,6 +81,7 @@ export interface TiddlerIdbRecord {
 	syncedSeq: number;
 	baseMtime?: Date | null;
 	baseEnc?: BaseEncSnapshot;
+	oversizedError?: boolean;
 }
 
 export interface BlobIdbRecord {

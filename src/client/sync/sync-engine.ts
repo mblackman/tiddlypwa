@@ -153,18 +153,35 @@ export interface RunPushOptions {
 	maxItemsPerBatch?: number;
 	maxDecodedBytesPerBatch?: number;
 	onBatchCommitted?: (res: SyncPushResponse, batch: PushChangePayload[]) => Promise<void> | void;
+	onItemOversized?: (item: PushChangePayload, error: unknown) => Promise<void> | void;
 }
 
 export interface RunPushResult {
 	committedByHash: Map<string, SyncPushCommittedItem>;
 	conflictsByHash: Map<string, WireTiddlerRow | null>;
+	quarantinedHashes: string[];
 	headSeq: number;
 	batchCount: number;
 }
 
+function isPayloadTooLargeError(err: unknown): boolean {
+	if (!err || typeof err !== 'object') return false;
+	const e = err as { status?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+	if (e.status === 413 || e.code === 'ETOOLARGE') return true;
+	if (typeof e.message === 'string' && (e.message.includes('ETOOLARGE') || e.message.includes('413'))) {
+		return true;
+	}
+	if (e.cause && e.cause !== err) {
+		return isPayloadTooLargeError(e.cause);
+	}
+	return false;
+}
+
 /**
  * Executes chunked `op: "sync_push"` batches sequentially, returning O(1) Maps for
- * committed items and conflicts.
+ * committed items and conflicts. On HTTP 413 ETOOLARGE, batches with >1 item are
+ * recursively bisected so aggregate batch size never falsely quarantines valid items;
+ * only a 1-item batch that still returns 413 is quarantined.
  */
 export async function runChunkedSyncPush(opts: RunPushOptions): Promise<RunPushResult> {
 	const batches = slicePushBatches(
@@ -174,38 +191,65 @@ export async function runChunkedSyncPush(opts: RunPushOptions): Promise<RunPushR
 	);
 	const committedByHash = new Map<string, SyncPushCommittedItem>();
 	const conflictsByHash = new Map<string, WireTiddlerRow | null>();
+	const quarantinedHashes: string[] = [];
 	let headSeq = 0;
+	let batchCount = 0;
+	let sentAck = false;
+
+	const pushBatch = async (batch: PushChangePayload[], allowKeepalive: boolean): Promise<void> => {
+		if (batch.length === 0) return;
+		const includeAck = !sentAck && Boolean(opts.ackPatches && opts.ackPatches.length > 0);
+		batchCount++;
+		try {
+			const res = await opts.rpc.postJson<SyncPushResponse>(
+				{
+					tiddlypwa: 1,
+					op: 'sync_push',
+					token: opts.token,
+					authcode: opts.authcode,
+					salt: opts.saltB64,
+					...(opts.browserToken ? { browserToken: opts.browserToken } : {}),
+					changes: stripPushInternalFields(batch),
+					...(includeAck ? { ackPatches: opts.ackPatches } : {}),
+				},
+				{ keepalive: allowKeepalive },
+			);
+			if (includeAck) sentAck = true;
+			for (const item of res.committed || []) {
+				committedByHash.set(item.thash, item);
+			}
+			for (const conf of res.conflicts || []) {
+				conflictsByHash.set(conf.thash, conf.serverRow ?? null);
+			}
+			if (typeof res.headSeq === 'number' && res.headSeq > headSeq) {
+				headSeq = res.headSeq;
+			}
+			if (opts.onBatchCommitted) {
+				await opts.onBatchCommitted(res, batch);
+			}
+		} catch (err) {
+			if (!isPayloadTooLargeError(err)) {
+				throw err;
+			}
+			if (batch.length > 1) {
+				const mid = Math.ceil(batch.length / 2);
+				await pushBatch(batch.slice(0, mid), false);
+				await pushBatch(batch.slice(mid), false);
+				return;
+			}
+			const item = batch[0];
+			quarantinedHashes.push(item.thash);
+			if (opts.onItemOversized) {
+				await opts.onItemOversized(item, err);
+			}
+		}
+	};
 
 	for (let i = 0; i < batches.length; i++) {
-		const batch = batches[i];
-		const res = await opts.rpc.postJson<SyncPushResponse>(
-			{
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: opts.token,
-				authcode: opts.authcode,
-				salt: opts.saltB64,
-				...(opts.browserToken ? { browserToken: opts.browserToken } : {}),
-				changes: stripPushInternalFields(batch),
-				...(i === 0 && opts.ackPatches && opts.ackPatches.length > 0 ? { ackPatches: opts.ackPatches } : {}),
-			},
-			{ keepalive: opts.keepalive && batches.length === 1 },
-		);
-		for (const item of res.committed || []) {
-			committedByHash.set(item.thash, item);
-		}
-		for (const conf of res.conflicts || []) {
-			conflictsByHash.set(conf.thash, conf.serverRow ?? null);
-		}
-		if (typeof res.headSeq === 'number' && res.headSeq > headSeq) {
-			headSeq = res.headSeq;
-		}
-		if (opts.onBatchCommitted) {
-			await opts.onBatchCommitted(res, batch);
-		}
+		await pushBatch(batches[i], Boolean(opts.keepalive && batches.length === 1));
 	}
 
-	return { committedByHash, conflictsByHash, headSeq, batchCount: batches.length };
+	return { committedByHash, conflictsByHash, quarantinedHashes, headSeq, batchCount };
 }
 
 export interface RunPullOptions {

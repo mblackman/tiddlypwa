@@ -413,6 +413,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 
 	// Committed sync write with X-Client-Id header
 	const thash = 'T3dP';
+	const iv = 'QUFBQUFBQUFBQUFB';
 	const ct = 'c2VjcmV0LXBsYWludGV4dA==';
 	const syncWriteResp = await dev.post(
 		{
@@ -420,7 +421,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 			token,
 			authcode,
 			browserToken: 'bt-ignored-when-header-present',
-			changes: [{ thash, ct, baseSeq: null }],
+			changes: [{ thash, iv, ct, baseSeq: null }],
 		},
 		{ 'x-client-id': 'tab-alpha' },
 	);
@@ -457,7 +458,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 		token,
 		authcode,
 		browserToken: 'bt-fallback',
-		changes: [{ thash: 'VXdV', ct: 'MTExMQ==', baseSeq: null }],
+		changes: [{ thash: 'VXdV', iv: 'QUFBQUFBQUFBQUFB', ct: 'MTExMQ==', baseSeq: null }],
 	});
 	assertEquals(syncWriteResp2.status, 200);
 	await syncWriteResp2.text();
@@ -593,7 +594,7 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 			op: 'sync_push',
 			token: wiki1,
 			authcode: 'a1',
-			changes: [{ thash: 'T3dP', ct: 'MTExMQ==', baseSeq: null }],
+			changes: [{ thash: 'T3dP', iv: 'QUFBQUFBQUFBQUFB', ct: 'MTExMQ==', baseSeq: null }],
 		},
 		{ 'x-client-id': 'origin-w1' },
 	);
@@ -605,7 +606,7 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 			op: 'sync_push',
 			token: wiki2,
 			authcode: 'a2',
-			changes: [{ thash: 'T3dP', ct: 'MjIyMg==', baseSeq: null }],
+			changes: [{ thash: 'T3dP', iv: 'QUFBQUFBQUFBQUFB', ct: 'MjIyMg==', baseSeq: null }],
 		},
 		{ 'x-client-id': 'origin-w2' },
 	);
@@ -619,29 +620,26 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 	app.shutdown();
 });
 
-Deno.test('GET /api/events: req.signal abort and app.shutdown() immediate teardown', async () => {
+Deno.test('GET /api/events: reader cancel cleanup and app.shutdown() immediate teardown', async () => {
 	const app = createApp('', { sseHeartbeatMs: 5000 });
 	const token = await createWiki(app);
 	const dev = await registerDevice(app, token, 'shut-auth');
 
-	// 1. Client disconnect via AbortController
-	const ac = new AbortController();
-	const respAbort = await app.handle(
+	// 1. Client disconnect via ReadableStream cancel()
+	const respCancel = await app.handle(
 		new Request('http://example.com/api/events', {
 			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...(await dev.sseHeaders()) },
-			signal: ac.signal,
 		}),
 	);
-	assertEquals(respAbort.status, 200);
+	assertEquals(respCancel.status, 200);
 	assertEquals(app.sseBroker.totalConnections, 1);
 
-	const rAbort = new SseFrameReader(respAbort.body!);
-	assertEquals(parseSseEvent((await rAbort.nextFrame())!).event, 'connected');
+	const rCancel = new SseFrameReader(respCancel.body!);
+	assertEquals(parseSseEvent((await rCancel.nextFrame())!).event, 'connected');
 
-	ac.abort();
+	await rCancel.close();
 	assertEquals(app.sseBroker.totalConnections, 0);
 	assertEquals(app.sseBroker.wikiConnectionCount(token), 0);
-	assertEquals(await rAbort.nextFrame(), null);
 
 	// 2. Server graceful shutdown tears down all active SSE streams immediately
 	const resp1 = await app.handle(

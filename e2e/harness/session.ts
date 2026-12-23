@@ -16,22 +16,33 @@ export interface OpenWikiSessionOptions {
 	offline?: boolean;
 }
 
+let activeDiagnosticsCollector: DiagnosticsCollector | null = null;
+
+/**
+ * Sets the active test's `DiagnosticsCollector` so `openWikiSession` and
+ * `createPersistentProfile` attach contexts even when callers omit `diagnostics`.
+ */
+export function setActiveDiagnosticsCollector(collector: DiagnosticsCollector | null): void {
+	activeDiagnosticsCollector = collector;
+}
+
 /**
  * Opens an isolated BrowserContext + Page with `serviceWorkers: 'allow'`
- * and optional automatic failure diagnostics attachment.
+ * and automatic failure diagnostics attachment.
  */
 export async function openWikiSession(
 	browser: Browser,
 	options: OpenWikiSessionOptions = {},
 ): Promise<WikiSession> {
+	const collector = options.diagnostics ?? activeDiagnosticsCollector ?? undefined;
 	const context = await browser.newContext({
 		serviceWorkers: 'allow',
 		viewport: options.viewport ?? { width: 1280, height: 800 },
 		offline: options.offline ?? false,
 	});
-	options.diagnostics?.attachContext(context);
+	collector?.attachContext(context);
 	const page = await context.newPage();
-	options.diagnostics?.attachPage(page);
+	collector?.attachPage(page);
 	let closed = false;
 	return {
 		context,
@@ -72,15 +83,16 @@ export async function createPersistentProfile(
 			currentContext = null;
 			currentPage = null;
 		}
+		const collector = diagnostics ?? activeDiagnosticsCollector ?? undefined;
 		const context = await browserType.launchPersistentContext(userDataDir, {
 			headless: true,
 			serviceWorkers: 'allow',
 			viewport: { width: 1280, height: 800 },
 			offline: options.offline ?? false,
 		});
-		diagnostics?.attachContext(context);
+		collector?.attachContext(context);
 		const page = context.pages()[0] ?? (await context.newPage());
-		diagnostics?.attachPage(page);
+		collector?.attachPage(page);
 		currentContext = context;
 		currentPage = page;
 		return { context, page };

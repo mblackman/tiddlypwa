@@ -231,6 +231,18 @@ export class SseBroker {
 		return closed;
 	}
 
+	disconnectWiki(wikiId: string): number {
+		if (!wikiId) return 0;
+		const subs = this.#subscribers.get(wikiId);
+		if (!subs || subs.size === 0) return 0;
+		let closed = 0;
+		for (const sub of [...subs]) {
+			sub.close();
+			closed++;
+		}
+		return closed;
+	}
+
 	isDeviceOnline(wikiId: string, deviceId: string): boolean {
 		if (!deviceId) return false;
 		const subs = this.#subscribers.get(wikiId);

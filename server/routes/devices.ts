@@ -1,5 +1,6 @@
 import { encodeBase64Url } from '@std/encoding/base64url';
 import { isValidP256SpkiPublicKey, isValidVaultAdminKeyB64 } from '../device_proof.ts';
+import { validatePublicEndpointUrl } from '../watcher_runner.ts';
 import {
 	constantTimeEqual,
 	DEVICE_ID_RE,
@@ -97,12 +98,18 @@ export async function handleDeviceRegister(
 	if (vaultAdminKey !== undefined && vaultAdminKey !== null && !isValidVaultAdminKeyB64(vaultAdminKey)) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
-	if (
-		pushEndpoint !== undefined && pushEndpoint !== null &&
-		(typeof pushEndpoint !== 'string' || pushEndpoint.length === 0 || pushEndpoint.length > 2048 ||
-			(!pushEndpoint.startsWith('https://') && !pushEndpoint.startsWith('http://')))
-	) {
-		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	if (pushEndpoint !== undefined && pushEndpoint !== null) {
+		if (typeof pushEndpoint !== 'string' || pushEndpoint.length === 0 || pushEndpoint.length > 2048) {
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
+		try {
+			await validatePublicEndpointUrl(pushEndpoint, {
+				resolveDnsFn: ctx.resolveDnsFn,
+				skipDns: Boolean(ctx.pushFetchFn && !ctx.resolveDnsFn),
+			});
+		} catch (_e) {
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
 	}
 	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
 	if (!meta.ok) {
@@ -123,6 +130,7 @@ export async function handleDeviceRegister(
 			authFailed = true;
 			return;
 		}
+		const needsReauth = freshWiki.reauth_required === 1;
 		const existing = ctx.db.getWikiDevice(token, deviceId);
 		if (existing) {
 			if (existing.revoked_at !== null && existing.revoked_at !== undefined) {
@@ -133,9 +141,13 @@ export async function handleDeviceRegister(
 				upsertRes = { ok: false, reason: 'revoked' };
 				return;
 			}
+			if (needsReauth && !ctx.consumePairingTicket(pairingTicket, token)) {
+				pairingRequired = true;
+				return;
+			}
 		} else {
 			const activeCount = ctx.db.listWikiDevices(token).filter((d) => d.revoked_at === null).length;
-			if (activeCount > 0 && !ctx.consumePairingTicket(pairingTicket, token)) {
+			if ((activeCount > 0 || needsReauth) && !ctx.consumePairingTicket(pairingTicket, token)) {
 				pairingRequired = true;
 				return;
 			}
@@ -156,6 +168,9 @@ export async function handleDeviceRegister(
 			created_at: nowMs,
 			last_seen_at: nowMs,
 		});
+		if (upsertRes.ok && needsReauth) {
+			ctx.db.clearWikiReauthRequired(token);
+		}
 	});
 
 	if (authFailed) {

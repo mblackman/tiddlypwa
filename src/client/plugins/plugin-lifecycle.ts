@@ -244,7 +244,10 @@ export async function mirrorBootPluginRecord(
 	});
 	if (title) recordBootLastChanged(host, title);
 	if (!options.skipSnapshot) {
-		await capturePluginSnapshot(host, `Saved ${title || 'plugin'}`);
+		await capturePluginSnapshotInternal(host, `Saved ${title || 'plugin'}`, {
+			seedBaselineIfEmpty: true,
+			excludedBaselineTitles: title ? new Set([title]) : undefined,
+		});
 	}
 }
 
@@ -444,7 +447,11 @@ export function collectBootTiddlersForSnapshot(host: PwaStorageHost): Array<Reco
 	return out;
 }
 
-async function capturePluginSnapshotInternal(host: PwaStorageHost, reason: string): Promise<PluginSnapshot[] | null> {
+async function capturePluginSnapshotInternal(
+	host: PwaStorageHost,
+	reason: string,
+	options: { seedBaselineIfEmpty?: boolean; excludedBaselineTitles?: ReadonlySet<string> } = {},
+): Promise<PluginSnapshot[] | null> {
 	if (!host.enckeys) return null;
 	const state = getSnapshotQueueState(host);
 	let result: PluginSnapshot[] | null = null;
@@ -452,10 +459,25 @@ async function capturePluginSnapshotInternal(host: PwaStorageHost, reason: strin
 		if (!host.enckeys) return;
 		try {
 			const history = await readPluginSnapshots(host);
-			let candidate = pushPluginSnapshot(history, {
+			const currentTiddlers = collectBootTiddlersForSnapshot(host);
+			const currentRemoved = getRemovedBundledPluginTitles(host);
+			let workingHistory = history;
+			if (options.seedBaselineIfEmpty && workingHistory.length === 0 && currentTiddlers.length > 0) {
+				const excluded = options.excludedBaselineTitles;
+				const baselineTiddlers = excluded && excluded.size > 0
+					? currentTiddlers.filter((t) => !excluded.has(t.title))
+					: [];
+				workingHistory = pushPluginSnapshot([], {
+					reason: 'Pre-install baseline',
+					tiddlers: baselineTiddlers,
+					removedBaseTitles: currentRemoved,
+					now: Date.now() - 1,
+				});
+			}
+			let candidate = pushPluginSnapshot(workingHistory, {
 				reason,
-				tiddlers: collectBootTiddlersForSnapshot(host),
-				removedBaseTitles: getRemovedBundledPluginTitles(host),
+				tiddlers: currentTiddlers,
+				removedBaseTitles: currentRemoved,
 			});
 			while (candidate.length > 0) {
 				try {
@@ -556,7 +578,11 @@ export async function flushPendingPluginSnapshot(host: PwaStorageHost): Promise<
 			let snapshots: PluginSnapshot[] | null = null;
 			if (batchReasons.length > 0) {
 				const summaryReason = summarizeSnapshotReason(batchReasons, new Set(batchTitles));
-				snapshots = await capturePluginSnapshotInternal(host, summaryReason);
+				const isInstallBatch = batchReasons.some((r) => r.startsWith('Saved ') || r.startsWith('Migrated '));
+				snapshots = await capturePluginSnapshotInternal(host, summaryReason, {
+					seedBaselineIfEmpty: isInstallBatch,
+					excludedBaselineTitles: new Set(batchTitles),
+				});
 			}
 			await reflectPluginStatus(host, snapshots ?? undefined);
 			if (shouldBroadcast) {
@@ -596,10 +622,10 @@ export async function restoreRemovedBundledPlugin(host: PwaStorageHost, title: s
 	await reflectPluginStatus(host);
 }
 
-export async function rollbackToPluginSnapshot(host: PwaStorageHost, snapId: string): Promise<void> {
-	const history = await readPluginSnapshots(host);
-	const target = snapId === '__latest__' ? history[history.length - 1] : history.find((s) => s.id === snapId);
-	if (!target) return;
+async function applyPluginSnapshotTarget(
+	host: PwaStorageHost,
+	target: { tiddlers: Array<Record<string, string>>; removedBaseTitles?: string[] },
+): Promise<void> {
 	const current = collectBootTiddlersForSnapshot(host);
 	const diff = computeRollbackDiff(current, target);
 	for (const tidFields of diff.toWrite) {
@@ -626,6 +652,17 @@ export async function rollbackToPluginSnapshot(host: PwaStorageHost, snapId: str
 	await reflectPluginStatus(host);
 }
 
+export async function rollbackToPluginSnapshot(host: PwaStorageHost, snapId: string): Promise<void> {
+	if (snapId === '__empty__') {
+		await applyPluginSnapshotTarget(host, { tiddlers: [], removedBaseTitles: [] });
+		return;
+	}
+	const history = await readPluginSnapshots(host);
+	const target = snapId === '__latest__' ? history[history.length - 1] : history.find((s) => s.id === snapId);
+	if (!target) return;
+	await applyPluginSnapshotTarget(host, target);
+}
+
 export async function applyPendingPrebootRecovery(host: PwaStorageHost): Promise<void> {
 	const g = globalThis as unknown as PrebootGlobals;
 	const pending = typeof globalThis !== 'undefined' ? g.__TIDDLYPWA_PENDING_RECOVERY__ : null;
@@ -633,10 +670,13 @@ export async function applyPendingPrebootRecovery(host: PwaStorageHost): Promise
 	delete g.__TIDDLYPWA_PENDING_RECOVERY__;
 	if (pending.action === 'rollback') {
 		const history = await readPluginSnapshots(host);
-		const target = history.length >= 2 ? history[history.length - 2] : history[0];
-		if (target) {
+		if (history.length >= 2) {
+			const target = history[history.length - 2];
 			await rollbackToPluginSnapshot(host, target.id);
 			host.logger.alert('Rolled back to previous plugin snapshot. Reload to resume normal mode.');
+		} else {
+			await applyPluginSnapshotTarget(host, { tiddlers: [], removedBaseTitles: [] });
+			host.logger.alert('Rolled back to empty plugin baseline. Reload to resume normal mode.');
 		}
 	} else if (pending.action === 'disable-recent' && Array.isArray(pending.titles)) {
 		for (const title of pending.titles) {
@@ -831,9 +871,13 @@ async function migrateLegacyServerPluginsInternal(host: PwaStorageHost): Promise
 			if (host.wiki.getTiddlerText('$:/status/TiddlyPWALocalPluginReloadPending', '') !== 'yes') {
 				host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalPluginReloadPending', text: 'yes' });
 			}
-			await capturePluginSnapshot(
+			await capturePluginSnapshotInternal(
 				host,
 				`Migrated ${importedTitles.length} legacy plugin${importedTitles.length === 1 ? '' : 's'}`,
+				{
+					seedBaselineIfEmpty: true,
+					excludedBaselineTitles: new Set(importedTitles),
+				},
 			);
 			await reflectPluginStatus(host);
 			host.broadcastTabEvent({ type: 'plugins-updated', titles: importedTitles });

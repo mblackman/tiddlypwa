@@ -112,6 +112,8 @@ test.describe('Plugin Import, Save & Reload Cycles (Chromium + Firefox + WebKit)
 			expect(appHtml).not.toContain('__e2eJsProbe');
 
 			// 3. Verify manual browser reload while completely OFFLINE preserves both plugins
+			diagnostics.allowConsoleError(/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i);
+			diagnostics.allowRequestFailed(/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i);
 			await session.context.setOffline(true);
 			server.setNetworkCut(true);
 			await reloadAndWait(
