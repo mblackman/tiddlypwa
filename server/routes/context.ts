@@ -1,0 +1,405 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
+import { encodeBase64Url } from '@std/encoding/base64url';
+import type { Datastore, Wiki } from '../data.d.ts';
+import type { SseBroker } from '../sse.ts';
+import type { VapidKeys } from '../webpush.ts';
+import type { DnsResolverFn } from '../watcher_runner.ts';
+
+export const utfenc = new TextEncoder();
+export const utfdec = new TextDecoder();
+
+export const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+export const DEVICE_SECRET_MIN_LEN = 16;
+export const DEVICE_SECRET_MAX_LEN = 256;
+export const MAX_DEVICE_META_CT_BYTES = 2048;
+export const DEVICE_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+export const MAX_KEY_ENVELOPE_BYTES = 32768;
+export const MAX_PRF_SLOTS = 8;
+export const MAX_PRF_LABEL_CT_BYTES = 256;
+const PRF_SLOT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const PRF_TRANSPORT_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const MAX_AUTHCODE_LENGTH = 512;
+
+export class BodyTooLargeError extends Error {}
+
+export interface DefaultAppFile {
+	etag: string;
+	rawsize: number;
+	ctype: string;
+	body: Uint8Array;
+}
+
+export interface ServerContext {
+	readonly db: Datastore;
+	readonly adminpwsalt: Uint8Array;
+	readonly adminpwhash: Uint8Array;
+	readonly basepath: string;
+	readonly vapidSubject: string;
+	readonly trustProxy: boolean;
+	readonly maxBodyBytes: number;
+	readonly corsOrigin: string;
+	readonly sseBroker: SseBroker;
+	readonly defaultAppFiles: Map<string, DefaultAppFile>;
+	defaultAppVersion: string;
+	readonly pushFetchFn?: typeof fetch;
+	readonly watcherFetchFn?: typeof fetch;
+	readonly resolveDnsFn?: DnsResolverFn;
+	readonly watcherTimeoutMs?: number;
+	corsHeaders(extra?: Record<string, string>): Record<string, string>;
+	preflightResp(methods: string): Response;
+	ensureVapidKeys(): Promise<VapidKeys>;
+	checkDeviceAuth(
+		wiki: Wiki,
+		data?: Record<string, unknown>,
+		headers?: Headers,
+		options?: { allowUnregistered?: boolean },
+	): { ok: true; deviceId?: string } | { ok: false; response: Response };
+	mintPairingTicket(token: string): { ticket: string; expiresAt: number };
+	consumePairingTicket(ticket: unknown, token: string): boolean;
+	isAdminVerifySaturated(): boolean;
+	adminPasswordCorrect(atoken: string): Promise<boolean>;
+}
+
+export function normalizeBasepath(raw: string): string {
+	let bp = raw.trim();
+	while (bp.endsWith('/')) bp = bp.slice(0, -1);
+	if (!bp) return '';
+	if (!bp.startsWith('/')) bp = '/' + bp;
+	return bp;
+}
+
+export function stripWeak(x: string | null): string | null {
+	return x && (x.startsWith('W/') ? x.slice(2) : x);
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+	const da = createHash('sha256').update(a).digest();
+	const db = createHash('sha256').update(b).digest();
+	return timingSafeEqual(da, db) && a.length === b.length;
+}
+
+export function isValidAuthcode(x: unknown): x is string {
+	return typeof x === 'string' && x.length > 0 && x.length <= MAX_AUTHCODE_LENGTH;
+}
+
+export function hashDeviceSecret(secret: string): string {
+	return createHash('sha256').update(secret).digest('hex');
+}
+
+export function extractDeviceCredentials(
+	data?: Record<string, unknown>,
+	headers?: Headers,
+): { deviceId: string | undefined; deviceSecret: string | undefined } {
+	const headerId = headers?.get('x-tiddlypwa-device-id')?.trim();
+	const bodyId = typeof data?.deviceId === 'string' ? data.deviceId.trim() : undefined;
+	const headerSecret = headers?.get('x-tiddlypwa-device-secret') ?? undefined;
+	const bodySecret = typeof data?.deviceSecret === 'string' ? data.deviceSecret : undefined;
+	return {
+		deviceId: headerId || bodyId || undefined,
+		deviceSecret: headerSecret || bodySecret || undefined,
+	};
+}
+
+export function extractOrigin(headers?: Headers, browserToken?: unknown): string {
+	const headerClientId = headers?.get('x-client-id')?.trim();
+	if (headerClientId) return headerClientId.slice(0, 128);
+	if (typeof browserToken === 'string' && browserToken.trim()) {
+		return browserToken.trim().slice(0, 128);
+	}
+	return '';
+}
+
+export function supportsEncoding(headers: Headers, enc: string): boolean {
+	return !!headers.get('accept-encoding')?.split(',').find((x) => x.trim().split(';')[0] === enc);
+}
+
+export function processEtag(etag: Uint8Array, headers: Headers): [boolean, string] {
+	const supportsBrotli = supportsEncoding(headers, 'br');
+	return [supportsBrotli, '"' + encodeBase64Url(etag) + (supportsBrotli ? '-b' : '-x') + '"'];
+}
+
+export async function readJsonBounded(req: Request, maxBytes: number): Promise<unknown> {
+	const clHeader = req.headers.get('content-length');
+	if (clHeader !== null) {
+		const cl = Number(clHeader);
+		if (Number.isFinite(cl) && cl > maxBytes) {
+			await req.body?.cancel().catch(() => {});
+			throw new BodyTooLargeError();
+		}
+	}
+	if (!req.body) {
+		throw new SyntaxError('Empty request body');
+	}
+	const reader = req.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value && value.byteLength > 0) {
+				total += value.byteLength;
+				if (total > maxBytes) {
+					await reader.cancel().catch(() => {});
+					throw new BodyTooLargeError();
+				}
+				chunks.push(value);
+			}
+		}
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch (_e) {
+			// ignore
+		}
+	}
+	const buf = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		buf.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return JSON.parse(utfdec.decode(buf));
+}
+
+export function parseDeviceEncryptedMeta(
+	encMetaIv: unknown,
+	encMetaCt: unknown,
+	required: boolean,
+): { ok: true; iv: Uint8Array | null; ct: Uint8Array | null } | { ok: false } {
+	const hasIv = encMetaIv !== undefined && encMetaIv !== null;
+	const hasCt = encMetaCt !== undefined && encMetaCt !== null;
+	if (!hasIv && !hasCt) {
+		return required ? { ok: false } : { ok: true, iv: null, ct: null };
+	}
+	if (!hasIv || !hasCt || typeof encMetaIv !== 'string' || typeof encMetaCt !== 'string') {
+		return { ok: false };
+	}
+	try {
+		const iv = decodeBase64(encMetaIv);
+		const ct = decodeBase64(encMetaCt);
+		if (iv.byteLength !== 12 || ct.byteLength < 16 || ct.byteLength > MAX_DEVICE_META_CT_BYTES) {
+			return { ok: false };
+		}
+		return { ok: true, iv, ct };
+	} catch (_e) {
+		return { ok: false };
+	}
+}
+
+function isValidBase64ByteLength(val: unknown, expectedBytes: number): boolean {
+	if (typeof val !== 'string' || val.length === 0 || val.length > 512) return false;
+	try {
+		return decodeBase64(val).byteLength === expectedBytes;
+	} catch (_e) {
+		return false;
+	}
+}
+
+function isValidBase64ByteRange(val: unknown, minBytes: number, maxBytes: number): boolean {
+	if (typeof val !== 'string' || val.length === 0 || val.length > 4096) return false;
+	try {
+		const len = decodeBase64(val).byteLength;
+		return len >= minBytes && len <= maxBytes;
+	} catch (_e) {
+		return false;
+	}
+}
+
+function validateEnvelopeSlot(slot: unknown): { salt: string; iv: string; wrappedDek: string } | null {
+	if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return null;
+	const s = slot as Record<string, unknown>;
+	if (typeof s.salt !== 'string' || typeof s.iv !== 'string' || typeof s.wrappedDek !== 'string') {
+		return null;
+	}
+	if (
+		!isValidBase64ByteRange(s.salt, 16, 64) ||
+		!isValidBase64ByteLength(s.iv, 12) ||
+		!isValidBase64ByteLength(s.wrappedDek, 48)
+	) {
+		return null;
+	}
+	return { salt: s.salt, iv: s.iv, wrappedDek: s.wrappedDek };
+}
+
+function validatePrfSlot(slot: unknown): Record<string, unknown> | null {
+	if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return null;
+	const s = slot as Record<string, unknown>;
+	if (s.label !== undefined) return null;
+	if (typeof s.slotId !== 'string' || !PRF_SLOT_ID_RE.test(s.slotId)) return null;
+	if (
+		typeof s.credId !== 'string' || !isValidBase64ByteRange(s.credId, 1, 1024) ||
+		typeof s.prfSalt !== 'string' || !isValidBase64ByteLength(s.prfSalt, 32) ||
+		typeof s.iv !== 'string' || !isValidBase64ByteLength(s.iv, 12) ||
+		typeof s.wrappedDek !== 'string' || !isValidBase64ByteLength(s.wrappedDek, 48)
+	) {
+		return null;
+	}
+	if (typeof s.createdAt !== 'number' || !Number.isSafeInteger(s.createdAt) || s.createdAt < 0) {
+		return null;
+	}
+	if (s.synced !== undefined && typeof s.synced !== 'boolean') return null;
+	let transports: string[] | undefined;
+	if (s.transports !== undefined) {
+		if (!Array.isArray(s.transports) || s.transports.length > 8) return null;
+		transports = [];
+		for (const t of s.transports) {
+			if (typeof t !== 'string' || !PRF_TRANSPORT_RE.test(t)) return null;
+			transports.push(t);
+		}
+	}
+	const hasLabelIv = s.labelIv !== undefined && s.labelIv !== null;
+	const hasLabelCt = s.labelCt !== undefined && s.labelCt !== null;
+	if (hasLabelIv !== hasLabelCt) return null;
+	if (hasLabelIv) {
+		if (
+			typeof s.labelIv !== 'string' || !isValidBase64ByteLength(s.labelIv, 12) ||
+			typeof s.labelCt !== 'string' || !isValidBase64ByteRange(s.labelCt, 16, MAX_PRF_LABEL_CT_BYTES)
+		) {
+			return null;
+		}
+	}
+	const canonical: Record<string, unknown> = {
+		slotId: s.slotId,
+		credId: s.credId,
+		prfSalt: s.prfSalt,
+		iv: s.iv,
+		wrappedDek: s.wrappedDek,
+		createdAt: s.createdAt,
+	};
+	if (s.synced !== undefined) canonical.synced = s.synced;
+	if (transports !== undefined) canonical.transports = transports;
+	if (hasLabelIv) {
+		canonical.labelIv = s.labelIv;
+		canonical.labelCt = s.labelCt;
+	}
+	return canonical;
+}
+
+export function validateKeyEnvelopeV2(
+	envelope: unknown,
+): { valid: true; serialized: string; passphraseSalt: string } | { valid: false } {
+	if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+		return { valid: false };
+	}
+	const env = envelope as Record<string, unknown>;
+	if (env.version !== 2) return { valid: false };
+	if (!env.kdf || typeof env.kdf !== 'object' || Array.isArray(env.kdf)) return { valid: false };
+	const kdf = env.kdf as Record<string, unknown>;
+	if (
+		typeof kdf.m !== 'number' || !Number.isInteger(kdf.m) || kdf.m < 1024 || kdf.m > (1 << 22) ||
+		typeof kdf.t !== 'number' || !Number.isInteger(kdf.t) || kdf.t < 1 || kdf.t > 100 ||
+		typeof kdf.p !== 'number' || !Number.isInteger(kdf.p) || kdf.p < 1 || kdf.p > 16
+	) {
+		return { valid: false };
+	}
+	const passphraseSlot = validateEnvelopeSlot(env.passphraseSlot);
+	if (!passphraseSlot) return { valid: false };
+	let recoverySlot: { salt: string; iv: string; wrappedDek: string } | null = null;
+	if (env.recoverySlot !== null && env.recoverySlot !== undefined) {
+		recoverySlot = validateEnvelopeSlot(env.recoverySlot);
+		if (!recoverySlot) return { valid: false };
+	}
+	let prfSlots: Record<string, unknown>[] | undefined;
+	if (env.prfSlots !== undefined) {
+		if (!Array.isArray(env.prfSlots) || env.prfSlots.length > MAX_PRF_SLOTS) return { valid: false };
+		prfSlots = [];
+		const seenSlotIds = new Set<string>();
+		for (const rawSlot of env.prfSlots) {
+			const cleanSlot = validatePrfSlot(rawSlot);
+			if (!cleanSlot) return { valid: false };
+			const sid = cleanSlot.slotId as string;
+			if (seenSlotIds.has(sid)) return { valid: false };
+			seenSlotIds.add(sid);
+			prfSlots.push(cleanSlot);
+		}
+	}
+	const canonical = {
+		version: 2,
+		kdf: {
+			alg: typeof kdf.alg === 'string' && kdf.alg ? kdf.alg : 'argon2id',
+			m: kdf.m,
+			t: kdf.t,
+			p: kdf.p,
+		},
+		passphraseSlot,
+		recoverySlot,
+		...(prfSlots !== undefined ? { prfSlots } : {}),
+	};
+	const serialized = JSON.stringify(canonical);
+	if (utfenc.encode(serialized).byteLength > MAX_KEY_ENVELOPE_BYTES) {
+		return { valid: false };
+	}
+	return { valid: true, serialized, passphraseSalt: passphraseSlot.salt };
+}
+
+export function parseStoredKeyEnvelope(raw: string | null | undefined): unknown {
+	if (!raw) return null;
+	try {
+		return JSON.parse(raw);
+	} catch (_e) {
+		return null;
+	}
+}
+
+export function lookupWiki(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	errCode: 'EAUTH' | 'EEXIST',
+): { ok: true; wiki: Wiki; token: string } | { ok: false; response: Response } {
+	const token = data.token;
+	if (typeof token !== 'string' || !token) {
+		return {
+			ok: false,
+			response: Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 }),
+		};
+	}
+	const wiki = ctx.db.getWiki(token);
+	if (!wiki) {
+		return {
+			ok: false,
+			response: Response.json(
+				{ error: errCode },
+				{ headers: ctx.corsHeaders(), status: errCode === 'EAUTH' ? 401 : 404 },
+			),
+		};
+	}
+	return { ok: true, wiki, token };
+}
+
+export function requireWikiAndDeviceAuth(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+	options: { allowUnregistered?: boolean } = {},
+): { ok: true; wiki: Wiki; token: string; authcode: string; deviceId?: string } | { ok: false; response: Response } {
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found;
+	const { authcode } = data;
+	if (!isValidAuthcode(authcode)) {
+		return {
+			ok: false,
+			response: Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 }),
+		};
+	}
+	if (found.wiki.authcode && !constantTimeEqual(authcode, found.wiki.authcode)) {
+		return {
+			ok: false,
+			response: Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }),
+		};
+	}
+	const devCheck = ctx.checkDeviceAuth(found.wiki, data, headers, options);
+	if (!devCheck.ok) return devCheck;
+	return { ok: true, wiki: found.wiki, token: found.token, authcode, deviceId: devCheck.deviceId };
+}
+
+export function encodeDeviceMetaFields(
+	iv: Uint8Array | null | undefined,
+	ct: Uint8Array | null | undefined,
+): { encMetaIv: string | null; encMetaCt: string | null } {
+	return {
+		encMetaIv: iv ? encodeBase64(iv) : null,
+		encMetaCt: ct ? encodeBase64(ct) : null,
+	};
+}

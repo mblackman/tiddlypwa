@@ -415,12 +415,14 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		// Open with current v0.5.0 SQLiteDatastore to trigger in-place migration.
 		migratedDb = new SQLiteDatastore(dbPath);
 
-		// Schema upgraded cleanly to user_version = 8 with v0.5.0+ columns added.
+		// Schema upgraded cleanly to user_version = 10 with v0.5.0+ and Sync v2 columns added.
 		const verAfter = migratedDb.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(verAfter, 8);
+		assertEquals(verAfter, 10);
 		const colsAfter = migratedDb.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
 		assertEquals(colsAfter.includes('key_envelope'), true);
 		assertEquals(colsAfter.includes('key_envelope_version'), true);
+		assertEquals(colsAfter.includes('next_seq'), true);
+		assertEquals(colsAfter.includes('min_retained_seq'), true);
 
 		// Existing wiki metadata preserved and new key_envelope columns defaulted cleanly.
 		const wikiA = migratedDb.getWiki(fx.tokenA);
@@ -477,31 +479,30 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		assertEquals(wikiBTiddler?.ct, fx.tiddlerWikiB.ct);
 		assertEquals(wikiBTiddler?.deleted, false);
 
-		// Storage change-feed APIs return all rows in order.
-		const sinceRows = Array.from(migratedDb.tiddlersChangedSince(fx.tokenA, new Date(0)));
+		// Storage change-feed APIs return all rows in monotonic server_seq order.
+		const sinceRows = migratedDb.tiddlersChangedSinceSeq(fx.tokenA, 0, Number.MAX_SAFE_INTEGER, 10);
 		assertEquals(sinceRows.length, 3);
 		assertEquals(sinceRows.map((r) => r.mtime.getTime()), [
 			fx.tiddlerNormal.mtimeMs,
 			fx.tiddlerWithBlob.mtimeMs,
 			fx.tiddlerTombstone.mtimeMs,
 		]);
-		const pagedRows = migratedDb.tiddlersChangedPage(fx.tokenA, 0, null, fx.tiddlerTombstone.mtimeMs, 10);
-		assertEquals(pagedRows.length, 3);
 		assertEquals(migratedDb.maxMtime(fx.tokenA), fx.tiddlerTombstone.mtimeMs);
 
-		// App file blob preserved and readable.
-		assertEquals(migratedDb.fileExists(fx.appFile.etag), true);
-		const fileExact = migratedDb.getExactWikiFile(fx.tokenA, fx.appFile.name);
-		assertEquals(fileExact?.etag, fx.appFile.etag);
-		assertEquals(fileExact?.rawsize, fx.appFile.rawsize);
-		assertEquals(fileExact?.ctype, fx.appFile.ctype);
-		assertEquals(fileExact?.body, fx.appFile.body);
-		const fileByPrefix = migratedDb.getWikiFile(fx.halfTokenA, fx.appFile.name);
-		assertEquals(fileByPrefix?.body, fx.appFile.body);
+		// Retired files/wikifiles/wiki_plugins tables dropped during v10 migration.
+		const droppedTables = migratedDb.query<[string]>(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'wikifiles', 'wiki_plugins')`,
+		);
+		assertEquals(droppedTables.length, 0);
+		// Monotonic server_seq backfilled in (mtime, thash) order.
+		assertEquals(migratedDb.getWikiSeqState(fx.tokenA).nextSeq, 3);
+		assertEquals(normal?.serverSeq, 1);
+		assertEquals(withBlob?.serverSeq, 2);
+		assertEquals(tombstone?.serverSeq, 3);
 
 		// Server config and ancillary tables preserved.
 		assertEquals(migratedDb.getTombstoneHorizon(), fx.serverTombstoneHorizon);
-		assertEquals(migratedDb.getWikiTombstoneHorizon(fx.tokenA), fx.wikiATombstoneHorizon);
+		assertEquals(migratedDb.getWiki(fx.tokenA)?.tombstone_horizon, fx.wikiATombstoneHorizon);
 		assertEquals(migratedDb.listPushSubscriptions(fx.tokenA).length, 1);
 		assertEquals(migratedDb.getWatcherModule(fx.tokenA, 'watcher-v041')?.state_json, '{"cursor":42}');
 		assertEquals(migratedDb.listPendingPatches(fx.tokenA).length, 1);
@@ -520,7 +521,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		migratedDb.checkpointAndClose();
 		migratedDb = null;
 		reopenedDb = new SQLiteDatastore(dbPath);
-		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 8);
+		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 10);
 		assertEquals(reopenedDb.getTiddler(fx.tokenA, fx.tiddlerWithBlob.thash)?.sbct, fx.tiddlerWithBlob.sbct);
 		assertEquals(reopenedDb.getWiki(fx.tokenA)?.key_envelope_version, 1);
 	} finally {
@@ -577,76 +578,93 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		);
 		assertEquals(regResp.status, 200);
 
-		// 2. Full sync from epoch returns all existing v1 tiddlers, separate-body blobs, and tombstones.
+		// 2. Full sync_pull from sinceSeq: 0 returns all existing v1 tiddlers, separate-body blobs, and tombstones.
 		const syncReadResp = await app.handle(
 			new Request('http://example.com/tid.dly', {
 				method: 'POST',
 				body: JSON.stringify({
 					tiddlypwa: 1,
-					op: 'sync',
+					op: 'sync_pull',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
 					deviceId: devId,
 					deviceSecret: devSecret,
-					now: new Date().toISOString(),
-					lastSync: new Date(0).toISOString(),
-					clientChanges: [],
+					sinceSeq: 0,
+					includeBlobs: true,
 				}),
 			}),
 		);
 		assertEquals(syncReadResp.status, 200);
 		const syncRead = await syncReadResp.json() as {
-			serverChanges: Array<{
+			headSeq: number;
+			nextSeq: number;
+			hasMore: boolean;
+			changes: Array<{
 				thash: string;
 				iv: string | null;
 				ct: string | null;
 				sbiv: string | null;
 				sbct: string | null;
+				hasBlob: boolean;
+				blobSize: number;
 				mtime: string;
 				deleted: boolean;
+				serverSeq: number;
 			}>;
 			pendingPatches?: Array<{ patchId: string }>;
 		};
 
-		assertEquals(syncRead.serverChanges.length, 3);
+		assertEquals(syncRead.changes.length, 3);
+		assertEquals(syncRead.headSeq, 3);
+		assertEquals(syncRead.nextSeq, 3);
+		assertEquals(syncRead.hasMore, false);
 
-		const normalChange = syncRead.serverChanges.find((c) => c.thash === encodeBase64(fx.tiddlerNormal.thash));
+		const normalChange = syncRead.changes.find((c) => c.thash === encodeBase64(fx.tiddlerNormal.thash));
 		assertEquals(normalChange, {
 			thash: encodeBase64(fx.tiddlerNormal.thash),
 			iv: encodeBase64(fx.tiddlerNormal.iv),
 			ct: encodeBase64(fx.tiddlerNormal.ct),
 			sbiv: null,
 			sbct: null,
+			hasBlob: false,
+			blobSize: 0,
 			mtime: new Date(fx.tiddlerNormal.mtimeMs).toISOString(),
 			deleted: false,
+			serverSeq: 1,
 		});
 
-		const blobChange = syncRead.serverChanges.find((c) => c.thash === encodeBase64(fx.tiddlerWithBlob.thash));
+		const blobChange = syncRead.changes.find((c) => c.thash === encodeBase64(fx.tiddlerWithBlob.thash));
 		assertEquals(blobChange, {
 			thash: encodeBase64(fx.tiddlerWithBlob.thash),
 			iv: encodeBase64(fx.tiddlerWithBlob.iv),
 			ct: encodeBase64(fx.tiddlerWithBlob.ct),
 			sbiv: encodeBase64(fx.tiddlerWithBlob.sbiv),
 			sbct: encodeBase64(fx.tiddlerWithBlob.sbct),
+			hasBlob: true,
+			blobSize: fx.tiddlerWithBlob.sbct.byteLength,
 			mtime: new Date(fx.tiddlerWithBlob.mtimeMs).toISOString(),
 			deleted: false,
+			serverSeq: 2,
 		});
 
-		const tombstoneChange = syncRead.serverChanges.find((c) => c.thash === encodeBase64(fx.tiddlerTombstone.thash));
+		const tombstoneChange = syncRead.changes.find((c) => c.thash === encodeBase64(fx.tiddlerTombstone.thash));
 		assertEquals(tombstoneChange, {
 			thash: encodeBase64(fx.tiddlerTombstone.thash),
 			iv: null,
 			ct: null,
 			sbiv: null,
 			sbct: null,
+			hasBlob: false,
+			blobSize: 0,
 			mtime: new Date(fx.tiddlerTombstone.mtimeMs).toISOString(),
 			deleted: true,
+			serverSeq: 3,
 		});
 
 		assertEquals(syncRead.pendingPatches?.length, 1);
 		assertEquals(syncRead.pendingPatches?.[0].patchId, 'patch-v041-1');
 
-		// 3. Writing a new tiddler via sync on the migrated DB succeeds and is readable back.
+		// 3. Writing a new tiddler via sync_push on the migrated DB succeeds and is readable back via sync_pull.
 		const newThash = encodeBase64(makeBytes(201, 32));
 		const newIv = encodeBase64(makeBytes(211, 12));
 		const newCt = encodeBase64(makeBytes(221, 48));
@@ -655,51 +673,51 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 				method: 'POST',
 				body: JSON.stringify({
 					tiddlypwa: 1,
-					op: 'sync',
+					op: 'sync_push',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
 					deviceId: devId,
 					deviceSecret: devSecret,
-					now: new Date().toISOString(),
-					lastSync: new Date(fx.tiddlerTombstone.mtimeMs).toISOString(),
-					clientChanges: [
-						{ thash: newThash, iv: newIv, ct: newCt, baseMtime: null },
+					changes: [
+						{ thash: newThash, iv: newIv, ct: newCt, baseSeq: null },
 					],
 				}),
 			}),
 		);
 		assertEquals(syncWriteResp.status, 200);
 		const syncWrite = await syncWriteResp.json() as {
-			successes: Array<{ thash: string; mtime: string }>;
-			serverChanges: unknown[];
+			committed: Array<{ thash: string; mtime: string; serverSeq: number }>;
+			conflicts: unknown[];
+			headSeq: number;
 		};
-		assertEquals(syncWrite.successes.length, 1);
-		assertEquals(syncWrite.successes[0].thash, newThash);
-		assertEquals(syncWrite.serverChanges.length, 0);
+		assertEquals(syncWrite.committed.length, 1);
+		assertEquals(syncWrite.committed[0].thash, newThash);
+		assertEquals(syncWrite.committed[0].serverSeq, 4);
+		assertEquals(syncWrite.headSeq, 4);
+		assertEquals(syncWrite.conflicts.length, 0);
 
 		const syncDeltaResp = await app.handle(
 			new Request('http://example.com/tid.dly', {
 				method: 'POST',
 				body: JSON.stringify({
 					tiddlypwa: 1,
-					op: 'sync',
+					op: 'sync_pull',
 					token: fx.tokenA,
 					authcode: fx.authcodeA,
 					deviceId: devId,
 					deviceSecret: devSecret,
-					now: new Date().toISOString(),
-					lastSync: new Date(fx.tiddlerTombstone.mtimeMs).toISOString(),
-					clientChanges: [],
+					sinceSeq: 3,
 				}),
 			}),
 		);
 		const syncDelta = await syncDeltaResp.json() as {
-			serverChanges: Array<{ thash: string; iv: string; ct: string }>;
+			changes: Array<{ thash: string; iv: string; ct: string; serverSeq: number }>;
 		};
-		assertEquals(syncDelta.serverChanges.length, 1);
-		assertEquals(syncDelta.serverChanges[0].thash, newThash);
-		assertEquals(syncDelta.serverChanges[0].iv, newIv);
-		assertEquals(syncDelta.serverChanges[0].ct, newCt);
+		assertEquals(syncDelta.changes.length, 1);
+		assertEquals(syncDelta.changes[0].thash, newThash);
+		assertEquals(syncDelta.changes[0].iv, newIv);
+		assertEquals(syncDelta.changes[0].ct, newCt);
+		assertEquals(syncDelta.changes[0].serverSeq, 4);
 	} finally {
 		db?.checkpointAndClose();
 		Deno.removeSync(dir, { recursive: true });
@@ -721,7 +739,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		// 1. Direct verify on live migrated DB in WAL mode.
 		const verifyLive = runVerify(dbPath);
 		assertEquals(verifyLive.ok, true);
-		assertEquals(verifyLive.schemaVersion, 8);
+		assertEquals(verifyLive.schemaVersion, 10);
 		assertEquals(verifyLive.integrityCheck, ['ok']);
 		assertEquals(verifyLive.foreignKeyViolations.length, 0);
 		assertEquals(verifyLive.wikis.length, 2);
@@ -730,13 +748,11 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		assertEquals(alphaLive?.activeTiddlers, 2);
 		assertEquals(alphaLive?.tombstones, 1);
 		assertEquals(alphaLive?.separateBodyBlobs, 1);
-		assertEquals(alphaLive?.appFiles, 1);
 
 		const betaLive = verifyLive.wikis.find((w) => w.tokenPrefix.startsWith('v041BetaToke'));
 		assertEquals(betaLive?.activeTiddlers, 1);
 		assertEquals(betaLive?.tombstones, 0);
 		assertEquals(betaLive?.separateBodyBlobs, 0);
-		assertEquals(betaLive?.appFiles, 0);
 
 		// 2. Direct online backup and verification of the resulting snapshot.
 		const backupRes = await runBackup({ dbPath, outPath: backupPath });
@@ -746,7 +762,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 
 		const verifyBackup = runVerify(backupPath);
 		assertEquals(verifyBackup.ok, true);
-		assertEquals(verifyBackup.schemaVersion, 8);
+		assertEquals(verifyBackup.schemaVersion, 10);
 		assertEquals(verifyBackup.integrityCheck, ['ok']);
 		assertEquals(verifyBackup.foreignKeyViolations.length, 0);
 		assertEquals(verifyBackup.wikis, verifyLive.wikis);
@@ -758,7 +774,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		assertEquals(backupExit, 0);
 		const verifyCliBackup = runVerify(cliBackupPath);
 		assertEquals(verifyCliBackup.ok, true);
-		assertEquals(verifyCliBackup.schemaVersion, 8);
+		assertEquals(verifyCliBackup.schemaVersion, 10);
 		assertEquals(verifyCliBackup.wikis, verifyLive.wikis);
 
 		// 4. Open backup snapshot with SQLiteDatastore and confirm exact data fidelity.
@@ -766,7 +782,6 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		assertEquals(backupDb.getTiddler(fx.tokenA, fx.tiddlerNormal.thash)?.ct, fx.tiddlerNormal.ct);
 		assertEquals(backupDb.getTiddler(fx.tokenA, fx.tiddlerWithBlob.thash)?.sbct, fx.tiddlerWithBlob.sbct);
 		assertEquals(backupDb.getTiddler(fx.tokenA, fx.tiddlerTombstone.thash)?.deleted, true);
-		assertEquals(backupDb.getExactWikiFile(fx.tokenA, fx.appFile.name)?.body, fx.appFile.body);
 	} finally {
 		backupDb?.checkpointAndClose();
 		migratedDb?.checkpointAndClose();

@@ -1,0 +1,533 @@
+import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
+import { decodeBase64Url } from '@std/encoding/base64url';
+import type { Datastore, Tiddler } from '../data.d.ts';
+import {
+	constantTimeEqual,
+	extractOrigin,
+	isValidAuthcode,
+	lookupWiki,
+	parseStoredKeyEnvelope,
+	processEtag,
+	requireWikiAndDeviceAuth,
+	type ServerContext,
+	validateKeyEnvelopeV2,
+} from './context.ts';
+
+export const MAX_SYNC_PUSH_CHANGES = 250;
+export const MAX_SYNC_PUSH_DECODED_BYTES = 16 * 1024 * 1024;
+export const MAX_SYNC_SINGLE_ITEM_DECODED_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_SYNC_PULL_LIMIT = 200;
+export const MAX_SYNC_PULL_LIMIT = 500;
+export const DEFAULT_SYNC_PULL_MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_SYNC_PULL_MAX_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_INLINE_BLOB_MAX_BYTES = 64 * 1024;
+export const MAX_GET_TIDDLERS = 50;
+
+export interface SerializedTiddlerRow {
+	thash: string;
+	iv: string | null;
+	ct: string | null;
+	sbiv: string | null;
+	sbct: string | null;
+	hasBlob: boolean;
+	blobSize: number;
+	mtime: string;
+	deleted: boolean;
+	serverSeq: number;
+}
+
+function serializeTiddlerRow(
+	tid: Tiddler,
+	opts: { includeBlobs: boolean; inlineBlobMaxBytes: number },
+): SerializedTiddlerRow {
+	const blobSize = tid.sbct ? tid.sbct.byteLength : 0;
+	const hasBlob = Boolean(tid.sbiv && tid.sbct);
+	const inlineBlob = hasBlob && (opts.includeBlobs || blobSize <= opts.inlineBlobMaxBytes);
+	return {
+		thash: encodeBase64(tid.thash),
+		iv: tid.iv ? encodeBase64(tid.iv) : null,
+		ct: tid.ct ? encodeBase64(tid.ct) : null,
+		sbiv: inlineBlob && tid.sbiv ? encodeBase64(tid.sbiv) : null,
+		sbct: inlineBlob && tid.sbct ? encodeBase64(tid.sbct) : null,
+		hasBlob,
+		blobSize,
+		mtime: tid.mtime.toISOString(),
+		deleted: tid.deleted,
+		serverSeq: tid.serverSeq ?? 0,
+	};
+}
+
+function estimateRowBytes(tid: Tiddler, opts: { includeBlobs: boolean; inlineBlobMaxBytes: number }): number {
+	const blobSize = tid.sbct ? tid.sbct.byteLength : 0;
+	const hasBlob = Boolean(tid.sbiv && tid.sbct);
+	const inlineBlob = hasBlob && (opts.includeBlobs || blobSize <= opts.inlineBlobMaxBytes);
+	const rawBytes = tid.thash.byteLength +
+		(tid.iv?.byteLength ?? 0) +
+		(tid.ct?.byteLength ?? 0) +
+		(inlineBlob ? (tid.sbiv?.byteLength ?? 0) + blobSize : 0);
+	// Base64 expansion (~4/3) + JSON field overhead
+	return Math.ceil(rawBytes * 1.35) + 192;
+}
+
+function validateAckPatches(ackPatches: unknown): ackPatches is string[] | undefined {
+	if (ackPatches === undefined) return true;
+	return Array.isArray(ackPatches) &&
+		ackPatches.length <= 500 &&
+		ackPatches.every((p) => typeof p === 'string' && p.length >= 1 && p.length <= 256);
+}
+
+export function handleSyncPush(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers: Headers,
+): Response {
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
+	const { browserToken, authcode, salt, changes, ackPatches } = data;
+	if (
+		!isValidAuthcode(authcode) ||
+		(salt !== undefined && salt !== null && (typeof salt !== 'string' || salt.length > 256)) ||
+		!Array.isArray(changes) || changes.length > MAX_SYNC_PUSH_CHANGES ||
+		!validateAckPatches(ackPatches)
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	const devCheck = ctx.checkDeviceAuth(wiki, data, headers);
+	if (!devCheck.ok) return devCheck.response;
+
+	const maxDecodedBytes = changes.length === 1 ? MAX_SYNC_SINGLE_ITEM_DECODED_BYTES : MAX_SYNC_PUSH_DECODED_BYTES;
+	const decodedChanges: Tiddler[] = [];
+	const seenThashes = new Set<string>();
+	let decodedTotalBytes = 0;
+
+	try {
+		for (const rawChange of changes) {
+			if (!rawChange || typeof rawChange !== 'object' || typeof rawChange.thash !== 'string') {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			const { thash, iv, ct, sbiv, sbct, mtime, deleted, baseSeq, baseMtime, retainPayload } = rawChange as Record<
+				string,
+				unknown
+			>;
+			const decodedThash = decodeBase64(thash as string);
+			if (decodedThash.byteLength < 1 || decodedThash.byteLength > 64) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			const canonicalThash = encodeBase64(decodedThash);
+			if (seenThashes.has(canonicalThash)) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			seenThashes.add(canonicalThash);
+
+			const decodedIv = typeof iv === 'string' && iv.length > 0 ? decodeBase64(iv) : undefined;
+			const decodedCt = typeof ct === 'string' && ct.length > 0 ? decodeBase64(ct) : undefined;
+			const decodedSbiv = typeof sbiv === 'string' && sbiv.length > 0 ? decodeBase64(sbiv) : undefined;
+			const decodedSbct = typeof sbct === 'string' && sbct.length > 0 ? decodeBase64(sbct) : undefined;
+			if (
+				(decodedIv && (decodedIv.byteLength < 1 || decodedIv.byteLength > 64)) ||
+				(decodedSbiv && (decodedSbiv.byteLength < 1 || decodedSbiv.byteLength > 64))
+			) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			decodedTotalBytes += decodedThash.byteLength + (decodedIv?.byteLength ?? 0) +
+				(decodedCt?.byteLength ?? 0) + (decodedSbiv?.byteLength ?? 0) + (decodedSbct?.byteLength ?? 0);
+			if (decodedTotalBytes > maxDecodedBytes) {
+				return Response.json({ error: 'ETOOLARGE' }, { headers: ctx.corsHeaders(), status: 413 });
+			}
+
+			const itemMtime = mtime ? new Date(mtime as string | number) : new Date(0);
+			if (!Number.isFinite(itemMtime.getTime())) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+
+			let itemBaseSeq: number | null | undefined;
+			if (baseSeq === null) {
+				itemBaseSeq = null;
+			} else if (baseSeq !== undefined) {
+				if (typeof baseSeq !== 'number' || !Number.isInteger(baseSeq) || baseSeq < 0) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+				itemBaseSeq = baseSeq;
+			}
+
+			let itemBaseMtime: Date | null | undefined;
+			if (baseMtime === null) {
+				itemBaseMtime = null;
+			} else if (baseMtime !== undefined) {
+				itemBaseMtime = new Date(baseMtime as string | number);
+				if (!Number.isFinite(itemBaseMtime.getTime())) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+			}
+
+			const isDeleted = Boolean(deleted);
+			const wantRetainPayload = isDeleted && Boolean(retainPayload);
+			decodedChanges.push({
+				thash: decodedThash,
+				iv: isDeleted && !wantRetainPayload ? undefined : decodedIv,
+				ct: isDeleted && !wantRetainPayload ? undefined : decodedCt,
+				sbiv: isDeleted && !wantRetainPayload ? undefined : decodedSbiv,
+				sbct: isDeleted && !wantRetainPayload ? undefined : decodedSbct,
+				mtime: itemMtime,
+				deleted: isDeleted,
+				baseSeq: itemBaseSeq,
+				baseMtime: itemBaseMtime,
+				retainPayload: wantRetainPayload,
+			});
+		}
+	} catch (_e) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	let authFailed = false;
+	let hasWritten = false;
+	let headSeq = 0;
+	const committed: Array<{ thash: string; mtime: string; serverSeq: number }> = [];
+	const conflicts: Array<{ thash: string; serverRow: SerializedTiddlerRow | null }> = [];
+
+	ctx.db.transaction(() => {
+		const freshWiki = ctx.db.getWiki(token);
+		if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
+			authFailed = true;
+			return;
+		}
+		if (!freshWiki.authcode) ctx.db.bindWikiAuthcodeIfUnset(token, authcode);
+		if (!freshWiki.salt && typeof salt === 'string' && salt.length > 0) {
+			ctx.db.bindWikiSaltIfUnset(token, salt);
+		}
+		if (Array.isArray(ackPatches) && ackPatches.length > 0) {
+			ctx.db.deletePendingPatches(token, ackPatches);
+		}
+
+		const batchWriteTimeMs = Math.max(Date.now(), ctx.db.maxMtime(token) + 1);
+		for (const change of decodedChanges) {
+			const res = ctx.db.upsertTiddler(token, change, batchWriteTimeMs);
+			const b64hash = encodeBase64(change.thash);
+			if (res.conflict) {
+				const current = ctx.db.getTiddler(token, change.thash);
+				conflicts.push({
+					thash: b64hash,
+					serverRow: current
+						? serializeTiddlerRow(current, { includeBlobs: true, inlineBlobMaxBytes: Infinity })
+						: null,
+				});
+			} else if (res.success) {
+				hasWritten = true;
+				committed.push({
+					thash: b64hash,
+					mtime: new Date(res.mtime ?? batchWriteTimeMs).toISOString(),
+					serverSeq: res.serverSeq ?? 0,
+				});
+			}
+		}
+		headSeq = ctx.db.getWikiSeqState(token).nextSeq;
+	});
+
+	if (authFailed) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	if (hasWritten) {
+		ctx.sseBroker.notify(token, extractOrigin(headers, browserToken));
+	}
+
+	return Response.json(
+		{ committed, conflicts, headSeq },
+		{
+			headers: ctx.corsHeaders({ 'x-server-time': new Date().toISOString() }),
+			status: 200,
+		},
+	);
+}
+
+export function handleSyncPull(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers: Headers,
+): Response {
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
+	const {
+		authcode,
+		salt,
+		sinceSeq,
+		maxSeq,
+		limit,
+		maxBytes,
+		includeBlobs,
+		inlineBlobMaxBytes,
+		ackPatches,
+	} = data;
+
+	if (
+		!isValidAuthcode(authcode) ||
+		(salt !== undefined && salt !== null && (typeof salt !== 'string' || salt.length > 256)) ||
+		typeof sinceSeq !== 'number' || !Number.isInteger(sinceSeq) || sinceSeq < 0 ||
+		(maxSeq !== undefined && (typeof maxSeq !== 'number' || !Number.isInteger(maxSeq) || maxSeq < 0)) ||
+		(limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)) ||
+		(maxBytes !== undefined && (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes < 1)) ||
+		(inlineBlobMaxBytes !== undefined &&
+			(typeof inlineBlobMaxBytes !== 'number' || !Number.isFinite(inlineBlobMaxBytes) || inlineBlobMaxBytes < 0)) ||
+		!validateAckPatches(ackPatches)
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	const devCheck = ctx.checkDeviceAuth(wiki, data, headers);
+	if (!devCheck.ok) return devCheck.response;
+
+	const effectiveLimit = Math.min(Math.max(1, limit ?? DEFAULT_SYNC_PULL_LIMIT), MAX_SYNC_PULL_LIMIT);
+	const effectiveMaxBytes = Math.min(
+		Math.max(64 * 1024, maxBytes ?? DEFAULT_SYNC_PULL_MAX_BYTES),
+		MAX_SYNC_PULL_MAX_BYTES,
+	);
+	const serializeOpts = {
+		includeBlobs: Boolean(includeBlobs),
+		inlineBlobMaxBytes: inlineBlobMaxBytes ?? DEFAULT_INLINE_BLOB_MAX_BYTES,
+	};
+
+	const defaultApp = ctx.defaultAppFiles.get('app.html');
+	const [_, appEtag] = defaultApp ? processEtag(decodeBase64Url(defaultApp.etag), headers) : [null, null];
+
+	let authFailed = false;
+	let headSeq = 0;
+	let nextSeq = sinceSeq;
+	let hasMore = false;
+	let resetRequired = false;
+	let snapshotSeq: number | undefined;
+	let liveThashes: string[] | undefined;
+	const changes: SerializedTiddlerRow[] = [];
+	let pendingPatches: Array<{ patchId: string; watcherId: string; patch: unknown; createdAt: number }> = [];
+	let syncKeyEnvelope: unknown = null;
+	let syncKeyEnvelopeVersion = 0;
+
+	ctx.db.transaction(() => {
+		const freshWiki = ctx.db.getWiki(token);
+		if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
+			authFailed = true;
+			return;
+		}
+		if (freshWiki.key_envelope) {
+			syncKeyEnvelope = parseStoredKeyEnvelope(freshWiki.key_envelope);
+			syncKeyEnvelopeVersion = freshWiki.key_envelope_version ?? 0;
+		}
+		if (!freshWiki.authcode) ctx.db.bindWikiAuthcodeIfUnset(token, authcode);
+		if (!freshWiki.salt && typeof salt === 'string' && salt.length > 0) {
+			ctx.db.bindWikiSaltIfUnset(token, salt);
+		}
+		if (Array.isArray(ackPatches) && ackPatches.length > 0) {
+			ctx.db.deletePendingPatches(token, ackPatches);
+		}
+
+		const seqState = ctx.db.getWikiSeqState(token);
+		headSeq = seqState.nextSeq;
+		resetRequired = maxSeq === undefined && sinceSeq > 0 && sinceSeq < seqState.minRetainedSeq;
+
+		let effectiveSinceSeq = sinceSeq;
+		let upperSeq = headSeq;
+		if (resetRequired) {
+			snapshotSeq = headSeq;
+			liveThashes = ctx.db.listLiveThashes(token).map((b) => encodeBase64(b));
+			effectiveSinceSeq = 0;
+			upperSeq = snapshotSeq;
+		} else if (typeof maxSeq === 'number' && maxSeq > 0) {
+			upperSeq = Math.min(maxSeq, headSeq);
+		}
+
+		const rows = ctx.db.tiddlersChangedSinceSeq(token, effectiveSinceSeq, upperSeq, effectiveLimit + 1);
+		let byteBudget = 0;
+		for (const row of rows) {
+			if (changes.length >= effectiveLimit) {
+				hasMore = true;
+				break;
+			}
+			const est = estimateRowBytes(row, serializeOpts);
+			if (changes.length > 0 && byteBudget + est > effectiveMaxBytes) {
+				hasMore = true;
+				break;
+			}
+			changes.push(serializeTiddlerRow(row, serializeOpts));
+			byteBudget += est;
+		}
+
+		if (hasMore && changes.length > 0) {
+			nextSeq = changes[changes.length - 1].serverSeq;
+		} else {
+			nextSeq = Math.max(effectiveSinceSeq, upperSeq);
+		}
+
+		const rawPatches = ctx.db.listPendingPatches(token);
+		if (rawPatches.length > 0) {
+			pendingPatches = rawPatches.map((row) => {
+				let parsed: unknown = null;
+				try {
+					parsed = JSON.parse(row.patch_json);
+				} catch (_e) {
+					parsed = null;
+				}
+				return {
+					patchId: row.patch_id,
+					watcherId: row.watcher_id,
+					patch: parsed,
+					createdAt: row.created_at,
+				};
+			});
+		}
+	});
+
+	if (authFailed) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+
+	const payload: Record<string, unknown> = {
+		appEtag,
+		headSeq,
+		nextSeq,
+		hasMore,
+		resetRequired,
+		changes,
+	};
+	if (resetRequired) {
+		payload.snapshotSeq = snapshotSeq;
+		payload.liveThashes = liveThashes;
+	}
+	if (pendingPatches.length > 0) {
+		payload.pendingPatches = pendingPatches;
+	}
+	if (syncKeyEnvelope !== null) {
+		payload.keyEnvelope = syncKeyEnvelope;
+		payload.keyEnvelopeVersion = syncKeyEnvelopeVersion;
+	}
+
+	return Response.json(payload, {
+		headers: ctx.corsHeaders({ 'x-server-time': new Date().toISOString() }),
+		status: 200,
+	});
+}
+
+export function handleGetTiddlers(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const { thashes } = data;
+	if (!Array.isArray(thashes) || thashes.length < 1 || thashes.length > MAX_GET_TIDDLERS) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const decodedThashes: Uint8Array[] = [];
+	const seen = new Set<string>();
+	try {
+		for (const raw of thashes) {
+			if (typeof raw !== 'string' || raw.length === 0) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			const decoded = decodeBase64(raw);
+			if (decoded.byteLength < 1 || decoded.byteLength > 64) {
+				return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			}
+			const canonical = encodeBase64(decoded);
+			if (seen.has(canonical)) continue;
+			seen.add(canonical);
+			decodedThashes.push(decoded);
+		}
+	} catch (_e) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const rows = ctx.db.getTiddlersByThashes(auth.token, decodedThashes);
+	const tiddlers = rows.map((row) => serializeTiddlerRow(row, { includeBlobs: true, inlineBlobMaxBytes: Infinity }));
+	return Response.json({ tiddlers }, { headers: ctx.corsHeaders(), status: 200 });
+}
+
+export function handleVerifyAuth(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
+	if (!auth.ok) return auth.response;
+	return Response.json({ ok: true, hasAuthcode: Boolean(auth.wiki.authcode) }, {
+		headers: ctx.corsHeaders(),
+		status: 200,
+	});
+}
+
+export function handleGetKeyEnvelope(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	return Response.json(
+		{
+			keyEnvelope: parseStoredKeyEnvelope(auth.wiki.key_envelope),
+			keyEnvelopeVersion: auth.wiki.key_envelope_version ?? 0,
+		},
+		{ headers: ctx.corsHeaders(), status: 200 },
+	);
+}
+
+export function handleUpdateKeyEnvelope(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	const { browserToken, keyEnvelope, expectedVersion } = data;
+	if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion) || expectedVersion < 0) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const validated = validateKeyEnvelopeV2(keyEnvelope);
+	if (!validated.valid) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	let authFailed = false;
+	let updateResult: ReturnType<Datastore['updateWikiKeyEnvelope']> | null = null;
+	ctx.db.transaction(() => {
+		const freshWiki = ctx.db.getWiki(auth.token);
+		if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(auth.authcode, freshWiki.authcode))) {
+			authFailed = true;
+			return;
+		}
+		if (!freshWiki.authcode) {
+			ctx.db.bindWikiAuthcodeIfUnset(auth.token, auth.authcode);
+		}
+		updateResult = ctx.db.updateWikiKeyEnvelope(
+			auth.token,
+			validated.serialized,
+			expectedVersion,
+			validated.passphraseSalt,
+		);
+	});
+	if (authFailed) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	const res = updateResult as ReturnType<Datastore['updateWikiKeyEnvelope']> | null;
+	if (!res || !res.ok) {
+		return Response.json(
+			{
+				error: 'ECONFLICT',
+				keyEnvelope: parseStoredKeyEnvelope(res && !res.ok ? res.currentEnvelope : null),
+				keyEnvelopeVersion: res && !res.ok ? res.currentVersion : 0,
+			},
+			{ headers: ctx.corsHeaders(), status: 409 },
+		);
+	}
+	ctx.sseBroker.notify(auth.token, extractOrigin(headers, browserToken));
+	return Response.json(
+		{ ok: true, keyEnvelopeVersion: res.version },
+		{ headers: ctx.corsHeaders(), status: 200 },
+	);
+}

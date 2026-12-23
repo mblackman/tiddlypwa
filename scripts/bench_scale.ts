@@ -894,65 +894,6 @@ export function percentile(sortedValues: number[], p: number): number {
 	return roundMs(sortedValues[idx]);
 }
 
-async function consumeStreamingSyncResponse(resp: Response): Promise<{
-	bytes: number;
-	tiddlerCount: number;
-	serverTime: string;
-	peakRssBytes: number;
-}> {
-	if (!resp.ok) {
-		const errBody = await resp.text().catch(() => '');
-		throw new Error(`Sync request failed with HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
-	}
-	const serverTime = resp.headers.get('x-server-time') ?? new Date(0).toISOString();
-	if (!resp.body) {
-		return { bytes: 0, tiddlerCount: 0, serverTime, peakRssBytes: Deno.memoryUsage().rss };
-	}
-
-	const reader = resp.body.getReader();
-	const dec = new TextDecoder('utf-8');
-	let bytes = 0;
-	let tiddlerCount = 0;
-	let peakRssBytes = Deno.memoryUsage().rss;
-	let lineCarry = '';
-	let chunkCounter = 0;
-
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			bytes += value.byteLength;
-			const text = lineCarry + dec.decode(value, { stream: true });
-			const lines = text.split('\n');
-			lineCarry = lines.pop() ?? '';
-			for (const line of lines) {
-				if (line.startsWith('{"thash":') || line.startsWith(',{"thash":')) {
-					tiddlerCount++;
-				}
-			}
-			chunkCounter++;
-			if (chunkCounter % 8 === 0) {
-				const rss = Deno.memoryUsage().rss;
-				if (rss > peakRssBytes) peakRssBytes = rss;
-			}
-		}
-		const tail = lineCarry + dec.decode();
-		for (const line of tail.split('\n')) {
-			if (line.startsWith('{"thash":') || line.startsWith(',{"thash":')) {
-				tiddlerCount++;
-			}
-		}
-	} finally {
-		reader.releaseLock();
-	}
-
-	const finalRss = Deno.memoryUsage().rss;
-	if (finalRss > peakRssBytes) peakRssBytes = finalRss;
-
-	return { bytes, tiddlerCount, serverTime, peakRssBytes };
-}
-
 async function measureClientCryptoBatch(
 	sampleSpecs: SyntheticTiddlerSpec[],
 	enckeys: CryptoKey[],
@@ -1229,42 +1170,51 @@ export async function runScaleBenchmark(options: {
 			if (rss > overallPeakRss) overallPeakRss = rss;
 		};
 
-		// 1. Initial full pull (streaming)
+		// 1. Initial full pull (paged Sync v2)
 		const fullStart = performance.now();
-		const fullResp = await fetch(syncUrl, {
-			method: 'POST',
-			headers: devHeaders,
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync',
-				token: seeded.summary.wikiToken,
-				authcode: seeded.summary.authcode,
-				browserToken: 'bench-pull-full',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
-			}),
-		});
-		const fullStream = await consumeStreamingSyncResponse(fullResp);
+		let fullSeq = 0;
+		let fullCount = 0;
+		let fullBytes = 0;
+		let fullPeakRss = Deno.memoryUsage().rss;
+		while (true) {
+			const fullResp = await fetch(syncUrl, {
+				method: 'POST',
+				headers: devHeaders,
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'sync_pull',
+					token: seeded.summary.wikiToken,
+					authcode: seeded.summary.authcode,
+					sinceSeq: fullSeq,
+					includeBlobs: true,
+				}),
+			});
+			if (!fullResp.ok) throw new Error(`Benchmark sync_pull failed with HTTP ${fullResp.status}`);
+			const text = await fullResp.text();
+			fullBytes += utfenc.encode(text).byteLength;
+			const rss = Deno.memoryUsage().rss;
+			if (rss > fullPeakRss) fullPeakRss = rss;
+			const page = JSON.parse(text) as { changes: unknown[]; nextSeq: number; hasMore: boolean };
+			fullCount += page.changes.length;
+			fullSeq = page.nextSeq;
+			if (!page.hasMore) break;
+		}
 		const fullDurationMs = Math.max(0.01, performance.now() - fullStart);
-		trackRss(fullStream.peakRssBytes);
+		trackRss(fullPeakRss);
 
 		const initialFullPull: SyncOpMetrics = {
 			durationMs: roundMs(fullDurationMs),
-			tiddlerCount: fullStream.tiddlerCount,
-			bytes: fullStream.bytes,
-			tiddlersPerSec: roundMs((fullStream.tiddlerCount * 1000) / fullDurationMs),
-			mibPerSec: roundMs((fullStream.bytes / (1024 * 1024)) / (fullDurationMs / 1000)),
-			peakRssBytes: fullStream.peakRssBytes,
-			peakRssMiB: bytesToMiB(fullStream.peakRssBytes),
+			tiddlerCount: fullCount,
+			bytes: fullBytes,
+			tiddlersPerSec: roundMs((fullCount * 1000) / fullDurationMs),
+			mibPerSec: roundMs((fullBytes / (1024 * 1024)) / (fullDurationMs / 1000)),
+			peakRssBytes: fullPeakRss,
+			peakRssMiB: bytesToMiB(fullPeakRss),
 		};
 
-		// 2. Incremental pull: insert deterministic delta batch after serverTime, then pull since serverTime
+		// 2. Incremental pull: insert deterministic delta batch after fullSeq, then pull since fullSeq
 		const deltaPrng = new SeededPrng((options.seed + 1009) >>> 0);
-		const deltaBaseMtime = Math.max(
-			seeded.summary.maxMtimeMs + 10_000,
-			new Date(fullStream.serverTime).getTime() + 1000,
-		);
+		const deltaBaseMtime = seeded.summary.maxMtimeMs + 10_000;
 		const deltaRecords: Array<{ rec: SeededTiddlerRecord; mtimeMs: number }> = [];
 		for (let i = 0; i < spec.incrementalDeltaCount; i++) {
 			const mtimeMs = deltaBaseMtime + i * 100;
@@ -1291,35 +1241,47 @@ export async function runScaleBenchmark(options: {
 		});
 
 		const incStart = performance.now();
-		const incResp = await fetch(syncUrl, {
-			method: 'POST',
-			headers: devHeaders,
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync',
-				token: seeded.summary.wikiToken,
-				authcode: seeded.summary.authcode,
-				browserToken: 'bench-pull-inc',
-				now: new Date().toISOString(),
-				lastSync: fullStream.serverTime,
-				clientChanges: [],
-			}),
-		});
-		const incStream = await consumeStreamingSyncResponse(incResp);
+		let incSeq = fullSeq;
+		let incCount = 0;
+		let incBytes = 0;
+		let incPeakRss = Deno.memoryUsage().rss;
+		while (true) {
+			const incResp = await fetch(syncUrl, {
+				method: 'POST',
+				headers: devHeaders,
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'sync_pull',
+					token: seeded.summary.wikiToken,
+					authcode: seeded.summary.authcode,
+					sinceSeq: incSeq,
+					includeBlobs: true,
+				}),
+			});
+			if (!incResp.ok) throw new Error(`Benchmark incremental sync_pull failed with HTTP ${incResp.status}`);
+			const text = await incResp.text();
+			incBytes += utfenc.encode(text).byteLength;
+			const rss = Deno.memoryUsage().rss;
+			if (rss > incPeakRss) incPeakRss = rss;
+			const page = JSON.parse(text) as { changes: unknown[]; nextSeq: number; hasMore: boolean };
+			incCount += page.changes.length;
+			incSeq = page.nextSeq;
+			if (!page.hasMore) break;
+		}
 		const incDurationMs = Math.max(0.01, performance.now() - incStart);
-		trackRss(incStream.peakRssBytes);
+		trackRss(incPeakRss);
 
 		const incrementalPull: SyncOpMetrics = {
 			durationMs: roundMs(incDurationMs),
-			tiddlerCount: incStream.tiddlerCount,
-			bytes: incStream.bytes,
-			tiddlersPerSec: roundMs((incStream.tiddlerCount * 1000) / incDurationMs),
-			mibPerSec: roundMs((incStream.bytes / (1024 * 1024)) / (incDurationMs / 1000)),
-			peakRssBytes: incStream.peakRssBytes,
-			peakRssMiB: bytesToMiB(incStream.peakRssBytes),
+			tiddlerCount: incCount,
+			bytes: incBytes,
+			tiddlersPerSec: roundMs((incCount * 1000) / incDurationMs),
+			mibPerSec: roundMs((incBytes / (1024 * 1024)) / (incDurationMs / 1000)),
+			peakRssBytes: incPeakRss,
+			peakRssMiB: bytesToMiB(incPeakRss),
 		};
 
-		// 3. Batch push: encrypt a deterministic clientChanges payload and POST to /tid.dly
+		// 3. Batch push: encrypt a deterministic changes payload and POST chunked sync_push batches to /tid.dly
 		const pushPrng = new SeededPrng((options.seed + 2027) >>> 0);
 		const pushChanges: Array<Record<string, unknown>> = [];
 		const pushNow = Date.now();
@@ -1334,31 +1296,36 @@ export async function runScaleBenchmark(options: {
 				...(rec.sbiv && rec.sbct ? { sbiv: encodeBase64(rec.sbiv), sbct: encodeBase64(rec.sbct) } : {}),
 				mtime: new Date(mtimeMs).toISOString(),
 				deleted: false,
-				baseMtime: null,
+				baseSeq: null,
 			});
 		}
 
-		const pushBody = JSON.stringify({
-			tiddlypwa: 1,
-			op: 'sync',
-			token: seeded.summary.wikiToken,
-			authcode: seeded.summary.authcode,
-			browserToken: 'bench-push',
-			now: new Date().toISOString(),
-			lastSync: incStream.serverTime,
-			clientChanges: pushChanges,
-		});
-		const pushRequestBytes = utfenc.encode(pushBody).byteLength;
-
+		let pushRequestBytes = 0;
+		let pushPeakRss = Deno.memoryUsage().rss;
 		const pushStart = performance.now();
-		const pushResp = await fetch(syncUrl, {
-			method: 'POST',
-			headers: devHeaders,
-			body: pushBody,
-		});
-		const pushStream = await consumeStreamingSyncResponse(pushResp);
+		for (let off = 0; off < pushChanges.length; off += 250) {
+			const chunk = pushChanges.slice(off, off + 250);
+			const pushBody = JSON.stringify({
+				tiddlypwa: 1,
+				op: 'sync_push',
+				token: seeded.summary.wikiToken,
+				authcode: seeded.summary.authcode,
+				browserToken: 'bench-push',
+				changes: chunk,
+			});
+			pushRequestBytes += utfenc.encode(pushBody).byteLength;
+			const pushResp = await fetch(syncUrl, {
+				method: 'POST',
+				headers: devHeaders,
+				body: pushBody,
+			});
+			if (!pushResp.ok) throw new Error(`Benchmark sync_push failed with HTTP ${pushResp.status}`);
+			await pushResp.text();
+			const rss = Deno.memoryUsage().rss;
+			if (rss > pushPeakRss) pushPeakRss = rss;
+		}
 		const pushDurationMs = Math.max(0.01, performance.now() - pushStart);
-		trackRss(pushStream.peakRssBytes);
+		trackRss(pushPeakRss);
 
 		const batchPush: SyncOpMetrics = {
 			durationMs: roundMs(pushDurationMs),
@@ -1366,8 +1333,8 @@ export async function runScaleBenchmark(options: {
 			bytes: pushRequestBytes,
 			tiddlersPerSec: roundMs((pushChanges.length * 1000) / pushDurationMs),
 			mibPerSec: roundMs((pushRequestBytes / (1024 * 1024)) / (pushDurationMs / 1000)),
-			peakRssBytes: pushStream.peakRssBytes,
-			peakRssMiB: bytesToMiB(pushStream.peakRssBytes),
+			peakRssBytes: pushPeakRss,
+			peakRssMiB: bytesToMiB(pushPeakRss),
 		};
 
 		// 4. Client batch AES-GCM encrypt/decrypt p50 and p95 latency

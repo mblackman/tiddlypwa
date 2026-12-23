@@ -43,16 +43,6 @@ function seedSampleDb(dbPath: string): SQLiteDatastore {
 		deleted: true,
 	}, 3000);
 
-	// Referenced app file for tokA
-	const etagA = new Uint8Array([10, 20, 30, 40]);
-	db.storeFile({
-		etag: etagA,
-		rawsize: 5,
-		ctype: 'text/html',
-		body: new Uint8Array([1, 2, 3, 4, 5]),
-	});
-	db.associateFile(tokA, etagA, 'index.html');
-
 	return db;
 }
 
@@ -112,7 +102,6 @@ Deno.test('cli_ops: backup takes a valid online snapshot concurrently with WAL w
 		assertEquals(alphaStats?.activeTiddlers, 42);
 		assertEquals(alphaStats?.tombstones, 1);
 		assertEquals(alphaStats?.separateBodyBlobs, 1);
-		assertEquals(alphaStats?.appFiles, 1);
 	} finally {
 		db.checkpointAndClose();
 		Deno.removeSync(dir, { recursive: true });
@@ -175,35 +164,16 @@ Deno.test('cli_ops: verify reports zero-knowledge metadata and fails on corrupt 
 	}
 });
 
-Deno.test('cli_ops: gc dry-run vs apply prunes orphaned files & child rows while preserving active tombstones and supports --vacuum', () => {
+Deno.test('cli_ops: gc dry-run vs apply prunes orphaned child rows while preserving active tombstones and supports --vacuum', () => {
 	const dir = makeTempDir();
 	const dbPath = `${dir}/gc.db`;
 	const db = seedSampleDb(dbPath);
-	// Add a directly orphaned file blob (unreferenced in wikifiles)
-	db.storeFile({
-		etag: new Uint8Array([55, 56, 57, 58]),
-		rawsize: 3,
-		ctype: 'application/octet-stream',
-		body: new Uint8Array([1, 2, 3]),
-	});
 	db.checkpointAndClose();
 
-	// Inject orphaned child rows (token not in wikis) + a file only referenced by an orphaned wikifile
+	// Inject orphaned child rows (token not in wikis)
 	const raw = new DatabaseSync(dbPath);
 	try {
 		raw.exec('PRAGMA foreign_keys = OFF;');
-		const orphanEtag = new Uint8Array([77, 78, 79, 80]);
-		raw.prepare('INSERT INTO files (etag, rawsize, ctype, body) VALUES (?, ?, ?, ?)').run(
-			orphanEtag,
-			2,
-			'text/plain',
-			new Uint8Array([8, 9]),
-		);
-		raw.prepare('INSERT INTO wikifiles (token, etag, name) VALUES (?, ?, ?)').run(
-			'ghost-wiki-token',
-			orphanEtag,
-			'orphan.html',
-		);
 		raw.prepare('INSERT INTO tiddlers (token, thash, mtime, deleted) VALUES (?, ?, ?, ?)').run(
 			'ghost-wiki-token',
 			new Uint8Array([42, 43]),
@@ -222,25 +192,22 @@ Deno.test('cli_ops: gc dry-run vs apply prunes orphaned files & child rows while
 		const dryRes = runGc({ dbPath, dryRun: true, vacuum: true });
 		assertEquals(dryRes.dryRun, true);
 		assertEquals(dryRes.vacuumed, false);
-		assertEquals(dryRes.orphanedFiles, 2);
-		assertEquals(dryRes.orphanedChildRows.wikifiles, 1);
 		assertEquals(dryRes.orphanedChildRows.tiddlers, 1);
 		assertEquals(dryRes.orphanedChildRows.pending_watcher_patches, 1);
-		assertEquals(dryRes.totalOrphanedChildRows, 3);
+		assertEquals(dryRes.totalOrphanedChildRows, 2);
 
 		// Confirm nothing was deleted during dry-run
 		const beforeApplyVerify = runVerify(dbPath);
 		assertEquals(beforeApplyVerify.ok, false);
-		assertEquals(beforeApplyVerify.foreignKeyViolations.length, 3);
+		assertEquals(beforeApplyVerify.foreignKeyViolations.length, 2);
 
 		// 2. Apply GC with --vacuum
 		const applyRes = runGc({ dbPath, dryRun: false, vacuum: true });
 		assertEquals(applyRes.dryRun, false);
 		assertEquals(applyRes.vacuumed, true);
-		assertEquals(applyRes.orphanedFiles, 2);
-		assertEquals(applyRes.totalOrphanedChildRows, 3);
+		assertEquals(applyRes.totalOrphanedChildRows, 2);
 
-		// 3. Verify DB is clean, FK-valid, referenced file intact, and active tombstone preserved!
+		// 3. Verify DB is clean, FK-valid, and active tombstone preserved!
 		const afterVerify = runVerify(dbPath);
 		assertEquals(afterVerify.ok, true);
 		assertEquals(afterVerify.foreignKeyViolations.length, 0);
@@ -248,11 +215,9 @@ Deno.test('cli_ops: gc dry-run vs apply prunes orphaned files & child rows while
 		assertEquals(alphaStats?.activeTiddlers, 2);
 		assertEquals(alphaStats?.tombstones, 1);
 		assertEquals(alphaStats?.separateBodyBlobs, 1);
-		assertEquals(alphaStats?.appFiles, 1);
 
 		// 4. Second GC run finds zero orphans
 		const secondRes = runGc({ dbPath, dryRun: false });
-		assertEquals(secondRes.orphanedFiles, 0);
 		assertEquals(secondRes.totalOrphanedChildRows, 0);
 	} finally {
 		Deno.removeSync(dir, { recursive: true });
@@ -389,9 +354,9 @@ Deno.test('cli_ops: server/run.ts dispatches backup, verify, gc, restore without
 
 		const gRes = await runSubprocess(['gc', '--db', backupPath, '--dry-run', '--json']);
 		assertEquals(gRes.code, 0, gRes.stderr);
-		const gJson = JSON.parse(gRes.stdout) as { dryRun: boolean; orphanedFiles: number };
+		const gJson = JSON.parse(gRes.stdout) as { dryRun: boolean; totalOrphanedChildRows: number };
 		assertEquals(gJson.dryRun, true);
-		assertEquals(gJson.orphanedFiles, 0);
+		assertEquals(gJson.totalOrphanedChildRows, 0);
 
 		const rRes = await runSubprocess(['restore', '--from', backupPath, '--to', restoredPath, '--json']);
 		assertEquals(rRes.code, 0, rRes.stderr);

@@ -180,7 +180,7 @@ export class SimulatedDevice {
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
 		if (!this.registeredApps.has(app)) {
-			const regResp = await app.handle(
+			let regResp = await app.handle(
 				new Request('http://example.com/tid.dly', {
 					method: 'POST',
 					body: JSON.stringify({
@@ -193,32 +193,95 @@ export class SimulatedDevice {
 					}),
 				}),
 			);
+			if (regResp.status === 403) {
+				const { ticket } = app.mintPairingTicket(token);
+				regResp = await app.handle(
+					new Request('http://example.com/tid.dly', {
+						method: 'POST',
+						body: JSON.stringify({
+							tiddlypwa: 1,
+							op: 'device_register',
+							token,
+							authcode,
+							deviceId: this.deviceId,
+							deviceSecret: this.deviceSecret,
+							pairingTicket: ticket,
+						}),
+					}),
+				);
+			}
 			assertEquals(regResp.status, 200);
 			this.registeredApps.add(app);
 		}
-		const req = new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync',
-				token,
-				authcode,
-				deviceId: this.deviceId,
-				deviceSecret: this.deviceSecret,
-				now: new Date().toISOString(),
-				lastSync: this.lastSync.toISOString(),
-				clientChanges,
+		const pushResp = await app.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'sync_push',
+					token,
+					authcode,
+					deviceId: this.deviceId,
+					deviceSecret: this.deviceSecret,
+					changes: clientChanges,
+				}),
 			}),
-		});
-
-		const resp = await app.handle(req);
+		);
 		if (duringFetch) {
 			await duringFetch();
 		}
-		const serverTimeHdr = resp.headers.get('x-server-time');
-		const data = await resp.json();
-		const serverChanges = data.serverChanges || [];
-		const conflictSet = new Set<string>(data.conflicts || []);
+		const pushData = await pushResp.json();
+		const pushConflicts = (pushData.conflicts || []) as Array<{ thash: string; serverRow: any }>;
+		const conflictSet = new Set<string>(pushConflicts.map((c) => c.thash));
+		const committedMap = new Map<string, { thash: string; mtime: string; serverSeq: number }>();
+		for (const c of (pushData.committed || [])) {
+			committedMap.set(c.thash, c);
+		}
+
+		const pullChanges: any[] = [];
+		let cursorSeq = (this as any).lastSeq ?? 0;
+		let finalHeadSeq = cursorSeq;
+		while (true) {
+			const pullResp = await app.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'sync_pull',
+						token,
+						authcode,
+						deviceId: this.deviceId,
+						deviceSecret: this.deviceSecret,
+						sinceSeq: cursorSeq,
+						includeBlobs: true,
+					}),
+				}),
+			);
+			const pullJson = await pullResp.json();
+			pullChanges.push(...(pullJson.changes || []));
+			cursorSeq = pullJson.nextSeq ?? cursorSeq;
+			finalHeadSeq = pullJson.headSeq ?? finalHeadSeq;
+			if (!pullJson.hasMore) break;
+		}
+		(this as any).lastSeq = Math.max(cursorSeq, finalHeadSeq);
+
+		// Exclude rows we just committed ourselves in this sync_push; include conflict rows
+		const serverChangesByHash = new Map<string, any>();
+		for (const row of pullChanges) {
+			const c = committedMap.get(row.thash);
+			if (c && row.serverSeq === c.serverSeq) continue;
+			serverChangesByHash.set(row.thash, row);
+		}
+		for (const conf of pushConflicts) {
+			if (conf.serverRow) serverChangesByHash.set(conf.thash, conf.serverRow);
+		}
+		const serverChanges = [...serverChangesByHash.values()];
+		const data = {
+			serverChanges,
+			conflicts: [...conflictSet],
+			successes: pushData.committed || [],
+		};
+		const serverTimeHdr: string | null = null;
 		const idbWrites: any[] = [];
 
 		for (const serverTid of serverChanges) {
@@ -597,7 +660,7 @@ Deno.test('Draft isolation: In-flight drafts are never synced across devices', a
 	assertEquals(aSyncDraft.clientChangesSent, 0); // No client changes should be queued for drafts
 
 	// Verify server has no tiddler records stored
-	const serverTiddlersBefore = [...db.tiddlersChangedSince(tok, new Date(0))];
+	const serverTiddlersBefore = db.tiddlersChangedSinceSeq(tok, 0, Number.MAX_SAFE_INTEGER, 100);
 	assertEquals(serverTiddlersBefore.length, 0);
 
 	// 2. Bob syncs and should receive NOTHING (no drafts)
@@ -844,20 +907,18 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token: tok,
 				authcode,
 				deviceId: devId,
 				deviceSecret: devSecret,
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{
+				changes: [{
 					thash: thashB64,
 					iv: encodeBase64(devAPayload.iv),
 					ct: encodeBase64(devAPayload.ct),
 					mtime: t1,
 					deleted: false,
-					baseMtime: null,
+					baseSeq: null,
 				}],
 			}),
 		}),
@@ -865,33 +926,31 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 	const jsonA = await respA.json();
 	assertEquals(jsonA.conflicts ?? [], []);
 
-	// Device B created the same title offline independently (newer mtime t2 > server mtime, STILL baseMtime: null!)
+	// Device B created the same title offline independently (newer mtime t2 > server mtime, STILL baseSeq: null!)
 	const t2 = new Date(Date.now() + 5_000).toISOString();
 	const respB = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token: tok,
 				authcode,
 				deviceId: devId,
 				deviceSecret: devSecret,
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{
+				changes: [{
 					thash: thashB64,
 					iv: encodeBase64(devBPayload.iv),
 					ct: encodeBase64(devBPayload.ct),
 					mtime: t2,
 					deleted: false,
-					baseMtime: null,
+					baseSeq: null,
 				}],
 			}),
 		}),
 	);
 	const jsonB = await respB.json();
-	assertEquals(jsonB.conflicts, [thashB64]);
+	assertEquals(jsonB.conflicts.map((c: any) => c.thash), [thashB64]);
 
 	// Verify server still holds Device A's version untouched
 	const stored = db.getTiddler(tok, thash);
@@ -936,7 +995,7 @@ Deno.test('P2-6: pruneTombstones deletes expired tombstones and triggers tombsto
 	assertNotEquals(db.getTiddler(tok, liveHash), undefined);
 	assertEquals((db as any).getTombstoneHorizon() >= cutoff, true);
 
-	// Client syncing with a non-zero lastSync older than tombstone horizon receives tombstoneReset: true
+	// Client syncing with a non-zero sinceSeq older than min_retained_seq receives resetRequired: true + liveThashes
 	const tombAuth = encodeBase64(await crypto.titleHash(tok));
 	const tombDevId = 'dev_tombstone_p26';
 	const tombDevSecret = 'secret-tombstone-p26-0001';
@@ -953,25 +1012,30 @@ Deno.test('P2-6: pruneTombstones deletes expired tombstones and triggers tombsto
 			}),
 		}),
 	);
+	// oldHash was seq 1 -> pruned -> min_retained_seq = 1. A client with sinceSeq = 1? Wait: min_retained_seq is 1;
+	// let's make sure a client with sinceSeq < min_retained_seq triggers resetRequired.
+	// Insert a second expired tombstone so min_retained_seq >= 2, then sync with sinceSeq = 1!
+	const oldHash2 = await crypto.titleHash('OldDeleted2');
+	db.upsertTiddler(tok, { thash: oldHash2, deleted: true, mtime: new Date(cutoff - 5_000) });
+	db.pruneTombstones(cutoff);
 	const resp = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token: tok,
 				authcode: tombAuth,
 				deviceId: tombDevId,
 				deviceSecret: tombDevSecret,
-				now: new Date(now).toISOString(),
-				lastSync: new Date(cutoff - 50_000).toISOString(),
-				clientChanges: [],
+				sinceSeq: 1,
 			}),
 		}),
 	);
 	const json = await resp.json();
-	assertEquals(json.tombstoneReset, true);
-	assertEquals(json.serverChanges.some((c: any) => c.thash === encodeBase64(liveHash)), true);
+	assertEquals(json.resetRequired, true);
+	assertEquals(json.liveThashes.includes(encodeBase64(liveHash)), true);
+	assertEquals(json.changes.some((c: any) => c.thash === encodeBase64(liveHash)), true);
 
 	db.deleteWiki(tok);
 });
@@ -1049,68 +1113,61 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 		}),
 	);
 
-	// tokB had 0 pruned tombstones and must NOT get tombstoneReset
+	// tokB had 0 pruned tombstones and must NOT get resetRequired
 	const respB = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token: tokB,
 				authcode: authB,
 				deviceId: tombDevId,
 				deviceSecret: tombDevSecret,
-				now: new Date(now).toISOString(),
-				lastSync: new Date(cutoff - 20_000).toISOString(),
-				clientChanges: [],
+				sinceSeq: 1,
 			}),
 		}),
 	);
 	const jsonB = await respB.json();
-	assertEquals(jsonB.tombstoneReset, undefined);
+	assertEquals(jsonB.resetRequired, false);
 
-	// tokA's first sync after pruning gets tombstoneReset and x-server-time >= cutoff
+	// tokA's first sync after pruning (sinceSeq = 1 < min_retained_seq = 2) gets resetRequired: true
 	const respA1 = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token: tokA,
 				authcode: authA,
 				deviceId: tombDevId,
 				deviceSecret: tombDevSecret,
-				now: new Date(now).toISOString(),
-				lastSync: new Date(cutoff - 10_000).toISOString(),
-				clientChanges: [],
+				sinceSeq: 1,
 			}),
 		}),
 	);
-	const serverTime1 = respA1.headers.get('x-server-time')!;
 	const jsonA1 = await respA1.json();
-	assertEquals(jsonA1.tombstoneReset, true);
-	assertEquals(new Date(serverTime1).getTime() >= cutoff, true);
+	assertEquals(jsonA1.resetRequired, true);
+	assertEquals(jsonA1.nextSeq >= 2, true);
 
-	// Second sync using x-server-time must NOT loop
+	// Second sync using nextSeq must NOT loop
 	const respA2 = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token: tokA,
 				authcode: authA,
 				deviceId: tombDevId,
 				deviceSecret: tombDevSecret,
-				now: new Date(now).toISOString(),
-				lastSync: serverTime1,
-				clientChanges: [],
+				sinceSeq: jsonA1.nextSeq,
 			}),
 		}),
 	);
 	const jsonA2 = await respA2.json();
-	assertEquals(jsonA2.tombstoneReset, undefined);
-	assertEquals(jsonA2.serverChanges, []);
+	assertEquals(jsonA2.resetRequired, false);
+	assertEquals(jsonA2.changes, []);
 });
 
 Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombstones clear blobs', async () => {
@@ -1154,14 +1211,12 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token: tok,
 				authcode,
 				deviceId: occDevId,
 				deviceSecret: occDevSecret,
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{
+				changes: [{
 					thash: thashB64,
 					iv: encodeBase64(encEvil.iv),
 					ct: encodeBase64(encEvil.ct),
@@ -1171,7 +1226,7 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 			}),
 		}),
 	).then((r) => r.json());
-	assertEquals(resFuture.conflicts, [thashB64]);
+	assertEquals(resFuture.conflicts.map((c: any) => c.thash), [thashB64]);
 	const after = db.getTiddler(tok, thash)!;
 	assertEquals((await crypto.decrypt(after.iv!, after.ct!))?.text, 'server-current');
 
@@ -1181,14 +1236,12 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token: tok,
 				authcode,
 				deviceId: occDevId,
 				deviceSecret: occDevSecret,
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{
+				changes: [{
 					thash: thashB64,
 					iv: encodeBase64(encEvil.iv),
 					ct: encodeBase64(encEvil.ct),
@@ -1201,7 +1254,7 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 			}),
 		}),
 	).then((r) => r.json());
-	assertEquals(delRes.conflicts, undefined);
+	assertEquals(delRes.conflicts, []);
 	const storedDel = db.getTiddler(tok, thash)!;
 	assertEquals(storedDel.deleted, true);
 	assertEquals(storedDel.iv, null);
@@ -1510,7 +1563,7 @@ class ThreeWaySimulatedDevice {
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
 		if (!this.registeredApps.has(app)) {
-			const regResp = await app.handle(
+			let regResp = await app.handle(
 				new Request('http://example.com/tid.dly', {
 					method: 'POST',
 					body: JSON.stringify({
@@ -1523,29 +1576,91 @@ class ThreeWaySimulatedDevice {
 					}),
 				}),
 			);
+			if (regResp.status === 403) {
+				const { ticket } = app.mintPairingTicket(token);
+				regResp = await app.handle(
+					new Request('http://example.com/tid.dly', {
+						method: 'POST',
+						body: JSON.stringify({
+							tiddlypwa: 1,
+							op: 'device_register',
+							token,
+							authcode,
+							deviceId: this.deviceId,
+							deviceSecret: this.deviceSecret,
+							pairingTicket: ticket,
+						}),
+					}),
+				);
+			}
 			assertEquals(regResp.status, 200);
 			this.registeredApps.add(app);
 		}
-		const resp = await app.handle(
+		const pushResp = await app.handle(
 			new Request('http://example.com/tid.dly', {
 				method: 'POST',
 				body: JSON.stringify({
 					tiddlypwa: 1,
-					op: 'sync',
+					op: 'sync_push',
 					token,
 					authcode,
 					deviceId: this.deviceId,
 					deviceSecret: this.deviceSecret,
-					now: new Date().toISOString(),
-					lastSync: this.lastSync.toISOString(),
-					clientChanges,
+					changes: clientChanges,
 				}),
 			}),
 		);
-		const serverTimeHdr = resp.headers.get('x-server-time');
-		const data = await resp.json();
-		const serverChanges = data.serverChanges || [];
-		const conflictSet = new Set<string>(data.conflicts || []);
+		const pushData = await pushResp.json();
+		const pushConflicts = (pushData.conflicts || []) as Array<{ thash: string; serverRow: any }>;
+		const conflictSet = new Set<string>(pushConflicts.map((c) => c.thash));
+		const committedMap = new Map<string, { thash: string; mtime: string; serverSeq: number }>();
+		for (const c of (pushData.committed || [])) {
+			committedMap.set(c.thash, c);
+		}
+
+		const pullChanges: any[] = [];
+		let cursorSeq = (this as any).lastSeq ?? 0;
+		let finalHeadSeq = cursorSeq;
+		while (true) {
+			const pullResp = await app.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'sync_pull',
+						token,
+						authcode,
+						deviceId: this.deviceId,
+						deviceSecret: this.deviceSecret,
+						sinceSeq: cursorSeq,
+						includeBlobs: true,
+					}),
+				}),
+			);
+			const pullJson = await pullResp.json();
+			pullChanges.push(...(pullJson.changes || []));
+			cursorSeq = pullJson.nextSeq ?? cursorSeq;
+			finalHeadSeq = pullJson.headSeq ?? finalHeadSeq;
+			if (!pullJson.hasMore) break;
+		}
+		(this as any).lastSeq = Math.max(cursorSeq, finalHeadSeq);
+
+		const serverChangesByHash = new Map<string, any>();
+		for (const row of pullChanges) {
+			const c = committedMap.get(row.thash);
+			if (c && row.serverSeq === c.serverSeq) continue;
+			serverChangesByHash.set(row.thash, row);
+		}
+		for (const conf of pushConflicts) {
+			if (conf.serverRow) serverChangesByHash.set(conf.thash, conf.serverRow);
+		}
+		const serverChanges = [...serverChangesByHash.values()];
+		const data = {
+			serverChanges,
+			conflicts: [...conflictSet],
+			successes: pushData.committed || [],
+		};
+		const serverTimeHdr: string | null = null;
 		const autoMergedHashes = new Set<string>();
 		const conflictsToCreate: Array<Record<string, any>> = [];
 

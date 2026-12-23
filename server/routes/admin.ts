@@ -1,0 +1,213 @@
+import { encodeBase64Url } from '@std/encoding/base64url';
+import { createZeroPermissionWorker } from '../worker_sandbox.ts';
+import { lookupWiki, type ServerContext, utfenc } from './context.ts';
+
+const ADMIN_RATE_LIMIT_MAX = 5;
+const ADMIN_GLOBAL_RATE_LIMIT_MAX = 30;
+const ADMIN_RATE_LIMIT_WINDOW_MS = 60_000;
+const ADMIN_FAILURES_MAX_KEYS = 4096;
+const ADMIN_VERIFY_MAX_INFLIGHT = 4;
+
+export const ADMIN_OPS = new Set(['list', 'create', 'delete', 'reauth', 'admin_pairing_ticket']);
+
+export class AdminAuthGuard {
+	#failures: Map<string, { count: number; resetAt: number }> = new Map();
+	#globalFailures: { count: number; resetAt: number } = { count: 0, resetAt: 0 };
+	#verifyInFlight = 0;
+
+	isSaturated(): boolean {
+		return this.#verifyInFlight >= ADMIN_VERIFY_MAX_INFLIGHT;
+	}
+
+	async verifyPassword(atoken: string, salt: Uint8Array, hash: Uint8Array): Promise<boolean> {
+		if (salt.length < 8 || (hash.length !== 32 && hash.length !== 64)) {
+			return false;
+		}
+		this.#verifyInFlight++;
+		let worker: Worker | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			worker = createZeroPermissionWorker(new URL('../argon_worker.ts', import.meta.url).href);
+			const w = worker;
+			const payload = { pw: utfenc.encode(atoken), salt, hash };
+			return await new Promise<boolean>((resolve) => {
+				let settled = false;
+				const done = (ok: boolean) => {
+					if (settled) return;
+					settled = true;
+					if (timer !== undefined) clearTimeout(timer);
+					resolve(ok);
+				};
+				timer = setTimeout(() => done(false), 5000);
+				w.onerror = (evt) => {
+					evt.preventDefault?.();
+					done(false);
+				};
+				w.onmessage = (evt) => {
+					const msg = evt.data as { ready?: boolean; ok?: boolean } | null;
+					if (msg?.ready) {
+						w.postMessage(payload);
+						return;
+					}
+					done(Boolean(msg?.ok));
+				};
+			});
+		} catch (_e) {
+			return false;
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			try {
+				worker?.terminate();
+			} catch (_e) {
+				// ignore
+			}
+			this.#verifyInFlight--;
+		}
+	}
+
+	getClientIp(req: Request, trustProxy: boolean, info?: Deno.ServeHandlerInfo): string {
+		if (trustProxy) {
+			const xff = req.headers.get('x-forwarded-for');
+			if (xff) {
+				const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+				if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
+			}
+			const xRealIp = req.headers.get('x-real-ip')?.trim();
+			if (xRealIp) return xRealIp.slice(0, 64);
+			const cf = req.headers.get('cf-connecting-ip')?.trim();
+			if (cf) return cf.slice(0, 64);
+		}
+		const remote = info?.remoteAddr as Deno.NetAddr | undefined;
+		return (remote?.hostname || 'local').slice(0, 64);
+	}
+
+	checkRateLimit(ctx: ServerContext, clientIp: string): Response | null {
+		const now = Date.now();
+		if (this.#globalFailures.resetAt <= now) {
+			this.#globalFailures = { count: 0, resetAt: 0 };
+		} else if (this.#globalFailures.count >= ADMIN_GLOBAL_RATE_LIMIT_MAX) {
+			const retryAfter = String(Math.max(1, Math.ceil((this.#globalFailures.resetAt - now) / 1000)));
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: { ...ctx.corsHeaders(), 'retry-after': retryAfter }, status: 429 },
+			);
+		}
+		const entry = this.#failures.get(clientIp);
+		if (!entry) return null;
+		if (entry.resetAt <= now) {
+			this.#failures.delete(clientIp);
+			return null;
+		}
+		if (entry.count >= ADMIN_RATE_LIMIT_MAX) {
+			const retryAfter = String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000)));
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: { ...ctx.corsHeaders(), 'retry-after': retryAfter }, status: 429 },
+			);
+		}
+		return null;
+	}
+
+	recordAttempt(clientIp: string, failedAuth: boolean): void {
+		const now = Date.now();
+		if (!failedAuth) {
+			this.#failures.delete(clientIp);
+			return;
+		}
+		if (this.#globalFailures.resetAt <= now) {
+			this.#globalFailures = { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS };
+		} else {
+			this.#globalFailures.count++;
+		}
+		if (!this.#failures.has(clientIp) && this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
+			for (const [k, v] of this.#failures) {
+				if (v.resetAt <= now) this.#failures.delete(k);
+			}
+			if (this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
+				const oldest = this.#failures.keys().next().value;
+				if (oldest !== undefined) this.#failures.delete(oldest);
+			}
+		}
+		const prev = this.#failures.get(clientIp);
+		if (!prev || prev.resetAt <= now) {
+			this.#failures.set(clientIp, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
+		} else {
+			prev.count++;
+		}
+	}
+}
+
+export async function handleAdminRpc(
+	ctx: ServerContext,
+	guard: AdminAuthGuard,
+	op: string,
+	data: Record<string, unknown>,
+	req: Request,
+	info?: Deno.ServeHandlerInfo,
+): Promise<Response> {
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info);
+	const blocked = guard.checkRateLimit(ctx, clientIp);
+	if (blocked) return blocked;
+
+	if (typeof data.atoken !== 'string') {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (ctx.isAdminVerifySaturated()) {
+		return Response.json(
+			{ error: 'ERATELIMIT' },
+			{ headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 429 },
+		);
+	}
+	if (!(await ctx.adminPasswordCorrect(data.atoken))) {
+		guard.recordAttempt(clientIp, true);
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+
+	let resp: Response;
+	if (op === 'list') {
+		resp = Response.json({ wikis: ctx.db.listWikis() }, { headers: ctx.corsHeaders(), status: 200 });
+	} else if (op === 'create') {
+		const { note } = data;
+		if (note !== undefined && (typeof note !== 'string' || note.length > 1024)) {
+			resp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		} else {
+			const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+			ctx.db.createWiki(token, note);
+			resp = Response.json({ token }, { headers: ctx.corsHeaders(), status: 201 });
+		}
+	} else if (op === 'delete') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			ctx.db.deleteWiki(found.token);
+			resp = Response.json({}, { headers: ctx.corsHeaders(), status: 200 });
+		}
+	} else if (op === 'reauth') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			ctx.db.clearWikiAuth(found.token);
+			resp = Response.json({}, { headers: ctx.corsHeaders(), status: 200 });
+		}
+	} else if (op === 'admin_pairing_ticket') {
+		const found = lookupWiki(ctx, data, 'EEXIST');
+		if (!found.ok) {
+			resp = found.response;
+		} else {
+			const { ticket, expiresAt } = ctx.mintPairingTicket(found.token);
+			resp = Response.json(
+				{ ticket, expiresAt },
+				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+			);
+		}
+	} else {
+		resp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	if (resp.status !== 400 && resp.status !== 429) {
+		guard.recordAttempt(clientIp, false);
+	}
+	return resp;
+}

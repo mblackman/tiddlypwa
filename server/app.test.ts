@@ -8,9 +8,6 @@ const app = new TiddlyPWASyncApp(
 	new SQLiteDatastore(),
 	'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
 	'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
-	'',
-	undefined,
-	{ allowCustomAppUpload: true },
 );
 await app.loadDefaultApp();
 
@@ -41,20 +38,6 @@ const createWiki = async (authcode = 'test') => {
 	return token;
 };
 const deleteWiki = (token: string) => api({ op: 'delete', atoken: 'test', token });
-const resetApp = (token: string) => api({ op: 'resetapp', atoken: 'test', token });
-const _uploadAppFile = (token: string, body: string, extra?: Record<string, unknown>, file = 'app.html') =>
-	apiWithDev({
-		op: 'uploadapp',
-		token,
-		authcode: 'test',
-		files: {
-			[file]: {
-				body,
-				ctype: 'text/html',
-				...extra,
-			},
-		},
-	});
 
 type tidjson = {
 	thash: string;
@@ -64,105 +47,95 @@ type tidjson = {
 	sbct?: string;
 	mtime?: Date;
 	deleted?: boolean;
-	baseMtime?: Date;
+	baseSeq?: number | null;
+	baseMtime?: Date | null;
 };
-const sync = async (token: string, authcode: string, now: Date, lastSync: Date, clientChanges: Array<tidjson>) => {
-	const res = await apiWithDev({ op: 'sync', token, authcode, now, lastSync, clientChanges });
-	delete res.successes;
-	return res;
-};
+const syncPush = (token: string, authcode: string, changes: Array<tidjson>) =>
+	apiWithDev({ op: 'sync_push', token, authcode, changes });
+const syncPull = (token: string, authcode: string, sinceSeq = 0, extra: Record<string, unknown> = {}) =>
+	apiWithDev({ op: 'sync_pull', token, authcode, sinceSeq, ...extra });
 
 Deno.test('basic syncing works', async () => {
 	const tok = await createWiki();
-	const s1date = new Date();
 	// Basic write, with and without an mtime
-	const res = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: s1date,
-		lastSync: new Date(0),
-		clientChanges: [
-			{ thash: 'T3dP', ct: '1111' },
-			{ thash: 'VXdV', ct: '11111111', mtime: new Date(69) },
-		],
-	});
-	assertEquals(
-		res,
-		{
-			appEtag: null,
-			serverChanges: [],
-			successes: [{ thash: 'T3dP', mtime: res.successes![0].mtime }, { thash: 'VXdV', mtime: res.successes![1].mtime }],
-		},
-	);
-	const t3mtime = res.successes![0].mtime;
-	const vxmtime = res.successes![1].mtime;
+	const res = await syncPush(tok, 'test', [
+		{ thash: 'T3dP', ct: '1111' },
+		{ thash: 'VXdV', ct: '11111111', mtime: new Date(69) },
+	]);
+	assertEquals(res.conflicts, []);
+	assertEquals(res.headSeq, 2);
+	assertEquals(res.committed.length, 2);
+	const t3mtime = res.committed[0].mtime;
+	const vxmtime = res.committed[1].mtime;
 
 	// Wrong authtok
-	assertEquals(await sync(tok, 'wrong', new Date(), new Date(), []), { error: 'EAUTH' });
+	assertEquals(await syncPull(tok, 'wrong', 0), { error: 'EAUTH' });
 	// Basic reads
-	const readRes = await sync(tok, 'test', new Date(), new Date(0), []);
-	assertEquals(readRes.serverChanges.length, 2);
-	assertEquals(readRes.serverChanges.find((c: any) => c.thash === 'T3dP'), {
+	const expectedDefaultEtag = app.defaultAppFiles.get('app.html')
+		? `"${app.defaultAppFiles.get('app.html')!.etag}-x"`
+		: null;
+	const readRes = await syncPull(tok, 'test', 0);
+	assertEquals(readRes.appEtag, expectedDefaultEtag);
+	assertEquals(readRes.headSeq, 2);
+	assertEquals(readRes.nextSeq, 2);
+	assertEquals(readRes.hasMore, false);
+	assertEquals(readRes.changes.length, 2);
+	assertEquals(readRes.changes.find((c: any) => c.thash === 'T3dP'), {
 		thash: 'T3dP',
 		iv: null,
 		ct: '1111',
 		sbiv: null,
 		sbct: null,
+		hasBlob: false,
+		blobSize: 0,
 		mtime: t3mtime,
 		deleted: false,
+		serverSeq: 1,
 	});
-	assertEquals(readRes.serverChanges.find((c: any) => c.thash === 'VXdV'), {
+	assertEquals(readRes.changes.find((c: any) => c.thash === 'VXdV'), {
 		thash: 'VXdV',
 		iv: null,
 		ct: '11111111',
 		sbiv: null,
 		sbct: null,
+		hasBlob: false,
+		blobSize: 0,
 		mtime: vxmtime,
 		deleted: false,
+		serverSeq: 2,
 	});
 
-	const read420Res = await sync(tok, 'test', new Date(), new Date(420), []);
-	assertEquals(read420Res.serverChanges.length, 2);
+	const readDelta = await syncPull(tok, 'test', 1);
+	assertEquals(readDelta.changes.length, 1);
+	assertEquals(readDelta.changes[0].thash, 'VXdV');
 	await deleteWiki(tok);
 });
 
 Deno.test('syncing a ton of tiddlers works', async () => {
 	const tok = await createWiki();
-	const s1date = new Date();
-	const writeRes = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: s1date,
-		lastSync: new Date(0),
-		clientChanges: [...Array(20).keys()].map((_, i) => ({ thash: btoa(i.toString()), ct: 'T3dp' })),
-	});
-	assertEquals(writeRes.serverChanges, []);
-	assertEquals(writeRes.successes?.length, 20);
+	const writeRes = await syncPush(
+		tok,
+		'test',
+		[...Array(20).keys()].map((_, i) => ({ thash: btoa(i.toString()), ct: 'T3dp' })),
+	);
+	assertEquals(writeRes.conflicts, []);
+	assertEquals(writeRes.committed?.length, 20);
+	assertEquals(writeRes.headSeq, 20);
 
-	const readRes = await sync(tok, 'test', new Date(), new Date(420), []);
-	assertEquals(readRes.serverChanges.length, 20);
+	const readRes = await syncPull(tok, 'test', 0);
+	assertEquals(readRes.changes.length, 20);
 	await deleteWiki(tok);
 });
 
 Deno.test('storing large data works', async () => {
 	const tok = await createWiki();
-	const s1date = new Date();
 	const bigdata = Array(5592407).join('A') + '==';
-	const writeRes = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: s1date,
-		lastSync: new Date(0),
-		clientChanges: [{ thash: 'T3dP', ct: bigdata }],
-	});
-	assertEquals(writeRes.serverChanges, []);
-	assertEquals(writeRes.successes?.length, 1);
+	const writeRes = await syncPush(tok, 'test', [{ thash: 'T3dP', ct: bigdata }]);
+	assertEquals(writeRes.conflicts, []);
+	assertEquals(writeRes.committed?.length, 1);
 
-	const readRes = await sync(tok, 'test', new Date(), new Date(420), []);
-	assertEquals(readRes.serverChanges.length, 1);
+	const readRes = await syncPull(tok, 'test', 0);
+	assertEquals(readRes.changes.length, 1);
 	await deleteWiki(tok);
 });
 
@@ -174,38 +147,30 @@ Deno.test('multi-tenant isolation with identical thash', async () => {
 	const time2 = new Date(2000);
 
 	// Sync identical thash with different content to tok1
-	assertEquals(
-		await sync(tok1, 'test', new Date(), new Date(0), [
-			{ thash: sharedThash, ct: 'd2lraTExMTE=', mtime: time1 },
-		]),
-		{ appEtag: null, serverChanges: [] },
-	);
+	const w1 = await syncPush(tok1, 'test', [{ thash: sharedThash, ct: 'd2lraTExMTE=', mtime: time1 }]);
+	assertEquals(w1.committed.length, 1);
 
 	// Sync identical thash with different content to tok2
-	assertEquals(
-		await sync(tok2, 'test', new Date(), new Date(0), [
-			{ thash: sharedThash, ct: 'd2lraTIyMjI=', mtime: time2 },
-		]),
-		{ appEtag: null, serverChanges: [] },
-	);
+	const w2 = await syncPush(tok2, 'test', [{ thash: sharedThash, ct: 'd2lraTIyMjI=', mtime: time2 }]);
+	assertEquals(w2.committed.length, 1);
 
 	// Verify tok1 receives only its own data
-	const res1 = await sync(tok1, 'test', new Date(), new Date(0), []);
-	assertEquals(res1.serverChanges.length, 1);
-	assertEquals(res1.serverChanges[0].thash, sharedThash);
-	assertEquals(res1.serverChanges[0].ct, 'd2lraTExMTE=');
+	const res1 = await syncPull(tok1, 'test', 0);
+	assertEquals(res1.changes.length, 1);
+	assertEquals(res1.changes[0].thash, sharedThash);
+	assertEquals(res1.changes[0].ct, 'd2lraTExMTE=');
 
 	// Verify tok2 receives only its own data
-	const res2 = await sync(tok2, 'test', new Date(), new Date(0), []);
-	assertEquals(res2.serverChanges.length, 1);
-	assertEquals(res2.serverChanges[0].thash, sharedThash);
-	assertEquals(res2.serverChanges[0].ct, 'd2lraTIyMjI=');
+	const res2 = await syncPull(tok2, 'test', 0);
+	assertEquals(res2.changes.length, 1);
+	assertEquals(res2.changes[0].thash, sharedThash);
+	assertEquals(res2.changes[0].ct, 'd2lraTIyMjI=');
 
 	// Deleting tok1 should not affect tok2's tiddler
 	await deleteWiki(tok1);
-	const res2AfterDelete = await sync(tok2, 'test', new Date(), new Date(0), []);
-	assertEquals(res2AfterDelete.serverChanges.length, 1);
-	assertEquals(res2AfterDelete.serverChanges[0].ct, 'd2lraTIyMjI=');
+	const res2AfterDelete = await syncPull(tok2, 'test', 0);
+	assertEquals(res2AfterDelete.changes.length, 1);
+	assertEquals(res2AfterDelete.changes[0].ct, 'd2lraTIyMjI=');
 
 	await deleteWiki(tok2);
 });
@@ -268,12 +233,12 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 	// Run migration
 	ds.migrate();
 
-	// Verify user_version is now 8
+	// Verify user_version is now 10
 	const ver = ds.query('PRAGMA user_version')[0][0] as number;
-	assertEquals(ver, 8);
+	assertEquals(ver, 10);
 
 	// Verify migrated row exists
-	const rows = [...ds.tiddlersChangedSince('wiki1', new Date(0))];
+	const rows = ds.tiddlersChangedSinceSeq('wiki1', 0, Number.MAX_SAFE_INTEGER, 100);
 	assertEquals(rows.length, 1);
 	assertEquals(rows[0].thash, testHash);
 	assertEquals(rows[0].ct, testCt);
@@ -288,7 +253,7 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 		deleted: false,
 	});
 
-	const wiki2Rows = [...ds.tiddlersChangedSince('wiki2', new Date(0))];
+	const wiki2Rows = ds.tiddlersChangedSinceSeq('wiki2', 0, Number.MAX_SAFE_INTEGER, 100);
 	assertEquals(wiki2Rows.length, 1);
 	assertEquals(wiki2Rows[0].ct, testCt2);
 });
@@ -324,21 +289,19 @@ Deno.test('exact token prefix matching and wildcard rejection', async () => {
 	assertEquals(percentResp.status, 404);
 });
 
-Deno.test('invalid Date handling in sync rejects cleanly with EPROTO', async () => {
+Deno.test('invalid Date handling in sync_push rejects cleanly with EPROTO', async () => {
 	const tok = await createWiki();
 	const resp = await app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token: tok,
 				authcode: 'test',
 				deviceId: TEST_DEV_ID,
 				deviceSecret: TEST_DEV_SECRET,
-				now: 'not-a-valid-date',
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{ thash: 'T3dP', ct: '1111' }],
+				changes: [{ thash: 'T3dP', ct: '1111', mtime: 'not-a-valid-date' }],
 			}),
 		}),
 	);
@@ -401,103 +364,77 @@ Deno.test('basepath routing works with sub-paths', async () => {
 	assertEquals(Array.isArray(listData.wikis), true);
 });
 
-Deno.test('concurrent writes with stale baseMtime trigger conflict and stream canonical version', async () => {
+Deno.test('concurrent writes with stale baseSeq trigger conflict and return canonical serverRow', async () => {
 	const tok = await createWiki();
 	const sharedThash = 'RG9jdW1lbnQ='; // 'Document'
-	const time0 = new Date(1000);
-	const time1 = new Date(2000);
-	const time2 = new Date(3000);
 
-	// Initial commit: V0 created at time0
-	const initResRaw = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [
-			{ thash: sharedThash, ct: 'dmVyc2lvbjA=', mtime: time0 },
-		],
-	});
-	const time0_server = new Date(initResRaw.successes![0].mtime);
+	// Initial commit: V0
+	const initRes = await syncPush(tok, 'test', [
+		{ thash: sharedThash, ct: 'dmVyc2lvbjA=', baseSeq: null },
+	]);
+	const seq0 = initRes.committed[0].serverSeq;
 
 	// Device A updates Document to V1
-	const devAResRaw = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: new Date(),
-		lastSync: time0_server,
-		clientChanges: [
-			{ thash: sharedThash, ct: 'dmVyc2lvbjE=', mtime: time1, baseMtime: time0_server },
-		],
-	});
-	const time1_server = new Date(devAResRaw.successes![0].mtime);
-
-	// Device B concurrently attempts to update Document to V2 based on V0 (baseMtime = time0_server)
-	// Server must reject Device B's write because existing server mtime (time1_server) > baseMtime (time0_server)
-	const devBRes = await sync(tok, 'test', new Date(), time0_server, [
-		{ thash: sharedThash, ct: 'dmVyc2lvbjI=', mtime: time2, baseMtime: time0_server },
+	const devARes = await syncPush(tok, 'test', [
+		{ thash: sharedThash, ct: 'dmVyc2lvbjE=', baseSeq: seq0 },
 	]);
-	assertEquals(devBRes.conflicts, [sharedThash]);
-	assertEquals(devBRes.serverChanges.length, 1);
-	assertEquals(devBRes.serverChanges[0].thash, sharedThash);
-	assertEquals(devBRes.serverChanges[0].ct, 'dmVyc2lvbjE='); // Device A's canonical version is streamed back
+	const seq1 = devARes.committed[0].serverSeq;
+
+	// Device B concurrently attempts to update Document to V2 based on V0 (baseSeq = seq0)
+	const devBRes = await syncPush(tok, 'test', [
+		{ thash: sharedThash, ct: 'dmVyc2lvbjI=', baseSeq: seq0 },
+	]);
+	assertEquals(devBRes.committed.length, 0);
+	assertEquals(devBRes.conflicts.length, 1);
+	assertEquals(devBRes.conflicts[0].thash, sharedThash);
+	assertEquals(devBRes.conflicts[0].serverRow.ct, 'dmVyc2lvbjE=');
+	assertEquals(devBRes.conflicts[0].serverRow.serverSeq, seq1);
 
 	// Verify server SQLite still holds Device A's version (V1)
-	const verifyRes = await sync(tok, 'test', new Date(), new Date(0), []);
-	assertEquals(verifyRes.serverChanges.length, 1);
-	assertEquals(verifyRes.serverChanges[0].ct, 'dmVyc2lvbjE=');
+	const verifyRes = await syncPull(tok, 'test', 0);
+	assertEquals(verifyRes.changes.length, 1);
+	assertEquals(verifyRes.changes[0].ct, 'dmVyc2lvbjE=');
 
-	// Device B resolves conflict and syncs V3 based on Device A's V1 (baseMtime = time1_server)
-	const time3 = new Date(4000);
-	const devBResolved = await apiWithDev({
-		op: 'sync',
-		token: tok,
-		authcode: 'test',
-		now: new Date(),
-		lastSync: time1_server,
-		clientChanges: [
-			{ thash: sharedThash, ct: 'dmVyc2lvbjM=', mtime: time3, baseMtime: time1_server },
-		],
-	});
-	assertEquals(devBResolved.serverChanges, []);
+	// Device B resolves conflict and syncs V3 based on Device A's V1 (baseSeq = seq1)
+	const devBResolved = await syncPush(tok, 'test', [
+		{ thash: sharedThash, ct: 'dmVyc2lvbjM=', baseSeq: seq1 },
+	]);
+	assertEquals(devBResolved.conflicts, []);
+	assertEquals(devBResolved.committed.length, 1);
 
 	// Verify server now has V3
-	const finalRes = await sync(tok, 'test', new Date(), time1_server, []);
-	assertEquals(finalRes.serverChanges.length, 1);
-	assertEquals(finalRes.serverChanges[0].ct, 'dmVyc2lvbjM=');
+	const finalRes = await syncPull(tok, 'test', seq1);
+	assertEquals(finalRes.changes.length, 1);
+	assertEquals(finalRes.changes[0].ct, 'dmVyc2lvbjM=');
 
 	await deleteWiki(tok);
 });
 
-Deno.test('fallback conflict detection without baseMtime protects against older writes', async () => {
+Deno.test('fallback conflict detection without baseSeq/baseMtime protects against older writes', async () => {
 	const tok = await createWiki();
 	const sharedThash = 'VGVzdERvYw==';
 	const time1 = new Date(2000);
 	const olderTime = new Date(1500);
 
 	// Commit newer version
-	await sync(tok, 'test', new Date(), new Date(0), [
+	await syncPush(tok, 'test', [
 		{ thash: sharedThash, ct: 'bmV3ZXI=', mtime: time1 },
 	]);
 
-	// Attempt to overwrite with older timestamp and no baseMtime
-	const staleRes = await sync(tok, 'test', new Date(), new Date(0), [
+	// Attempt to overwrite with older timestamp and no baseSeq/baseMtime
+	const staleRes = await syncPush(tok, 'test', [
 		{ thash: sharedThash, ct: 'b2xkZXI=', mtime: olderTime },
 	]);
-	assertEquals(staleRes.conflicts, [sharedThash]);
-	assertEquals(staleRes.serverChanges.length, 1);
-	assertEquals(staleRes.serverChanges[0].ct, 'bmV3ZXI=');
+	assertEquals(staleRes.conflicts.length, 1);
+	assertEquals(staleRes.conflicts[0].thash, sharedThash);
+	assertEquals(staleRes.conflicts[0].serverRow.ct, 'bmV3ZXI=');
 
 	await deleteWiki(tok);
 });
 
 Deno.test('wiki asset serving: Brotli encoding and fallback decompression', async () => {
 	const tok = await createWiki();
-	const testHtml = '<!doctype html><html><head><title>Test Wiki</title></head><body><h1>Hello World</h1></body></html>';
-	const uploadRes = await _uploadAppFile(tok, testHtml, {}, 'app.html');
-	const prefix = uploadRes.urlprefix; // e.g. "halftoken/"
+	const prefix = tok.slice(0, tok.length / 2) + '/';
 
 	// 1. Request with Accept-Encoding: br (like Firefox)
 	const brReq = new Request(`http://example.com/${prefix}app.html`, {
@@ -507,8 +444,8 @@ Deno.test('wiki asset serving: Brotli encoding and fallback decompression', asyn
 	assertEquals(brResp.status, 200);
 	assertEquals(brResp.headers.get('content-encoding'), 'br');
 	const brBytes = new Uint8Array(await brResp.arrayBuffer());
-	const decompressed = brotliDecompressSync(brBytes);
-	assertEquals(new TextDecoder().decode(decompressed), testHtml);
+	const decompressed = new TextDecoder().decode(brotliDecompressSync(brBytes));
+	assertEquals(decompressed.includes('$:/plugins/mblackman/tiddlypwa'), true);
 
 	// 2. Request without br (fallback to uncompressed)
 	const noBrReq = new Request(`http://example.com/${prefix}app.html`, {
@@ -518,7 +455,7 @@ Deno.test('wiki asset serving: Brotli encoding and fallback decompression', asyn
 	assertEquals(noBrResp.status, 200);
 	assertEquals(noBrResp.headers.get('content-encoding'), null);
 	const rawText = await noBrResp.text();
-	assertEquals(rawText, testHtml);
+	assertEquals(rawText, decompressed);
 
 	await deleteWiki(tok);
 });
@@ -560,86 +497,6 @@ Deno.test('wiki asset serving: unseeded wiki falls back to bundled default app',
 	await deleteWiki(tok);
 });
 
-Deno.test('wiki asset serving: resetapp reverts custom app back to bundled default', async () => {
-	const tok = await createWiki();
-	const prefix = tok.slice(0, tok.length / 2);
-	const customHtml = '<!doctype html><html><body><h1>Custom Plugin Theme</h1></body></html>';
-
-	// 1. Upload custom app
-	await _uploadAppFile(tok, customHtml, {}, 'app.html');
-	const customReq = new Request(`http://example.com/${prefix}/app.html`);
-	const customResp = await app.handle(customReq);
-	assertEquals(customResp.status, 200);
-	assertEquals(await customResp.text(), customHtml);
-
-	// 2. Reset app
-	const resetRes = await resetApp(tok);
-	assertEquals(resetRes, {});
-
-	// 3. Verify it now serves the bundled default again
-	const defaultReq = new Request(`http://example.com/${prefix}/app.html`);
-	const defaultResp = await app.handle(defaultReq);
-	assertEquals(defaultResp.status, 200);
-	const defaultText = await defaultResp.text();
-	assertEquals(defaultText.includes('$:/plugins/mblackman/tiddlypwa'), true);
-
-	await deleteWiki(tok);
-});
-
-Deno.test('monitor stream sends periodic keepalive comments and handles cancellation', async () => {
-	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
-	const query = new URLSearchParams({ token: tok, browserToken: 'testbrowser' });
-	// Use a 20ms interval for fast test execution
-	const resp = app.handleMonitor(query, 20);
-	assertEquals(resp.status, 200);
-	assertEquals(resp.headers.get('content-type'), 'text/event-stream');
-
-	const reader = resp.body!.getReader();
-	const decoder = new TextDecoder();
-	let chunks = '';
-
-	// Read initial 'hi' event and at least one keepalive comment
-	while (!chunks.includes(': keepalive')) {
-		const { value, done } = await reader.read();
-		if (done) break;
-		chunks += decoder.decode(value, { stream: true });
-	}
-
-	assertEquals(chunks.includes('event: hi\ndata: 1\n\n'), true);
-	assertEquals(chunks.includes(': keepalive\n\n'), true);
-
-	// Cancel stream and verify clean shutdown
-	await reader.cancel();
-	await deleteWiki(tok);
-});
-
-Deno.test('wiki asset serving: rejects uploads exceeding limits or malformed input', async () => {
-	const tok = await createWiki();
-
-	// Empty files object
-	const emptyRes = await apiWithDev({ op: 'uploadapp', token: tok, authcode: 'test', files: {} });
-	assertEquals(emptyRes.error, 'EPROTO');
-
-	// Too many files (> 20)
-	const tooManyFiles: Record<string, unknown> = {};
-	for (let i = 0; i < 21; i++) {
-		tooManyFiles[`file_${i}.txt`] = { body: 'content', ctype: 'text/plain' };
-	}
-	const tooManyRes = await apiWithDev({ op: 'uploadapp', token: tok, authcode: 'test', files: tooManyFiles });
-	assertEquals(tooManyRes.error, 'EPROTO');
-
-	// Invalid empty filename
-	const emptyNameRes = await apiWithDev({
-		op: 'uploadapp',
-		token: tok,
-		authcode: 'test',
-		files: { '': { body: 'content', ctype: 'text/plain' } },
-	});
-	assertEquals(emptyNameRes.error, 'EPROTO');
-
-	await deleteWiki(tok);
-});
-
 Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', async () => {
 	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 
@@ -661,7 +518,7 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 		deviceId: TEST_DEV_ID,
 		deviceSecret: TEST_DEV_SECRET,
 	});
-	await sync(tok, 'real-authcode', new Date(), new Date(0), []);
+	await syncPull(tok, 'real-authcode', 0);
 
 	// Matching authcode succeeds
 	const okRes = await app.handle(
@@ -682,112 +539,6 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 	);
 	assertEquals(badRes.status, 401);
 	assertEquals(await badRes.json(), { error: 'EAUTH' });
-
-	await deleteWiki(tok);
-});
-
-Deno.test('Piece 3: uploadapp allowlists app filenames, enforces ctypes, and respects allowCustomAppUpload', async () => {
-	const tok = await createWiki();
-	const prefix = tok.slice(0, tok.length / 2);
-
-	// Reject arbitrary filenames
-	for (const badName of ['evil.html', '../app.html', 'shell.svg']) {
-		const res = await apiWithDev({
-			op: 'uploadapp',
-			token: tok,
-			authcode: 'test',
-			files: { [badName]: { body: '<svg/>', ctype: 'image/svg+xml' } },
-		});
-		assertEquals(res.error, 'EPROTO');
-	}
-
-	// Enforce canonical content-type even if client passes spoofed ctype
-	const okRes = await apiWithDev({
-		op: 'uploadapp',
-		token: tok,
-		authcode: 'test',
-		files: {
-			'app.html': { body: '<!doctype html><html>ok</html>', ctype: 'application/x-evil' },
-			'sw.js': { body: '// sw', ctype: 'text/html' },
-		},
-	});
-	assertEquals(okRes.urlprefix, `${prefix}/`);
-
-	const htmlResp = await app.handle(new Request(`http://example.com/${prefix}/app.html`));
-	assertEquals(htmlResp.status, 200);
-	assertEquals(htmlResp.headers.get('content-type'), 'text/html; charset=utf-8');
-	assertEquals(htmlResp.headers.get('x-content-type-options'), 'nosniff');
-	assertEquals(htmlResp.headers.get('referrer-policy'), 'no-referrer');
-	assertEquals(htmlResp.headers.get('x-frame-options'), 'SAMEORIGIN');
-
-	const swResp = await app.handle(new Request(`http://example.com/${prefix}/sw.js`));
-	assertEquals(swResp.status, 200);
-	assertEquals(swResp.headers.get('content-type'), 'application/javascript; charset=utf-8');
-	assertEquals(swResp.headers.get('x-content-type-options'), 'nosniff');
-
-	// Disabled custom uploads returns 403 EFORBIDDEN
-	const lockedApp = new TiddlyPWASyncApp(
-		new SQLiteDatastore(),
-		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
-		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
-		'',
-		undefined,
-		{ allowCustomAppUpload: false },
-	);
-	const created: any = await lockedApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
-		}),
-	).then((r) => r.json());
-	const blockedResp = await lockedApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'uploadapp',
-				token: created.token,
-				files: { 'app.html': { body: '<html/>', ctype: 'text/html' } },
-			}),
-		}),
-	);
-	assertEquals(blockedResp.status, 403);
-	assertEquals(await blockedResp.json(), { error: 'EFORBIDDEN' });
-
-	await deleteWiki(tok);
-});
-
-Deno.test('Piece 3: monitor endpoint supports halftoken + authcode without exposing full token', async () => {
-	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
-	const half = tok.slice(0, Math.floor(tok.length / 2));
-
-	// Before authcode is set on wiki, halftoken monitor is rejected
-	const unauth = app.handleMonitor(new URLSearchParams({ halftoken: half, authcode: 'abc', browserToken: 'b1' }), 20);
-	assertEquals(unauth.status, 401);
-
-	await api({
-		op: 'device_register',
-		token: tok,
-		authcode: 'monitor-secret',
-		deviceId: TEST_DEV_ID,
-		deviceSecret: TEST_DEV_SECRET,
-	});
-	await sync(tok, 'monitor-secret', new Date(), new Date(0), []);
-
-	// Wrong authcode is rejected
-	const bad = app.handleMonitor(new URLSearchParams({ halftoken: half, authcode: 'wrong', browserToken: 'b1' }), 20);
-	assertEquals(bad.status, 401);
-
-	// Valid halftoken + authcode streams SSE events
-	const ok = app.handleMonitor(
-		new URLSearchParams({ halftoken: half, authcode: 'monitor-secret', browserToken: 'b1' }),
-		20,
-	);
-	assertEquals(ok.status, 200);
-	const reader = ok.body!.getReader();
-	const first = new TextDecoder().decode((await reader.read()).value);
-	assertEquals(first.includes('event: hi'), true);
-	await reader.cancel();
 
 	await deleteWiki(tok);
 });
@@ -834,7 +585,7 @@ Deno.test('P1-6: admin authentication rate-limits repeated failed attempts per I
 	assertEquals(otherOk.status, 200);
 });
 
-Deno.test('Batch 1 security: default allowCustomAppUpload=false, reauth blocks unauthenticated uploadapp, COOP/noopener/no-store headers', async () => {
+Deno.test('Batch 1 security: retired uploadapp/uploadplugins return EPROTO, COOP/noopener/no-store headers', async () => {
 	const defaultApp = new TiddlyPWASyncApp(
 		new SQLiteDatastore(),
 		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
@@ -846,79 +597,21 @@ Deno.test('Batch 1 security: default allowCustomAppUpload=false, reauth blocks u
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
 	).then((r) => r.json());
-	const blockedDefault = await defaultApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'uploadapp',
-				token: tok1,
-				authcode: 'abc',
-				files: { 'app.html': { body: '<html/>', ctype: 'text/html' } },
+	for (const retiredOp of ['uploadapp', 'uploadplugins', 'monitor_ticket']) {
+		const resp = await defaultApp.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: retiredOp,
+					token: tok1,
+					authcode: 'abc',
+				}),
 			}),
-		}),
-	);
-	assertEquals(blockedDefault.status, 403);
-	assertEquals(await blockedDefault.json(), { error: 'EFORBIDDEN' });
-
-	// With allowCustomAppUpload enabled, initialized wiki without authcode is still rejected
-	const uploadEnabledApp = new TiddlyPWASyncApp(
-		new SQLiteDatastore(),
-		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
-		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
-		'',
-		undefined,
-		{ allowCustomAppUpload: true },
-	);
-	const { token: tok2 } = await uploadEnabledApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
-		}),
-	).then((r) => r.json());
-	await uploadEnabledApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok2,
-				authcode: 'secret-auth',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
-	await uploadEnabledApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync',
-				token: tok2,
-				authcode: 'secret-auth',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				salt: 'c2FsdA==',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [{ thash: 'T3dP', ct: '1111' }],
-			}),
-		}),
-	).then((r) => r.json());
-	const unauthUpload = await uploadEnabledApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'uploadapp',
-				token: tok2,
-				files: { 'app.html': { body: '<html/>', ctype: 'text/html' } },
-			}),
-		}),
-	);
-	assertEquals(unauthUpload.status, 401);
-	assertEquals(await unauthUpload.json(), { error: 'EAUTH' });
+		);
+		assertEquals(resp.status, 400);
+		assertEquals(await resp.json(), { error: 'EPROTO' });
+	}
 
 	// Security headers on admin homepage and bootstrap.json
 	const homeResp = await defaultApp.handle(new Request('http://example.com/'));
@@ -954,19 +647,17 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token,
 				authcode: '',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
+				sinceSeq: 0,
 			}),
 		}),
 	);
 	assertEquals(emptyAuth.status, 400);
 	assertEquals(await emptyAuth.json(), { error: 'EPROTO' });
 
-	// Reject duplicate thash in single sync batch
+	// Reject duplicate thash in single sync_push batch
 	await testApp.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -985,17 +676,15 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_push',
 				token,
 				authcode: 'auth-one',
 				deviceId: TEST_DEV_ID,
 				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDE=',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [
-					{ thash: 'T3dP', ct: '1111', baseMtime: null },
-					{ thash: 'T3dP', ct: '2222', baseMtime: null },
+				changes: [
+					{ thash: 'T3dP', ct: '1111', baseSeq: null },
+					{ thash: 'T3dP', ct: '2222', baseSeq: null },
 				],
 			}),
 		}),
@@ -1009,15 +698,13 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token,
 				authcode: 'auth-one',
 				deviceId: TEST_DEV_ID,
 				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDE=',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
+				sinceSeq: 0,
 			}),
 		}),
 	).then((r) => r.json());
@@ -1075,15 +762,13 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token,
 				authcode: 'auth-two',
 				deviceId: TEST_DEV_ID,
 				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdDI=',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
+				sinceSeq: 0,
 			}),
 		}),
 	).then((r) => r.json());
@@ -1189,15 +874,13 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 			method: 'POST',
 			body: JSON.stringify({
 				tiddlypwa: 1,
-				op: 'sync',
+				op: 'sync_pull',
 				token,
 				authcode: 'super-secret-authcode',
 				deviceId: TEST_DEV_ID,
 				deviceSecret: TEST_DEV_SECRET,
 				salt: 'c2FsdA==',
-				now: new Date().toISOString(),
-				lastSync: new Date(0).toISOString(),
-				clientChanges: [],
+				sinceSeq: 0,
 			}),
 		}),
 	).then((r) => r.json());
@@ -1211,45 +894,6 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 	assertEquals(listRes.wikis.length, 1);
 	assertEquals(listRes.wikis[0].authcode, undefined);
 	assertEquals(listRes.wikis[0].hasAuthcode, true);
-
-	// 5. Monitor requires authcode once wiki.authcode is set, and single-use monitor_ticket works
-	const unauthTokenMon = listApp.handleMonitor(new URLSearchParams({ token, browserToken: 'b1' }), 20);
-	assertEquals(unauthTokenMon.status, 401);
-
-	const wrongAuthMon = listApp.handleMonitor(
-		new URLSearchParams({ token, authcode: 'wrong', browserToken: 'b1' }),
-		20,
-	);
-	assertEquals(wrongAuthMon.status, 401);
-
-	const ticketResp = await listApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'monitor_ticket',
-				token,
-				authcode: 'super-secret-authcode',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				browserToken: 'b1',
-			}),
-		}),
-	);
-	assertEquals(ticketResp.status, 200);
-	const { ticket } = await ticketResp.json();
-	assertEquals(typeof ticket, 'string');
-
-	const monOk = listApp.handleMonitor(new URLSearchParams({ ticket, browserToken: 'b1' }), 20);
-	assertEquals(monOk.status, 200);
-	const reader = monOk.body!.getReader();
-	const chunk = new TextDecoder().decode((await reader.read()).value);
-	assertEquals(chunk.includes('event: hi'), true);
-	await reader.cancel();
-
-	// Reusing the same single-use ticket must be rejected
-	const replayMon = listApp.handleMonitor(new URLSearchParams({ ticket, browserToken: 'b1' }), 20);
-	assertEquals(replayMon.status, 401);
 });
 
 Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, and >40 tiddler keyset streaming', async () => {
@@ -1296,42 +940,34 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	assertEquals(longNote.error, 'EPROTO');
 
 	const tooManyChanges = await api({
-		op: 'sync',
+		op: 'sync_push',
 		token: tok,
 		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: Array.from({ length: 5001 }, () => ({ thash: 'AAAA' })),
+		changes: Array.from({ length: 251 }, () => ({ thash: 'AAAA' })),
 	});
 	assertEquals(tooManyChanges.error, 'EPROTO');
 
 	const oversizedThash = await apiWithDev({
-		op: 'sync',
+		op: 'sync_push',
 		token: tok,
 		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [{ thash: btoa('x'.repeat(65)), ct: 'AAAA' }],
+		changes: [{ thash: btoa('x'.repeat(65)), ct: 'AAAA' }],
 	});
 	assertEquals(oversizedThash.error, 'EPROTO');
 
 	const oversizedIv = await apiWithDev({
-		op: 'sync',
+		op: 'sync_push',
 		token: tok,
 		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [{ thash: 'AAAA', iv: btoa('x'.repeat(65)), ct: 'AAAA' }],
+		changes: [{ thash: 'AAAA', iv: btoa('x'.repeat(65)), ct: 'AAAA' }],
 	});
 	assertEquals(oversizedIv.error, 'EPROTO');
 
 	const tooManyAck = await api({
-		op: 'sync',
+		op: 'sync_pull',
 		token: tok,
 		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [],
+		sinceSeq: 0,
 		ackPatches: Array.from({ length: 501 }, (_, i) => `p${i}`),
 	});
 	assertEquals(tooManyAck.error, 'EPROTO');
@@ -1344,40 +980,78 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 	});
 	assertEquals(oversizedPush.error, 'EPROTO');
 
-	// 3. Multi-page keyset streaming (> 40 tiddlers across pages of 16)
+	// 3. Multi-page bounded sync_pull (42 tiddlers across pages of 16)
 	const batch = Array.from({ length: 42 }, (_, i) => ({
 		thash: btoa(`tid_${String(i).padStart(3, '0')}`),
 		ct: btoa(`body_${i}`),
-		baseMtime: null,
+		baseSeq: null,
 	}));
-	const writeRes = await apiWithDev({
-		op: 'sync',
+	const writeRes = await syncPush(tok, 'test', batch);
+	assertEquals(writeRes.committed?.length, 42);
+
+	const collected: any[] = [];
+	let cursorSeq = 0;
+	let pages = 0;
+	while (true) {
+		const page = await syncPull(tok, 'test', cursorSeq, { limit: 16 });
+		pages++;
+		collected.push(...page.changes);
+		cursorSeq = page.nextSeq;
+		if (!page.hasMore) break;
+	}
+	assertEquals(pages, 3);
+	assertEquals(collected.length, 42);
+	assertEquals(new Set(collected.map((c: any) => c.thash)).size, 42);
+
+	// 4. Targeted get_tiddlers fetches requested hashes with blobs
+	const got = await apiWithDev({
+		op: 'get_tiddlers',
 		token: tok,
 		authcode: 'test',
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: batch,
+		thashes: [batch[0].thash, batch[41].thash],
 	});
-	assertEquals(writeRes.successes?.length, 42);
-
-	const readRes = await sync(tok, 'test', new Date(), new Date(0), []);
-	assertEquals(readRes.serverChanges.length, 42);
-	assertEquals(new Set(readRes.serverChanges.map((c: any) => c.thash)).size, 42);
+	assertEquals(got.tiddlers.length, 2);
 
 	await deleteWiki(tok);
 });
 
-Deno.test('Batch 5 shutdown: app.shutdown closes active SSE monitor streams cleanly', async () => {
+Deno.test('Batch 5 shutdown: app.shutdown closes active SSE /api/events streams cleanly', async () => {
 	const db = new SQLiteDatastore();
 	const sApp = new TiddlyPWASyncApp(
 		db,
 		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ sseHeartbeatMs: 50 },
 	);
 	const tok = 'wiki-sse-shutdown-1234567890123456';
 	db.createWiki(tok);
+	await sApp.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode: 'sse-auth',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
 
-	const resp = sApp.handleMonitor(new URLSearchParams({ token: tok, browserToken: 'b1' }), 50);
+	const resp = await sApp.handle(
+		new Request('http://example.com/api/events', {
+			method: 'GET',
+			headers: {
+				'x-tiddlypwa-token': tok,
+				'x-tiddlypwa-authcode': 'sse-auth',
+				'x-tiddlypwa-device-id': TEST_DEV_ID,
+				'x-tiddlypwa-device-secret': TEST_DEV_SECRET,
+			},
+		}),
+	);
 	assertEquals(resp.status, 200);
 	const reader = resp.body!.getReader();
 	const first = await reader.read();
@@ -1419,16 +1093,38 @@ Deno.test('Batch 6 ops: healthz, strict basepath, x-accel-buffering, CORS, and e
 	assertEquals(healthOk.headers.get('cache-control'), 'no-store');
 	assertEquals(await healthOk.json(), { ok: true });
 
-	// SSE monitor includes x-accel-buffering: no and custom CORS origin
+	// SSE /api/events includes x-accel-buffering: no and custom CORS origin
 	const tok = 'wiki-b6-123456789012345678901234567890123456';
 	db.createWiki(tok);
+	await appWithBase.handle(
+		new Request('http://example.com/mywiki/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({
+				tiddlypwa: 1,
+				op: 'device_register',
+				token: tok,
+				authcode: 'b6-auth',
+				deviceId: TEST_DEV_ID,
+				deviceSecret: TEST_DEV_SECRET,
+			}),
+		}),
+	);
 	const sseResp = await appWithBase.handle(
-		new Request(`http://example.com/mywiki/tid.dly?op=monitor&token=${tok}&browserToken=b1`),
+		new Request('http://example.com/mywiki/api/events', {
+			method: 'GET',
+			headers: {
+				'x-tiddlypwa-token': tok,
+				'x-tiddlypwa-authcode': 'b6-auth',
+				'x-tiddlypwa-device-id': TEST_DEV_ID,
+				'x-tiddlypwa-device-secret': TEST_DEV_SECRET,
+			},
+		}),
 	);
 	assertEquals(sseResp.status, 200);
 	assertEquals(sseResp.headers.get('x-accel-buffering'), 'no');
 	assertEquals(sseResp.headers.get('access-control-allow-origin'), customOrigin);
 	await sseResp.body?.cancel();
+	appWithBase.shutdown();
 
 	// handleAppFile returns custom CORS header (both 200 and 304)
 	await appWithBase.loadDefaultApp();

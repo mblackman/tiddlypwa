@@ -26,63 +26,61 @@ const createWikiWithDevice = async (authcode = 'test') => {
 	return token as string;
 };
 
-Deno.test('x-server-time header returns 1970 for empty database', async () => {
+Deno.test('sync_pull returns headSeq 0 for empty database', async () => {
 	const token = await createWikiWithDevice();
 
 	const syncResp = await api({
-		op: 'sync',
+		op: 'sync_pull',
 		token,
 		authcode: 'test',
 		deviceId: DEVICE_ID,
 		deviceSecret: DEVICE_SECRET,
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [],
+		sinceSeq: 0,
 	});
-	assertEquals(syncResp.headers.get('x-server-time'), new Date(0).toISOString());
+	assertEquals(syncResp.status, 200);
+	const json = await syncResp.json();
+	assertEquals(json.headSeq, 0);
+	assertEquals(json.nextSeq, 0);
+	assertEquals(json.hasMore, false);
+	assertEquals(json.changes.length, 0);
 
 	await api({ op: 'delete', atoken: 'test', token });
 });
 
-Deno.test('x-server-time header returns maxMtime BEFORE transaction starts', async () => {
+Deno.test('sync_push assigns monotonic serverSeq and sync_pull advances nextSeq', async () => {
 	const token = await createWikiWithDevice();
 
 	// 1. Write a tiddler
 	const writeResp = await api({
-		op: 'sync',
+		op: 'sync_push',
 		token,
 		authcode: 'test',
 		deviceId: DEVICE_ID,
 		deviceSecret: DEVICE_SECRET,
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [
-			{ thash: 'T3dP', ct: '1111' },
+		changes: [
+			{ thash: 'T3dP', ct: '1111', baseSeq: null },
 		],
 	});
-
-	// x-server-time for this request should still be 1970 because the maxMtime before this transaction was 0
-	assertEquals(writeResp.headers.get('x-server-time'), new Date(0).toISOString());
-
+	assertEquals(writeResp.status, 200);
 	const writeJson = await writeResp.json();
-	const serverTimeMs = new Date(writeJson.successes[0].mtime).getTime();
+	assertEquals(writeJson.committed.length, 1);
+	assertEquals(writeJson.committed[0].serverSeq, 1);
+	assertEquals(writeJson.headSeq, 1);
 
-	// 2. Read the tiddler
+	// 2. Read the tiddler via sync_pull
 	const readResp = await api({
-		op: 'sync',
+		op: 'sync_pull',
 		token,
 		authcode: 'test',
 		deviceId: DEVICE_ID,
 		deviceSecret: DEVICE_SECRET,
-		now: new Date(),
-		lastSync: new Date(0),
-		clientChanges: [],
+		sinceSeq: 0,
 	});
 	const readJson = await readResp.json();
-
-	// x-server-time should now be the time of the tiddler we wrote!
-	assertEquals(new Date(readResp.headers.get('x-server-time')!).getTime(), serverTimeMs);
-	assertEquals(readJson.serverChanges.length, 1);
+	assertEquals(readJson.headSeq, 1);
+	assertEquals(readJson.nextSeq, 1);
+	assertEquals(readJson.changes.length, 1);
+	assertEquals(readJson.changes[0].serverSeq, 1);
 
 	await api({ op: 'delete', atoken: 'test', token });
 });

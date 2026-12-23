@@ -1,0 +1,251 @@
+import { encodeBase64Url } from '@std/encoding/base64url';
+import {
+	constantTimeEqual,
+	DEVICE_ID_RE,
+	DEVICE_SECRET_MAX_LEN,
+	DEVICE_SECRET_MIN_LEN,
+	encodeDeviceMetaFields,
+	extractDeviceCredentials,
+	hashDeviceSecret,
+	isValidAuthcode,
+	lookupWiki,
+	parseDeviceEncryptedMeta,
+	requireWikiAndDeviceAuth,
+	type ServerContext,
+} from './context.ts';
+
+const PAIRING_TICKET_TTL_MS = 5 * 60_000;
+const PAIRING_TICKET_MAX_ENTRIES = 1000;
+
+export class PairingTicketStore {
+	#tickets: Map<string, { token: string; expiresAt: number }> = new Map();
+
+	mint(token: string): { ticket: string; expiresAt: number } {
+		const now = Date.now();
+		if (this.#tickets.size >= PAIRING_TICKET_MAX_ENTRIES) {
+			for (const [k, v] of this.#tickets) {
+				if (v.expiresAt <= now) this.#tickets.delete(k);
+			}
+			if (this.#tickets.size >= PAIRING_TICKET_MAX_ENTRIES) {
+				const oldest = this.#tickets.keys().next().value;
+				if (oldest !== undefined) this.#tickets.delete(oldest);
+			}
+		}
+		const ticket = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const expiresAt = now + PAIRING_TICKET_TTL_MS;
+		this.#tickets.set(ticket, { token, expiresAt });
+		return { ticket, expiresAt };
+	}
+
+	consume(ticket: unknown, token: string): boolean {
+		if (typeof ticket !== 'string' || ticket.length < 16 || ticket.length > 128) return false;
+		const entry = this.#tickets.get(ticket);
+		if (!entry) return false;
+		const now = Date.now();
+		if (entry.expiresAt <= now) {
+			this.#tickets.delete(ticket);
+			return false;
+		}
+		if (!constantTimeEqual(entry.token, token)) {
+			return false;
+		}
+		this.#tickets.delete(ticket);
+		return true;
+	}
+}
+
+export function handleCreatePairingTicket(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+	const { ticket, expiresAt } = ctx.mintPairingTicket(auth.token);
+	return Response.json(
+		{ ticket, expiresAt },
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export function handleDeviceRegister(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
+	const { authcode, encMetaIv, encMetaCt, pushEndpoint, pairingTicket } = data;
+	if (data.name !== undefined || data.label !== undefined) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const { deviceId, deviceSecret } = extractDeviceCredentials(data, headers);
+	if (
+		!isValidAuthcode(authcode) ||
+		!deviceId || !DEVICE_ID_RE.test(deviceId) ||
+		!deviceSecret || deviceSecret.length < DEVICE_SECRET_MIN_LEN || deviceSecret.length > DEVICE_SECRET_MAX_LEN
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (
+		pushEndpoint !== undefined && pushEndpoint !== null &&
+		(typeof pushEndpoint !== 'string' || pushEndpoint.length === 0 || pushEndpoint.length > 2048 ||
+			(!pushEndpoint.startsWith('https://') && !pushEndpoint.startsWith('http://')))
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
+	if (!meta.ok) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+
+	const nowMs = Date.now();
+	const secretHash = hashDeviceSecret(deviceSecret);
+	let authFailed = false;
+	let pairingRequired = false;
+	let upsertRes: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
+
+	ctx.db.transaction(() => {
+		const freshWiki = ctx.db.getWiki(token);
+		if (!freshWiki || (freshWiki.authcode && !constantTimeEqual(authcode, freshWiki.authcode))) {
+			authFailed = true;
+			return;
+		}
+		const existing = ctx.db.getWikiDevice(token, deviceId);
+		if (existing) {
+			if (existing.revoked_at !== null && existing.revoked_at !== undefined) {
+				upsertRes = { ok: false, reason: 'revoked' };
+				return;
+			}
+			if (!constantTimeEqual(secretHash, existing.device_secret_hash)) {
+				upsertRes = { ok: false, reason: 'revoked' };
+				return;
+			}
+		} else {
+			const activeCount = ctx.db.listWikiDevices(token).filter((d) => d.revoked_at === null).length;
+			if (activeCount > 0 && !ctx.consumePairingTicket(pairingTicket, token)) {
+				pairingRequired = true;
+				return;
+			}
+		}
+		if (!freshWiki.authcode) {
+			ctx.db.bindWikiAuthcodeIfUnset(token, authcode);
+		}
+		upsertRes = ctx.db.upsertWikiDevice({
+			token,
+			device_id: deviceId,
+			device_secret_hash: secretHash,
+			enc_meta_iv: meta.iv,
+			enc_meta_ct: meta.ct,
+			push_endpoint: pushEndpoint === undefined ? undefined : (pushEndpoint as string | null),
+			created_at: nowMs,
+			last_seen_at: nowMs,
+		});
+	});
+
+	if (authFailed) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	if (pairingRequired) {
+		return Response.json({ error: 'EPAIRINGREQUIRED' }, { headers: ctx.corsHeaders(), status: 403 });
+	}
+	if (!upsertRes.ok) {
+		if (upsertRes.reason === 'revoked') {
+			return Response.json({ error: 'EDEVICEREVOKED' }, { headers: ctx.corsHeaders(), status: 403 });
+		}
+		return Response.json({ error: 'ELIMIT' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	return Response.json(
+		{ ok: true, deviceId, requireDeviceAuth: true },
+		{ headers: ctx.corsHeaders(), status: 200 },
+	);
+}
+
+export function handleDeviceList(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const onlineIds = ctx.sseBroker.onlineDeviceIds(auth.token);
+	const devices = ctx.db.listWikiDevices(auth.token).map((row) => ({
+		deviceId: row.device_id,
+		...encodeDeviceMetaFields(row.enc_meta_iv, row.enc_meta_ct),
+		hasPush: Boolean(row.push_endpoint),
+		createdAt: row.created_at,
+		lastSeenAt: row.last_seen_at,
+		revokedAt: row.revoked_at ?? null,
+		isOnline: row.revoked_at == null && onlineIds.has(row.device_id),
+	}));
+	return Response.json(
+		{
+			ok: true,
+			requireDeviceAuth: true,
+			devices,
+		},
+		{ headers: ctx.corsHeaders(), status: 200 },
+	);
+}
+
+export function handleDeviceRename(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	if (data.name !== undefined || data.label !== undefined) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const { targetDeviceId, encMetaIv, encMetaCt } = data;
+	const resolvedTargetId = typeof targetDeviceId === 'string' && targetDeviceId.trim()
+		? targetDeviceId.trim()
+		: auth.deviceId;
+	if (!resolvedTargetId || !DEVICE_ID_RE.test(resolvedTargetId)) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, true);
+	if (!meta.ok) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const updated = ctx.db.renameWikiDevice(auth.token, resolvedTargetId, meta.iv, meta.ct);
+	if (!updated) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	return Response.json({ ok: true, deviceId: resolvedTargetId }, { headers: ctx.corsHeaders(), status: 200 });
+}
+
+export function handleDeviceRevoke(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Response {
+	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const { targetDeviceId } = data;
+	if (typeof targetDeviceId !== 'string' || !DEVICE_ID_RE.test(targetDeviceId)) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const res = ctx.db.revokeWikiDevice(auth.token, targetDeviceId, Date.now());
+	if (!res.revoked) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const disconnectedSse = ctx.sseBroker.disconnectClient(auth.token, targetDeviceId);
+	return Response.json(
+		{
+			ok: true,
+			deviceId: targetDeviceId,
+			pushDeleted: Boolean(res.pushEndpoint),
+			disconnectedSse,
+		},
+		{ headers: ctx.corsHeaders(), status: 200 },
+	);
+}

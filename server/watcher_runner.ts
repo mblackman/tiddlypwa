@@ -2,6 +2,7 @@ import { encodeBase64 } from '@std/encoding/base64';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { Datastore, WatcherModuleRow } from './data.d.ts';
 import { broadcastWikiPush, VapidKeys } from './webpush.ts';
+import { createZeroPermissionWorker } from './worker_sandbox.ts';
 
 const utfenc = new TextEncoder();
 const utfdec = new TextDecoder();
@@ -1073,21 +1074,7 @@ self.onmessage = async (evt) => {
 			const bootstrapUrl = `data:application/javascript;base64,${encodeBase64(utfenc.encode(bootstrapSource))}`;
 
 			let settled = false;
-			const worker = new Worker(bootstrapUrl, {
-				type: 'module',
-				deno: {
-					permissions: {
-						read: false,
-						write: false,
-						net: false,
-						env: false,
-						run: false,
-						ffi: false,
-						sys: false,
-						import: false,
-					},
-				},
-			});
+			const worker = createZeroPermissionWorker(bootstrapUrl);
 
 			const abortController = new AbortController();
 			const fetchOptions: WatcherRunnerOptions = {

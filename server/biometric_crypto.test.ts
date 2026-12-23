@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from '@std/assert';
+import * as cryptoEnvelopeMod from '../src/client/shared/crypto_envelope.ts';
 
 const utfenc = new TextEncoder();
 
@@ -110,11 +111,8 @@ Deno.test('Biometric Crypto: wrong PRF secret fails authenticated decryption', a
 });
 
 Deno.test('Biometric Crypto v2: legacy biometric_prf read-compat unwrap and silent re-wrap into AAD-bound PrfKeySlot', async () => {
-	const envelopeSource = Deno.readTextFileSync('./plugins/tiddlypwa/crypto_envelope.js');
 	// deno-lint-ignore no-explicit-any
-	const mod: { exports: any } = { exports: {} };
-	new Function('module', 'exports', envelopeSource)(mod, mod.exports);
-	const envMod = mod.exports;
+	const envMod: any = cryptoEnvelopeMod;
 
 	const originalBasebits = crypto.getRandomValues(new Uint8Array(32));
 	const prfSecret = crypto.getRandomValues(new Uint8Array(32));

@@ -61,7 +61,7 @@ Deno.test('QR Code: SVG includes explicit dimensions and QR container sizes to f
 		/\.tiddlypwa-qr-mat\s*\{[^}]*display:\s*block;[^}]*inline-size:\s*100%;/,
 	);
 
-	const mainJs = Deno.readTextFileSync(new URL('../plugins/tiddlypwa/main.js', import.meta.url));
-	const reflectBlock = mainJs.match(/async reflectSyncServers\([\s\S]*?\n\t\t\}/)?.[0] ?? '';
-	assertMatch(reflectBlock, /await this\.updatePairUrl\(\);/);
+	const mainJs = Deno.readTextFileSync(new URL('../output/plugins/tiddlypwa/main.js', import.meta.url));
+	const reflectBlock = mainJs.match(/async function reflectSyncServers\([\s\S]*?\n\}/)?.[0] ?? '';
+	assertMatch(reflectBlock, /await host\.updatePairUrl\(\);/);
 });

@@ -118,7 +118,7 @@ Deno.test('SQLite v6 -> v7 migration creates wiki_devices, shared_tiddlers, and 
 		const db = new SQLiteDatastore(dbPath);
 		try {
 			const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-			assertEquals(ver, 8);
+			assertEquals(ver, 10);
 
 			const wiki = db.getWiki('legacy-wiki-token-1234567890');
 			assertExists(wiki);
@@ -269,7 +269,7 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 		db.upsertPushSubscription({ token, endpoint: push1, p256dh: 'k1', auth: 'a1', created_at: 1000 });
 		db.upsertPushSubscription({ token, endpoint: push2, p256dh: 'k2', auth: 'a2', created_at: 1001 });
 
-		// Register both devices
+		// Register first device (0 active devices -> allowed without ticket)
 		assertEquals(
 			(await rpc(app, {
 				op: 'device_register',
@@ -282,6 +282,31 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 			})).status,
 			200,
 		);
+		// Second device without pairing ticket must be rejected with 403 EPAIRINGREQUIRED
+		const noTicketRes = await rpc(app, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: dev2Id,
+			deviceSecret: dev2Secret,
+			pushEndpoint: push2,
+			...fakeEncMeta(20),
+		});
+		assertEquals(noTicketRes.status, 403);
+		assertEquals(noTicketRes.json.error, 'EPAIRINGREQUIRED');
+
+		// Active dev1 mints a single-use pairing ticket for dev2
+		const ticketRes = await rpc(app, {
+			op: 'create_pairing_ticket',
+			token,
+			authcode,
+			deviceId: dev1Id,
+			deviceSecret: dev1Secret,
+		});
+		assertEquals(ticketRes.status, 200);
+		const pairingTicket = ticketRes.json.ticket as string;
+		assertEquals(typeof pairingTicket, 'string');
+
 		assertEquals(
 			(await rpc(app, {
 				op: 'device_register',
@@ -289,11 +314,24 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 				authcode,
 				deviceId: dev2Id,
 				deviceSecret: dev2Secret,
+				pairingTicket,
 				pushEndpoint: push2,
 				...fakeEncMeta(20),
 			})).status,
 			200,
 		);
+
+		// Replaying the same pairing ticket for a 3rd device must fail
+		const replayRes = await rpc(app, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: 'dev_tablet_replay1',
+			deviceSecret: 'secret-tablet-replay-12345678',
+			pairingTicket,
+		});
+		assertEquals(replayRes.status, 403);
+		assertEquals(replayRes.json.error, 'EPAIRINGREQUIRED');
 
 		// Open SSE streams for both devices
 		const sseResp1 = await app.handle(
@@ -362,14 +400,12 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 
 		// Revoked dev1 receives 403 EDEVICEREVOKED on sync, verify_auth, device_register, and SSE
 		const syncRevoked = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
 			deviceId: dev1Id,
 			deviceSecret: dev1Secret,
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(syncRevoked.status, 403);
 		assertEquals(syncRevoked.json.error, 'EDEVICEREVOKED');
@@ -421,14 +457,12 @@ Deno.test('Device revoke: kills target SSE stream, deletes linked push subscript
 
 		// Active dev2 still syncs cleanly
 		const syncOk = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
 			deviceId: dev2Id,
 			deviceSecret: dev2Secret,
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(syncOk.status, 200);
 
@@ -451,12 +485,10 @@ Deno.test('Device auth is unconditionally enforced for sync, SSE, and RPCs while
 
 		// Unregistered client without deviceId is rejected on sync with 403 EDEVICEREVOKED
 		const unregSync = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(unregSync.status, 403);
 		assertEquals(unregSync.json.error, 'EDEVICEREVOKED');
@@ -496,12 +528,10 @@ Deno.test('Device auth is unconditionally enforced for sync, SSE, and RPCs while
 
 		// Client without deviceId is rejected with 403 EDEVICEREVOKED on sync & SSE
 		const missingDevSync = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(missingDevSync.status, 403);
 		assertEquals(missingDevSync.json.error, 'EDEVICEREVOKED');
@@ -520,28 +550,24 @@ Deno.test('Device auth is unconditionally enforced for sync, SSE, and RPCs while
 
 		// Unregistered deviceId is also rejected on sync & device_list
 		const unknownSync = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
 			deviceId: 'dev_unknown_9999',
 			deviceSecret: 'secret-unknown-9999-abcdef',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(unknownSync.status, 403);
 		assertEquals(unknownSync.json.error, 'EDEVICEREVOKED');
 
 		// Registered device succeeds on sync & verify_auth
 		const regSyncOk = await rpc(app, {
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
 			deviceId: devId,
 			deviceSecret: devSecret,
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		});
 		assertEquals(regSyncOk.status, 200);
 

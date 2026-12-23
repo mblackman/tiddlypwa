@@ -10,7 +10,6 @@ const TEST_ADMIN_HASH = 'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ';
 function createApp(
 	basepath = '',
 	options?: {
-		allowCustomAppUpload?: boolean;
 		corsOrigin?: string;
 		maxSsePerWiki?: number;
 		maxSseTotal?: number;
@@ -24,7 +23,6 @@ function createApp(
 		basepath,
 		undefined,
 		{
-			allowCustomAppUpload: options?.allowCustomAppUpload ?? true,
 			corsOrigin: options?.corsOrigin,
 			maxSsePerWiki: options?.maxSsePerWiki,
 			maxSseTotal: options?.maxSseTotal,
@@ -257,12 +255,10 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 	const bindResp = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode: 'secret-auth',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		},
 		devHeaders,
 	);
@@ -382,7 +378,7 @@ Deno.test('GET /api/events: reverse-proxy headers, CORS_ORIGIN, OPTIONS prefligh
 });
 
 Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and write triggers', async () => {
-	const app = createApp('', { allowCustomAppUpload: true });
+	const app = createApp('');
 	const token = await createWiki(app);
 	const authcode = 'zk-auth-secret-999';
 	const devHeaders = await registerDevice(app, token, authcode);
@@ -413,13 +409,11 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	const syncWriteResp = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_push',
 			token,
 			authcode,
 			browserToken: 'bt-ignored-when-header-present',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [{ thash, ct }],
+			changes: [{ thash, ct, baseSeq: null }],
 		},
 		{ 'x-client-id': 'tab-alpha', ...devHeaders },
 	);
@@ -439,17 +433,14 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	assertEquals(Object.keys(syncEvt1.data).sort(), ['origin', 'rev']);
 	assertEquals(syncEvt1.data, { rev: 1, origin: 'tab-alpha' });
 
-	// Read-only sync (no clientChanges) must NOT emit an SSE event
+	// Read-only sync (no changes) must NOT emit an SSE event
 	const readOnlyResp = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_pull',
 			token,
 			authcode,
-			browserToken: 'bt-readonly',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [],
+			sinceSeq: 0,
 		},
 		devHeaders,
 	);
@@ -461,13 +452,11 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	const syncWriteResp2 = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_push',
 			token,
 			authcode,
 			browserToken: 'bt-fallback',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [{ thash: 'VXdV', ct: 'MTExMQ==' }],
+			changes: [{ thash: 'VXdV', ct: 'MTExMQ==', baseSeq: null }],
 		},
 		devHeaders,
 	);
@@ -494,28 +483,6 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 
 	const syncEvt3 = parseSseEvent((await reader.nextFrame())!);
 	assertEquals(syncEvt3, { event: 'sync', data: { rev: 3, origin: 'key-rotator' } });
-
-	// uploadapp triggers SSE notify with X-Client-Id
-	const uploadResp = await apiPost(
-		app,
-		{
-			op: 'uploadapp',
-			token,
-			authcode,
-			files: {
-				'app.html': {
-					body: '<!doctype html><html></html>',
-					ctype: 'text/html',
-				},
-			},
-		},
-		{ 'x-client-id': 'app-uploader', ...devHeaders },
-	);
-	assertEquals(uploadResp.status, 200);
-	await uploadResp.text();
-
-	const syncEvt4 = parseSseEvent((await reader.nextFrame())!);
-	assertEquals(syncEvt4, { event: 'sync', data: { rev: 4, origin: 'app-uploader' } });
 
 	await reader.close();
 	app.shutdown();
@@ -625,12 +592,10 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 	const w1 = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_push',
 			token: wiki1,
 			authcode: 'a1',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [{ thash: 'T3dP', ct: 'MTExMQ==' }],
+			changes: [{ thash: 'T3dP', ct: 'MTExMQ==', baseSeq: null }],
 		},
 		{ 'x-client-id': 'origin-w1', ...devH1 },
 	);
@@ -640,12 +605,10 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 	const w2 = await apiPost(
 		app,
 		{
-			op: 'sync',
+			op: 'sync_push',
 			token: wiki2,
 			authcode: 'a2',
-			now: new Date().toISOString(),
-			lastSync: new Date(0).toISOString(),
-			clientChanges: [{ thash: 'T3dP', ct: 'MjIyMg==' }],
+			changes: [{ thash: 'T3dP', ct: 'MjIyMg==', baseSeq: null }],
 		},
 		{ 'x-client-id': 'origin-w2', ...devH2 },
 	);

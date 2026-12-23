@@ -12,11 +12,11 @@ function makeBytes(len: number, seed = 1): Uint8Array {
 	return out;
 }
 
-Deno.test('SQLite schema user_version is 8 (includes wiki_plugins, device registry, and sharing)', () => {
+Deno.test('SQLite schema user_version is 10 (Sync v2 server_seq, retired legacy tables)', () => {
 	const db = new SQLiteDatastore();
 	try {
 		const ver = db.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(ver, 8);
+		assertEquals(ver, 10);
 	} finally {
 		db.close();
 	}
@@ -303,7 +303,7 @@ Deno.test('RFC 4.2: stripExpiredTrashPayloads strips only expired deleted payloa
 		}, 100 * DAY_MS);
 
 		const lastMtimeBefore = db.getWiki(token)!.last_mtime;
-		const horizonBefore = db.getWikiTombstoneHorizon(token);
+		const horizonBefore = db.getWiki(token)!.tombstone_horizon ?? 0;
 		const serverHorizonBefore = db.getTombstoneHorizon();
 
 		// Invalid cutoffs are no-ops
@@ -341,7 +341,7 @@ Deno.test('RFC 4.2: stripExpiredTrashPayloads strips only expired deleted payloa
 
 		// Horizons and last_mtime untouched
 		assertEquals(db.getWiki(token)!.last_mtime, lastMtimeBefore);
-		assertEquals(db.getWikiTombstoneHorizon(token), horizonBefore);
+		assertEquals(db.getWiki(token)!.tombstone_horizon ?? 0, horizonBefore);
 		assertEquals(db.getTombstoneHorizon(), serverHorizonBefore);
 	} finally {
 		db.close();
@@ -449,7 +449,7 @@ Deno.test('RFC 4.2: scheduler runDailyTombstoneMaintenance runs 30d trash strip 
 		assertEquals(liveRow.ct, ct);
 
 		// tombstone_horizon advanced to nowMs - 90d
-		assertEquals(db.getWikiTombstoneHorizon(token), nowMs - TOMBSTONE_TTL_MS);
+		assertEquals(db.getWiki(token)!.tombstone_horizon ?? 0, nowMs - TOMBSTONE_TTL_MS);
 	} finally {
 		db.close();
 	}

@@ -1,0 +1,211 @@
+import { brotliDecompress } from 'node:zlib';
+import { decodeBase64Url } from '@std/encoding/base64url';
+import { renderHomePage } from '../pages.ts';
+import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
+
+const MAX_DECOMPRESS_BYTES = 50 * 1024 * 1024;
+
+const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
+	encodeURIComponent(
+		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+			'<rect width="64" height="64" rx="14" fill="#2a5a9e"/>' +
+			'<path d="M18 22h28M32 22v24" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>' +
+			'</svg>',
+	);
+
+export function getGenericFallbackManifest(): Record<string, unknown> {
+	return {
+		id: './app.html',
+		name: 'TiddlyPWA',
+		short_name: 'TiddlyPWA',
+		start_url: './app.html',
+		scope: './',
+		display: 'standalone',
+		theme_color: '#2a5a9e',
+		background_color: '#ffffff',
+		icons: [
+			{
+				src: DEFAULT_MANIFEST_ICON_DATA_URI,
+				type: 'image/svg+xml',
+				sizes: 'any',
+				purpose: 'any',
+			},
+		],
+		launch_handler: {
+			client_mode: ['focus-existing', 'auto'],
+		},
+		shortcuts: [
+			{
+				name: 'Quick Capture',
+				short_name: 'Capture',
+				description: 'Jot a note immediately into Inbox',
+				url: './app.html?action=quick-capture',
+			},
+			{
+				name: "Today's Journal",
+				short_name: 'Journal',
+				description: "Open or create today's journal tiddler",
+				url: './app.html?action=journal',
+			},
+			{
+				name: 'Voice Memo',
+				short_name: 'Voice',
+				description: 'Trigger voice memo capture plugin',
+				url: './app.html?action=voice-memo',
+			},
+		],
+		share_target: {
+			action: './share-target',
+			method: 'POST',
+			enctype: 'multipart/form-data',
+			params: {
+				title: 'title',
+				text: 'text',
+				url: 'url',
+				files: [
+					{
+						name: 'files',
+						accept: ['image/*', 'audio/*', 'application/pdf', 'text/plain', '.md', '.txt'],
+					},
+				],
+			},
+		},
+		file_handlers: [
+			{
+				action: './app.html',
+				accept: {
+					'image/png': ['.png'],
+					'image/jpeg': ['.jpg', '.jpeg'],
+					'image/webp': ['.webp'],
+					'application/pdf': ['.pdf'],
+					'text/markdown': ['.md'],
+					'text/plain': ['.txt'],
+				},
+			},
+		],
+	};
+}
+
+const GENERIC_FALLBACK_MANIFEST_JSON = JSON.stringify(getGenericFallbackManifest());
+
+export function decompressBrotliAsync(compressed: Uint8Array): Promise<Uint8Array> {
+	return new Promise<Uint8Array>((resolve, reject) => {
+		brotliDecompress(
+			compressed,
+			{ maxOutputLength: MAX_DECOMPRESS_BYTES },
+			(err, out) => {
+				if (err) reject(err);
+				else resolve(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+			},
+		);
+	});
+}
+
+export async function handleAppFile(
+	ctx: ServerContext,
+	req: Request,
+	halftoken: string,
+	filename: string,
+): Promise<Response> {
+	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	if (req.method === 'OPTIONS') {
+		return ctx.preflightResp('GET, HEAD, OPTIONS');
+	}
+	if (filename === 'bootstrap.json') {
+		return Response.json({
+			endpoint: ctx.basepath + '/tid.dly',
+			state: (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh',
+			salt: wiki.salt,
+			keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
+			keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
+		}, { headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' } });
+	}
+	if (filename === 'manifest.webmanifest') {
+		const manifestBytes = utfenc.encode(GENERIC_FALLBACK_MANIFEST_JSON);
+		const headers = new Headers({
+			...ctx.corsHeaders(),
+			'content-type': 'application/manifest+json; charset=utf-8',
+			'content-length': manifestBytes.byteLength.toString(),
+			'cache-control': 'no-cache',
+			'x-content-type-options': 'nosniff',
+			'referrer-policy': 'no-referrer',
+		});
+		return new Response(req.method === 'HEAD' ? null : manifestBytes, { headers });
+	}
+	const reqUrl = new URL(req.url);
+	const isSafeMode = filename === 'app.html' && reqUrl.searchParams.get('safe') === '1';
+	const defaultFile = ctx.defaultAppFiles.get(filename);
+	if (!defaultFile) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const file = {
+		etag: decodeBase64Url(defaultFile.etag),
+		rawsize: defaultFile.rawsize,
+		ctype: defaultFile.ctype,
+		body: defaultFile.body,
+	};
+	const [supportsBrotli, etagstr] = processEtag(file.etag, req.headers);
+	const headers = new Headers({
+		...ctx.corsHeaders(),
+		'content-type': file.ctype,
+		'vary': ctx.corsOrigin !== '*' ? 'Accept-Encoding, Origin' : 'Accept-Encoding',
+		'cache-control': isSafeMode ? 'no-store' : 'no-cache',
+		'etag': etagstr,
+		'x-content-type-options': 'nosniff',
+		'referrer-policy': 'no-referrer',
+		'x-frame-options': 'SAMEORIGIN',
+		'cross-origin-opener-policy': 'same-origin',
+	});
+	if (stripWeak(req.headers.get('if-none-match')) === etagstr) {
+		return new Response(null, { status: 304, headers });
+	}
+	let body: Uint8Array | null = null;
+	if (supportsBrotli) {
+		headers.set('content-encoding', 'br');
+		headers.set('content-length', file.body.length.toString());
+		if (req.method !== 'HEAD') {
+			body = file.body;
+		}
+	} else {
+		headers.set('content-length', file.rawsize.toString());
+		if (req.method !== 'HEAD') {
+			body = await decompressBrotliAsync(file.body);
+		}
+	}
+	return new Response(body as unknown as BodyInit, { headers });
+}
+
+export function handleHealthz(ctx: ServerContext, req: Request): Response {
+	const ok = ctx.db.healthCheck();
+	const status = ok ? 200 : 503;
+	const headers = ctx.corsHeaders({
+		'cache-control': 'no-store',
+		'content-type': 'application/json',
+	});
+	if (req.method === 'HEAD') {
+		return new Response(null, { status, headers });
+	}
+	return Response.json({ ok }, { status, headers });
+}
+
+export function handleHomePage(ctx: ServerContext, req: Request): Response {
+	const html = renderHomePage(ctx.defaultAppVersion);
+	const headers = new Headers({
+		'content-type': 'text/html;charset=utf-8',
+		'content-length': utfenc.encode(html).length.toString(),
+		'cache-control': 'no-cache',
+		'x-content-type-options': 'nosniff',
+		'x-frame-options': 'SAMEORIGIN',
+		'referrer-policy': 'no-referrer',
+		'cross-origin-opener-policy': 'same-origin',
+		'content-security-policy':
+			"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';",
+	});
+	return new Response(req.method === 'HEAD' ? null : html, { headers });
+}

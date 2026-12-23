@@ -90,7 +90,7 @@ Deno.test('P1-5: file-backed SQLiteDatastore uses native WAL mode, foreign_keys,
 	}
 });
 
-Deno.test('Batch 4 sqlite: tiddlersChangedPage keyset pagination handles duplicate mtimes with zero skips or duplicates', () => {
+Deno.test('Sync v2 sqlite: tiddlersChangedSinceSeq pagination handles duplicate mtimes with zero skips or duplicates', () => {
 	const db = new SQLiteDatastore();
 	const tok = 'wiki-keyset-page-token';
 	db.createWiki(tok);
@@ -108,18 +108,16 @@ Deno.test('Batch 4 sqlite: tiddlersChangedPage keyset pagination handles duplica
 		}, mtimeMs);
 	}
 
-	const collected: Array<{ thashHex: string; mtime: number }> = [];
-	let cursorMtime = 0;
-	let cursorThash: Uint8Array | null = null;
+	const { nextSeq } = db.getWikiSeqState(tok);
+	const collected: Array<{ thashHex: string; seq: number }> = [];
+	let cursorSeq = 0;
 	while (true) {
-		const page = db.tiddlersChangedPage(tok, cursorMtime, cursorThash, 2000, 16);
+		const page = db.tiddlersChangedSinceSeq(tok, cursorSeq, nextSeq, 16);
 		if (page.length === 0) break;
 		for (const item of page) {
-			collected.push({ thashHex: Array.from(item.thash).join(','), mtime: item.mtime.getTime() });
+			collected.push({ thashHex: Array.from(item.thash).join(','), seq: item.serverSeq ?? 0 });
 		}
-		const last = page[page.length - 1];
-		cursorMtime = last.mtime.getTime();
-		cursorThash = last.thash;
+		cursorSeq = page[page.length - 1].serverSeq ?? cursorSeq;
 		if (page.length < 16) break;
 	}
 
@@ -127,7 +125,7 @@ Deno.test('Batch 4 sqlite: tiddlersChangedPage keyset pagination handles duplica
 	assertEquals(new Set(collected.map((c) => c.thashHex)).size, 45);
 });
 
-Deno.test('Batch 5 maintenance: runMaintenance prunes >30d patches, caps 200 per wiki, and sweeps orphaned files', () => {
+Deno.test('Batch 5 maintenance: runMaintenance prunes >30d patches and caps 200 per wiki', () => {
 	const db = new SQLiteDatastore();
 	const tok = 'wiki-maint-12345678901234567890';
 	db.createWiki(tok);
@@ -149,17 +147,8 @@ Deno.test('Batch 5 maintenance: runMaintenance prunes >30d patches, caps 200 per
 			created_at: now - 1000 + i,
 		});
 	}
-	// Insert an orphaned file blob not referenced in wikifiles
-	db.storeFile({
-		etag: new Uint8Array([1, 2, 3, 4]),
-		rawsize: 4,
-		ctype: 'text/plain',
-		body: new Uint8Array([9, 9]),
-	});
 
 	const res = db.runMaintenance(now);
 	assertEquals(res.prunedPatches, 6);
-	assertEquals(res.prunedFiles, 1);
 	assertEquals(db.listPendingPatches(tok).length, 200);
-	assertEquals(db.fileExists(new Uint8Array([1, 2, 3, 4])), false);
 });

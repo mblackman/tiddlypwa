@@ -301,7 +301,6 @@ export type DailyMaintenanceResult = {
 	prunedTombstones: number;
 	prunedShares: number;
 	prunedPatches: number;
-	prunedFiles: number;
 };
 
 export function pruneExpiredShares(db: Datastore, nowMs = Date.now()): number {
@@ -322,7 +321,6 @@ export function runDailyTombstoneMaintenance(db: Datastore, nowMs = Date.now()):
 		prunedTombstones,
 		prunedShares,
 		prunedPatches: maint.prunedPatches,
-		prunedFiles: maint.prunedFiles,
 	};
 }
 

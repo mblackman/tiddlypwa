@@ -6,6 +6,8 @@ export type Wiki = {
 	watcher_pubkey?: string;
 	tombstone_horizon?: number;
 	last_mtime?: number;
+	next_seq?: number;
+	min_retained_seq?: number;
 	key_envelope?: string | null;
 	key_envelope_version?: number;
 	require_device_auth?: number;
@@ -15,22 +17,6 @@ export type UpdateKeyEnvelopeResult =
 	| { ok: true; version: number }
 	| { ok: false; conflict: true; currentEnvelope: string | null; currentVersion: number };
 
-export type File = {
-	etag: Uint8Array;
-	rawsize: number;
-	ctype: string;
-	body: Uint8Array;
-};
-
-export type WikiPluginsRow = {
-	token: string;
-	plugins_br: Uint8Array;
-	plugins_sha1: Uint8Array;
-	count: number;
-	rawsize: number;
-	updated_at: number;
-};
-
 export type WikiSummary = {
 	token: string;
 	hasAuthcode: boolean;
@@ -38,9 +24,6 @@ export type WikiSummary = {
 	note?: string;
 	watcher_pubkey?: string;
 	tidsize: number;
-	appsize: number;
-	pluginCount: number;
-	pluginSize: number;
 };
 
 export type Tiddler = {
@@ -51,6 +34,8 @@ export type Tiddler = {
 	sbct?: Uint8Array;
 	mtime: Date;
 	deleted: boolean;
+	serverSeq?: number;
+	baseSeq?: number | null;
 	baseMtime?: Date | null;
 	retainPayload?: boolean;
 };
@@ -159,34 +144,20 @@ export interface Datastore {
 	): UpdateKeyEnvelopeResult;
 	clearWikiAuth(token: string): void;
 	deleteWiki(token: string): void;
-	fileExists(etag: Uint8Array): boolean;
-	storeFile(file: File): void;
-	associateFile(token: string, etag: Uint8Array, name: string): void;
-	dissociateFiles(token: string): void;
-	dissociateAllFiles(): void;
-	getWikiFile(halftoken: string, name: string): File | undefined;
-	getExactWikiFile(token: string, name: string): File | undefined;
-	getWikiPlugins(token: string): WikiPluginsRow | undefined;
-	getWikiPluginsByHalftoken(halftoken: string): WikiPluginsRow | undefined;
-	setWikiPlugins(row: WikiPluginsRow): void;
-	deleteWikiPlugins(token: string): void;
-	deleteAllWikiPlugins(): void;
 	getTiddler(token: string, thash: Uint8Array): Tiddler | undefined;
-	getNextMtime(token: string): number;
+	getTiddlersByThashes(token: string, thashes: Uint8Array[]): Tiddler[];
+	getWikiSeqState(token: string): { nextSeq: number; minRetainedSeq: number };
+	listLiveThashes(token: string): Uint8Array[];
+	tiddlersChangedSinceSeq(token: string, sinceSeq: number, maxSeq: number, limit: number): Tiddler[];
 	maxMtime(token: string): number;
-	tiddlersChangedSince(token: string, since: Date): Generator<Tiddler>;
-	tiddlersChangedPage(
-		token: string,
-		afterMtimeMs: number,
-		afterThash: Uint8Array | null,
-		upperBoundMs: number,
-		limit: number,
-	): Tiddler[];
 	healthCheck(): boolean;
 	checkpointAndClose(): void;
-	upsertTiddler(token: string, tiddler: Tiddler, writeMtimeMs?: number): { success: boolean; conflict?: boolean };
+	upsertTiddler(
+		token: string,
+		tiddler: Tiddler,
+		writeMtimeMs?: number,
+	): { success: boolean; conflict?: boolean; serverSeq?: number; mtime?: number };
 	getTombstoneHorizon(): number;
-	getWikiTombstoneHorizon(token: string): number;
 	stripExpiredTrashPayloads?(cutoffMs?: number): number;
 	pruneTombstones(cutoffMs: number): number;
 	upsertPushSubscription(sub: PushSubscriptionRow): void;
@@ -212,7 +183,7 @@ export interface Datastore {
 	upsertScheduledNotification(row: ScheduledNotificationRow): void;
 	deleteScheduledNotifications(token: string, scheduleIds: string[]): void;
 	deleteScheduledNotificationIfUnchanged(token: string, scheduleId: string, createdAt: number): boolean;
-	runMaintenance(nowMs: number): { prunedPatches: number; prunedFiles: number };
+	runMaintenance(nowMs: number): { prunedPatches: number };
 	listDueScheduledNotifications(nowMs: number): Array<ScheduledNotificationRow>;
 	listScheduledNotifications(token: string): Array<ScheduledNotificationRow>;
 	upsertWikiDevice(

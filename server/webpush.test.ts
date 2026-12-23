@@ -235,12 +235,10 @@ Deno.test('App RPC: push_info, push_subscribe, push_test, push_unsubscribe, and 
 	});
 
 	const sync1 = await api({
-		op: 'sync',
+		op: 'sync_pull',
 		token,
 		authcode,
-		now: new Date().toISOString(),
-		lastSync: new Date(0).toISOString(),
-		clientChanges: [],
+		sinceSeq: 0,
 	});
 	assertEquals(sync1.pendingPatches.length, 1);
 	assertEquals(sync1.pendingPatches[0].patchId, 'patch-001');
@@ -248,12 +246,10 @@ Deno.test('App RPC: push_info, push_subscribe, push_test, push_unsubscribe, and 
 
 	// Acknowledge patch-001 on next sync
 	const sync2 = await api({
-		op: 'sync',
+		op: 'sync_pull',
 		token,
 		authcode,
-		now: new Date().toISOString(),
-		lastSync: new Date(0).toISOString(),
-		clientChanges: [],
+		sinceSeq: 0,
 		ackPatches: ['patch-001'],
 	});
 	assertEquals(sync2.pendingPatches, undefined);

@@ -60,7 +60,6 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 					</table>
 					<button id=refresh type=button>Refresh</button>
 					<button id=create type=button>Create new wiki</button>
-					<button id=upgradeall type=button>Upgrade All to Default</button>
 					<form id=createform hidden>
 						<label for=newnote>Wiki note (optional):</label>
 						<input id=newnote type=text autocomplete=off placeholder="e.g. Personal Notes">
@@ -119,7 +118,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 						const { wikis } = await resp.json();
 						const wikirows = document.getElementById('wikirows');
 						wikirows.replaceChildren();
-						for (const { token, note, salt, tidsize, appsize, pluginCount = 0, pluginSize = 0 } of wikis) {
+						for (const { token, note, salt, tidsize } of wikis) {
 							const tr = document.createElement('tr');
 							const noteTd = document.createElement('td');
 							noteTd.innerText = note ?? '-';
@@ -146,13 +145,7 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 							appsizeA.href = wikiLaunchUrl(token);
 							appsizeA.target = '_blank';
 							appsizeA.rel = 'noopener noreferrer';
-							if (appsize > 0) {
-								appsizeA.innerText = formatBytes(appsize) + ' (custom)';
-							} else if (pluginCount > 0) {
-								appsizeA.innerText = defaultAppLabel + ' + ' + pluginCount + (pluginCount === 1 ? ' plugin' : ' plugins') + ' (' + formatBytes(pluginSize) + ')';
-							} else {
-								appsizeA.innerText = defaultAppLabel;
-							}
+							appsizeA.innerText = defaultAppLabel;
 							appsizeTd.appendChild(appsizeA);
 							tr.appendChild(appsizeTd);
 							const btnsTd = document.createElement('td');
@@ -176,15 +169,18 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 								serverReq({ op: 'delete', token }).then(() => document.getElementById('refresh').click());
 							};
 							btnsTd.appendChild(btnDel);
-							if (appsize > 0 || pluginCount > 0) {
-								const btnReset = document.createElement('button');
-								btnReset.innerText = 'Reset App';
-								btnReset.onclick = () => {
-									if (!confirm('Reset wiki app to server default? Custom app files and uploaded plugins will be removed.')) return;
-									serverReq({ op: 'resetapp', token }).then(() => document.getElementById('refresh').click());
-								};
-								btnsTd.appendChild(btnReset);
-							}
+							const btnPair = document.createElement('button');
+							btnPair.innerText = 'Pair Link';
+							btnPair.onclick = async () => {
+								const pResp = await serverReq({ op: 'admin_pairing_ticket', token });
+								if (!pResp) return;
+								const { ticket } = await pResp.json();
+								if (!ticket) return;
+								const url = wikiLaunchUrl(token) + '&ticket=' + encodeURIComponent(ticket);
+								await navigator.clipboard.writeText(url).catch(() => {});
+								setStatus('Pairing link copied (valid 5 min, single use): ' + url);
+							};
+							btnsTd.appendChild(btnPair);
 							tr.appendChild(btnsTd);
 							wikirows.appendChild(tr);
 						}
@@ -243,11 +239,6 @@ export function renderHomePage(defaultVersion = '5.4.1'): string {
 									}
 								}
 							});
-						};
-						const upgradeAllBtn = document.getElementById('upgradeall');
-						upgradeAllBtn.onclick = () => {
-							if (!confirm('Upgrade all wikis to the server default app? This will remove any custom app uploads.')) return;
-							serverReq({ op: 'resetallapps' }).then(() => refreshBtn.click());
 						};
 					});
 				</script>

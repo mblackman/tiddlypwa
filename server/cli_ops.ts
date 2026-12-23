@@ -32,7 +32,6 @@ export interface WikiVerifyStats {
 	activeTiddlers: number;
 	tombstones: number;
 	separateBodyBlobs: number;
-	appFiles: number;
 }
 
 export interface ForeignKeyViolation {
@@ -64,7 +63,6 @@ export interface GcResult {
 	dbPath: string;
 	dryRun: boolean;
 	vacuumed: boolean;
-	orphanedFiles: number;
 	orphanedChildRows: Record<string, number>;
 	totalOrphanedChildRows: number;
 }
@@ -84,12 +82,13 @@ export interface RestoreResult {
 }
 
 const WIKI_CHILD_TABLES = [
-	'wikifiles',
 	'tiddlers',
 	'push_subscriptions',
 	'watcher_modules',
 	'pending_watcher_patches',
 	'scheduled_notifications',
+	'wiki_devices',
+	'shared_tiddlers',
 ] as const;
 
 function parentDirOf(filePath: string): string | null {
@@ -254,7 +253,6 @@ export function runVerify(dbPath: string): VerifyResult {
 		if (tables.has('wikis')) {
 			const wikiTokens = db.prepare('SELECT token FROM wikis ORDER BY token ASC').all() as Array<{ token: string }>;
 			const hasTiddlers = tables.has('tiddlers');
-			const hasWikifiles = tables.has('wikifiles');
 
 			const tiddlerStatsStmt = hasTiddlers
 				? db.prepare(`
@@ -267,25 +265,17 @@ export function runVerify(dbPath: string): VerifyResult {
 				`)
 				: null;
 
-			const appFileCountStmt = hasWikifiles
-				? db.prepare('SELECT COUNT(*) AS file_count FROM wikifiles WHERE token = ?')
-				: null;
-
 			for (const row of wikiTokens) {
 				const tStats = tiddlerStatsStmt
 					? (tiddlerStatsStmt.get(row.token) as
 						| { active_count: number; tombstone_count: number; blob_count: number }
 						| undefined)
 					: undefined;
-				const fStats = appFileCountStmt
-					? (appFileCountStmt.get(row.token) as { file_count: number } | undefined)
-					: undefined;
 				wikis.push({
 					tokenPrefix: formatTokenPrefix(row.token),
 					activeTiddlers: Number(tStats?.active_count ?? 0),
 					tombstones: Number(tStats?.tombstone_count ?? 0),
 					separateBodyBlobs: Number(tStats?.blob_count ?? 0),
-					appFiles: Number(fStats?.file_count ?? 0),
 				});
 			}
 		}
@@ -341,12 +331,9 @@ export function runGc(opts: GcOptions): GcResult {
 		}
 		const tables = getExistingTables(db);
 		const hasWikis = tables.has('wikis');
-		const hasFiles = tables.has('files');
-		const hasWikifiles = tables.has('wikifiles');
 
 		const orphanedChildRows: Record<string, number> = {};
 		let totalOrphanedChildRows = 0;
-		let orphanedFiles = 0;
 
 		if (dryRun) {
 			if (hasWikis) {
@@ -359,37 +346,9 @@ export function runGc(opts: GcOptions): GcResult {
 					totalOrphanedChildRows += count;
 				}
 			}
-			if (hasFiles) {
-				if (hasWikifiles && hasWikis) {
-					const row = db.prepare(`
-						SELECT COUNT(*) AS cnt
-						FROM files
-						WHERE NOT EXISTS (
-							SELECT 1 FROM wikifiles
-							WHERE wikifiles.etag = files.etag
-								AND wikifiles.token IN (SELECT token FROM wikis)
-						)
-					`).get() as { cnt: number };
-					orphanedFiles = Number(row.cnt);
-				} else if (hasWikifiles) {
-					const row = db.prepare(`
-						SELECT COUNT(*) AS cnt
-						FROM files
-						WHERE NOT EXISTS (SELECT 1 FROM wikifiles WHERE wikifiles.etag = files.etag)
-					`).get() as { cnt: number };
-					orphanedFiles = Number(row.cnt);
-				} else {
-					const row = db.prepare('SELECT COUNT(*) AS cnt FROM files').get() as { cnt: number };
-					orphanedFiles = Number(row.cnt);
-				}
-			}
 		} else {
 			db.exec('BEGIN IMMEDIATE');
 			try {
-				const filesBefore = hasFiles
-					? Number((db.prepare('SELECT COUNT(*) AS cnt FROM files').get() as { cnt: number }).cnt)
-					: 0;
-
 				if (hasWikis) {
 					for (const table of WIKI_CHILD_TABLES) {
 						if (!tables.has(table)) continue;
@@ -398,19 +357,6 @@ export function runGc(opts: GcOptions): GcResult {
 						orphanedChildRows[table] = count;
 						totalOrphanedChildRows += count;
 					}
-				}
-
-				if (hasFiles) {
-					if (hasWikifiles) {
-						db.prepare(`
-							DELETE FROM files
-							WHERE NOT EXISTS (SELECT 1 FROM wikifiles WHERE wikifiles.etag = files.etag)
-						`).run();
-					} else {
-						db.prepare('DELETE FROM files').run();
-					}
-					const filesAfter = Number((db.prepare('SELECT COUNT(*) AS cnt FROM files').get() as { cnt: number }).cnt);
-					orphanedFiles = Math.max(0, filesBefore - filesAfter);
 				}
 
 				db.exec('COMMIT');
@@ -433,7 +379,6 @@ export function runGc(opts: GcOptions): GcResult {
 			dbPath: opts.dbPath,
 			dryRun,
 			vacuumed: doVacuum,
-			orphanedFiles,
 			orphanedChildRows,
 			totalOrphanedChildRows,
 		};
@@ -619,7 +564,7 @@ export async function runCliOps(args: string[]): Promise<number> {
 				console.log(`Wikis (${res.wikis.length}):`);
 				for (const w of res.wikis) {
 					console.log(
-						`  - ${w.tokenPrefix}: active=${w.activeTiddlers} tombstones=${w.tombstones} blobs=${w.separateBodyBlobs} appFiles=${w.appFiles}`,
+						`  - ${w.tokenPrefix}: active=${w.activeTiddlers} tombstones=${w.tombstones} blobs=${w.separateBodyBlobs}`,
 					);
 				}
 			}
@@ -642,7 +587,6 @@ export async function runCliOps(args: string[]): Promise<number> {
 			} else {
 				const mode = res.dryRun ? 'dry-run (no changes written)' : 'applied';
 				console.log(`GC ${mode}: ${res.dbPath}`);
-				console.log(`  Orphaned files:      ${res.orphanedFiles}`);
 				console.log(`  Orphaned child rows: ${res.totalOrphanedChildRows}`);
 				for (const [table, count] of Object.entries(res.orphanedChildRows)) {
 					if (count > 0) {

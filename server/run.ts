@@ -56,9 +56,6 @@ export async function listen(args: ListenArgs) {
 			// directory may already exist or cannot be created
 		}
 	}
-	const allowCustomAppUpload = envvar('ALLOW_CUSTOM_APP_UPLOAD') === 'true';
-	const allowPluginUploadEnv = envvar('ALLOW_PLUGIN_UPLOAD');
-	const allowPluginUpload = allowPluginUploadEnv === undefined ? true : allowPluginUploadEnv === 'true';
 	const trustProxy = envvar('TRUST_PROXY') === 'true';
 	const maxBodyEnv = envvar('MAX_BODY_BYTES');
 	const maxBodyBytes = maxBodyEnv !== undefined && Number.isFinite(Number(maxBodyEnv)) && Number(maxBodyEnv) > 0
@@ -77,8 +74,6 @@ export async function listen(args: ListenArgs) {
 	const corsOrigin = args.corsorigin ?? envvar('CORS_ORIGIN');
 	const db = new SQLiteDatastore(dbPath);
 	const app = new TiddlyPWASyncApp(db, adminpwsalt, adminpwhash, basepath, vapidSubject, {
-		allowCustomAppUpload,
-		allowPluginUpload,
 		trustProxy,
 		maxBodyBytes,
 		corsOrigin,
@@ -86,7 +81,7 @@ export async function listen(args: ListenArgs) {
 		maxSseTotal,
 	});
 	await app.ensureVapidKeys();
-	await app.loadDefaultApp();
+	await app.loadDefaultApp(envvar('DEFAULT_APP_DIR') || 'server/default_app');
 	const schedulerIntervalMs = Number(args.schedulerinterval ?? envvar('SCHEDULER_INTERVAL_MS') ?? 30_000);
 	const scheduler = startSchedulerLoop(app, schedulerIntervalMs);
 

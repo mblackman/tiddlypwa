@@ -394,7 +394,7 @@ Deno.test('scheduler: pruneExpiredShares and runDailyTombstoneMaintenance prune 
 		stripExpiredTrashPayloads: () => 2,
 		pruneTombstones: () => 3,
 		pruneExpiredShares: (ts: number) => store.pruneExpiredShares(ts),
-		runMaintenance: () => ({ prunedPatches: 1, prunedFiles: 4 }),
+		runMaintenance: () => ({ prunedPatches: 1 }),
 	} as unknown as Datastore;
 
 	const maint = runDailyTombstoneMaintenance(mockDb, nowMs);
@@ -402,7 +402,6 @@ Deno.test('scheduler: pruneExpiredShares and runDailyTombstoneMaintenance prune 
 	assertEquals(maint.prunedTombstones, 3);
 	assertEquals(maint.prunedShares, 1);
 	assertEquals(maint.prunedPatches, 1);
-	assertEquals(maint.prunedFiles, 4);
 	assertEquals(store.rows.size, 1);
 	assertEquals(pruneExpiredShares(mockDb, nowMs + 60_001), 1);
 	assertEquals(store.rows.size, 0);
@@ -528,7 +527,7 @@ Deno.test('share_link.js: allowlist HTML sanitizer blocks XSS payloads while kee
 });
 
 Deno.test('sw.js: excludes /s/ and /api/shares/ from Service Worker cache interception', async () => {
-	const swSrc = await Deno.readTextFile(new URL('../plugins/tiddlypwa/sw.js', import.meta.url));
-	assertStringIncludes(swSrc, "!url.pathname.includes('/s/')");
-	assertStringIncludes(swSrc, "!url.pathname.includes('/api/shares/')");
+	const swSrc = await Deno.readTextFile(new URL('../output/plugins/tiddlypwa/sw.js', import.meta.url));
+	assert(/!url\.pathname\.includes\(['"]\/s\/['"]\)/.test(swSrc));
+	assert(/!url\.pathname\.includes\(['"]\/api\/shares\/['"]\)/.test(swSrc));
 });

@@ -2,7 +2,6 @@ import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
 	ConsumeShareResult,
 	Datastore,
-	File,
 	PendingWatcherPatchRow,
 	PushSubscriptionRow,
 	ScheduledNotificationRow,
@@ -13,7 +12,6 @@ import {
 	WatcherModuleRow,
 	Wiki,
 	WikiDeviceRow,
-	WikiPluginsRow,
 	WikiSummary,
 } from './data.d.ts';
 
@@ -68,18 +66,16 @@ export class SQLiteDatastore implements Datastore {
 	#getConfigStmt: StatementSync;
 	#wikiStmt: StatementSync;
 	#wikiPrefixStmt: StatementSync;
-	#wikiFileStmt: StatementSync;
-	#wikiExactFileStmt: StatementSync;
-	#wikiPluginsStmt: StatementSync;
-	#wikiPluginsPrefixStmt: StatementSync;
-	#changedStmt: StatementSync;
-	#changedPageFirstStmt: StatementSync;
-	#changedPageNextStmt: StatementSync;
+	#wikiSeqStmt: StatementSync;
+	#changedSinceSeqStmt: StatementSync;
+	#liveThashesStmt: StatementSync;
 	#tiddlerStmt: StatementSync;
 	#maxMtimeStmt: StatementSync;
 	#insertStmt: StatementSync;
+	#updateWithBaseSeqStmt: StatementSync;
 	#updateWithBaseMtimeStmt: StatementSync;
 	#updateWithMtimeStmt: StatementSync;
+	#updateRetainWithBaseSeqStmt: StatementSync;
 	#updateRetainWithBaseMtimeStmt: StatementSync;
 	#updateRetainWithMtimeStmt: StatementSync;
 
@@ -94,71 +90,50 @@ export class SQLiteDatastore implements Datastore {
 
 		this.#getConfigStmt = this.#prep(sql`SELECT value FROM server_config WHERE key = :key`);
 		this.#wikiStmt = this.#prep(
-			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version, require_device_auth FROM wikis WHERE token = :token`,
+			sql`SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth FROM wikis WHERE token = :token`,
 		);
 		this.#wikiPrefixStmt = this.#prep(sql`
-			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, key_envelope, key_envelope_version, require_device_auth
+			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
 			LIMIT 1
 		`);
-		this.#wikiFileStmt = this.#prep(sql`
-			SELECT files.etag AS etag, rawsize, ctype, body
-			FROM files, wikifiles
-			WHERE files.etag = wikifiles.etag AND wikifiles.name = :name
-				AND wikifiles.token >= :halftoken AND wikifiles.token < :upperBound
-			ORDER BY wikifiles.token ASC
-			LIMIT 1
+		this.#wikiSeqStmt = this.#prep(sql`
+			SELECT next_seq, min_retained_seq FROM wikis WHERE token = :token
 		`);
-		this.#wikiExactFileStmt = this.#prep(sql`
-			SELECT files.etag AS etag, rawsize, ctype, body
-			FROM files, wikifiles
-			WHERE files.etag = wikifiles.etag AND wikifiles.name = :name AND wikifiles.token = :token
-		`);
-		this.#wikiPluginsStmt = this.#prep(sql`
-			SELECT token, plugins_br, plugins_sha1, count, rawsize, updated_at
-			FROM wiki_plugins
-			WHERE token = :token
-		`);
-		this.#wikiPluginsPrefixStmt = this.#prep(sql`
-			SELECT token, plugins_br, plugins_sha1, count, rawsize, updated_at
-			FROM wiki_plugins
-			WHERE token >= :halftoken AND token < :upperBound
-			ORDER BY token ASC
-			LIMIT 1
-		`);
-		this.#changedStmt = this.#prep(sql`
-			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted
-			FROM tiddlers WHERE mtime > :modsince AND token = :token
-			ORDER BY mtime ASC
-		`);
-		this.#changedPageFirstStmt = this.#prep(sql`
-			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted
+		this.#changedSinceSeqStmt = this.#prep(sql`
+			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted, server_seq
 			FROM tiddlers
-			WHERE token = :token AND mtime > :afterMtime AND mtime <= :upperBound
-			ORDER BY mtime ASC, thash ASC
+			WHERE token = :token AND server_seq > :sinceSeq AND server_seq <= :maxSeq
+			ORDER BY server_seq ASC
 			LIMIT :limit
 		`);
-		this.#changedPageNextStmt = this.#prep(sql`
-			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted
-			FROM tiddlers
-			WHERE token = :token AND mtime <= :upperBound
-				AND (mtime > :afterMtime OR (mtime = :afterMtime AND thash > :afterThash))
-			ORDER BY mtime ASC, thash ASC
-			LIMIT :limit
+		this.#liveThashesStmt = this.#prep(sql`
+			SELECT thash FROM tiddlers WHERE token = :token AND deleted = 0
 		`);
 		this.#tiddlerStmt = this.#prep(sql`
-			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted
+			SELECT thash, iv, ct, sbiv, sbct, mtime, deleted, server_seq
 			FROM tiddlers WHERE token = :token AND thash = :thash
 		`);
 		this.#maxMtimeStmt = this.#prep(sql`
 			SELECT max(mtime) AS mtime FROM tiddlers WHERE token = :token
 		`);
 		this.#insertStmt = this.#prep(sql`
-			INSERT INTO tiddlers (token, thash, iv, ct, sbiv, sbct, mtime, deleted)
-			VALUES (:token, :thash, :iv, :ct, :sbiv, :sbct, :mtime, :deleted)
+			INSERT INTO tiddlers (token, thash, iv, ct, sbiv, sbct, mtime, deleted, server_seq)
+			VALUES (:token, :thash, :iv, :ct, :sbiv, :sbct, :mtime, :deleted, :serverSeq)
 			ON CONFLICT (token, thash) DO NOTHING
+		`);
+		this.#updateWithBaseSeqStmt = this.#prep(sql`
+			UPDATE tiddlers SET
+				iv = :iv,
+				ct = :ct,
+				sbiv = :sbiv,
+				sbct = :sbct,
+				mtime = :mtime,
+				deleted = :deleted,
+				server_seq = :serverSeq
+			WHERE token = :token AND thash = :thash AND server_seq <= :baseSeq
 		`);
 		this.#updateWithBaseMtimeStmt = this.#prep(sql`
 			UPDATE tiddlers SET
@@ -167,7 +142,8 @@ export class SQLiteDatastore implements Datastore {
 				sbiv = :sbiv,
 				sbct = :sbct,
 				mtime = :mtime,
-				deleted = :deleted
+				deleted = :deleted,
+				server_seq = :serverSeq
 			WHERE token = :token AND thash = :thash AND mtime <= :baseMtime
 		`);
 		this.#updateWithMtimeStmt = this.#prep(sql`
@@ -177,15 +153,26 @@ export class SQLiteDatastore implements Datastore {
 				sbiv = :sbiv,
 				sbct = :sbct,
 				mtime = :mtime,
-				deleted = :deleted
+				deleted = :deleted,
+				server_seq = :serverSeq
 			WHERE token = :token AND thash = :thash AND mtime < :clientMtime
+		`);
+		this.#updateRetainWithBaseSeqStmt = this.#prep(sql`
+			UPDATE tiddlers SET
+				sbiv = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbiv ELSE NULL END,
+				sbct = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbct ELSE NULL END,
+				mtime = :mtime,
+				deleted = 1,
+				server_seq = :serverSeq
+			WHERE token = :token AND thash = :thash AND server_seq <= :baseSeq
 		`);
 		this.#updateRetainWithBaseMtimeStmt = this.#prep(sql`
 			UPDATE tiddlers SET
 				sbiv = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbiv ELSE NULL END,
 				sbct = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbct ELSE NULL END,
 				mtime = :mtime,
-				deleted = 1
+				deleted = 1,
+				server_seq = :serverSeq
 			WHERE token = :token AND thash = :thash AND mtime <= :baseMtime
 		`);
 		this.#updateRetainWithMtimeStmt = this.#prep(sql`
@@ -193,7 +180,8 @@ export class SQLiteDatastore implements Datastore {
 				sbiv = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbiv ELSE NULL END,
 				sbct = CASE WHEN sbct IS NOT NULL AND length(sbct) <= :maxTrashBinaryBytes THEN sbct ELSE NULL END,
 				mtime = :mtime,
-				deleted = 1
+				deleted = 1,
+				server_seq = :serverSeq
 			WHERE token = :token AND thash = :thash AND mtime < :clientMtime
 		`);
 	}
@@ -593,6 +581,62 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+		const verAfterV8 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV8 < 9) {
+			const cols = this.query<[number, string]>('PRAGMA table_info(wiki_plugins)').map((r) => r[1]);
+			this.execute(sql`
+				BEGIN;
+				${cols.includes('rev') ? '' : 'ALTER TABLE wiki_plugins ADD COLUMN rev INTEGER NOT NULL DEFAULT 1;'}
+				PRAGMA user_version = 9;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
+		const verAfterV9 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV9 < 10) {
+			const wikiCols = this.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
+			const tidCols = this.query<[number, string]>('PRAGMA table_info(tiddlers)').map((r) => r[1]);
+			const addNextSeqSql = wikiCols.includes('next_seq')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN next_seq INTEGER NOT NULL DEFAULT 0;';
+			const addMinRetainedSeqSql = wikiCols.includes('min_retained_seq')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN min_retained_seq INTEGER NOT NULL DEFAULT 0;';
+			const addServerSeqSql = tidCols.includes('server_seq')
+				? ''
+				: 'ALTER TABLE tiddlers ADD COLUMN server_seq INTEGER NOT NULL DEFAULT 0;';
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				DROP TRIGGER IF EXISTS files_cleanup;
+				DROP TABLE IF EXISTS wiki_plugins;
+				DROP TABLE IF EXISTS wikifiles;
+				DROP TABLE IF EXISTS files;
+				${addNextSeqSql}
+				${addMinRetainedSeqSql}
+				${addServerSeqSql}
+				CREATE INDEX IF NOT EXISTS idx_tiddlers_token_seq ON tiddlers (token, server_seq);
+				WITH ranked AS (
+					SELECT token, thash, ROW_NUMBER() OVER (PARTITION BY token ORDER BY mtime ASC, thash ASC) AS seq
+					FROM tiddlers
+				)
+				UPDATE tiddlers
+				SET server_seq = (
+					SELECT seq FROM ranked
+					WHERE ranked.token = tiddlers.token AND ranked.thash = tiddlers.thash
+				)
+				WHERE server_seq = 0;
+				UPDATE wikis
+				SET next_seq = MAX(
+					next_seq,
+					COALESCE((SELECT MAX(server_seq) FROM tiddlers WHERE tiddlers.token = wikis.token), 0)
+				);
+				PRAGMA user_version = 10;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -628,27 +672,16 @@ export class SQLiteDatastore implements Datastore {
 				note?: string;
 				watcher_pubkey?: string;
 				tidsize: number;
-				appsize: number;
-				pluginCount: number;
-				pluginSize: number;
 			}
 		>(sql`
 			SELECT token, (authcode IS NOT NULL) AS hasAuthcode, salt, note, watcher_pubkey, (
-				SELECT sum(length(thash) + length(iv) + length(ct) + length(sbiv) + length(sbct))
+				SELECT sum(length(thash) + COALESCE(length(iv), 0) + COALESCE(length(ct), 0) + COALESCE(length(sbiv), 0) + COALESCE(length(sbct), 0))
 				FROM tiddlers
 				WHERE tiddlers.token = wikis.token
-			) AS tidsize, (
-				SELECT sum(length(body)) FROM files, wikifiles WHERE files.etag = wikifiles.etag AND wikifiles.token = wikis.token
-			) AS appsize, (
-				SELECT count FROM wiki_plugins WHERE wiki_plugins.token = wikis.token
-			) AS pluginCount, (
-				SELECT length(plugins_br) FROM wiki_plugins WHERE wiki_plugins.token = wikis.token
-			) AS pluginSize FROM wikis
+			) AS tidsize FROM wikis
 		`).map((r) => ({
 			...r,
 			hasAuthcode: Boolean(r.hasAuthcode),
-			pluginCount: r.pluginCount ?? 0,
-			pluginSize: r.pluginSize ?? 0,
 		}));
 	}
 
@@ -753,84 +786,26 @@ export class SQLiteDatastore implements Datastore {
 		this.query(sql`DELETE FROM wikis WHERE token = :token`, { token });
 	}
 
-	fileExists(etag: Uint8Array): boolean {
-		const count = this.query<[number]>(sql`SELECT count(*) FROM files WHERE etag = :etag`, { etag })[0][0];
-		return Number(count) > 0;
+	getWikiSeqState(token: string): { nextSeq: number; minRetainedSeq: number } {
+		const row = this.#wikiSeqStmt.get({ token }) as { next_seq: number; min_retained_seq: number } | undefined;
+		return {
+			nextSeq: Number(row?.next_seq ?? 0),
+			minRetainedSeq: Number(row?.min_retained_seq ?? 0),
+		};
 	}
 
-	storeFile(file: File) {
-		this.query(sql`INSERT INTO files (etag, rawsize, ctype, body) VALUES (:etag, :rawsize, :ctype, :body)`, file);
+	listLiveThashes(token: string): Uint8Array[] {
+		const rows = this.#liveThashesStmt.all({ token }) as Array<{ thash: Uint8Array }>;
+		return rows.map((r) => r.thash);
 	}
 
-	associateFile(token: string, etag: Uint8Array, name: string) {
-		const o = { token, etag, name };
-		this.transaction(() => {
-			this.query(sql`DELETE FROM wikifiles WHERE token = :token AND etag <> :etag AND name = :name`, o);
-			this.query(
-				sql`INSERT INTO wikifiles (token, etag, name) VALUES (:token, :etag, :name) ON CONFLICT DO NOTHING`,
-				o,
-			);
-		});
-	}
-
-	dissociateFiles(token: string) {
-		this.query(sql`DELETE FROM wikifiles WHERE token = :token`, { token });
-	}
-
-	dissociateAllFiles() {
-		this.query(sql`DELETE FROM wikifiles`);
-	}
-
-	getWikiFile(halftoken: string, name: string): File | undefined {
-		const upperBound = computePrefixUpperBound(halftoken);
-		if (!upperBound) return undefined;
-		const row = this.#wikiFileStmt.get({ halftoken, upperBound, name }) as File | undefined;
-		return row ? { ...row } : undefined;
-	}
-
-	getExactWikiFile(token: string, name: string): File | undefined {
-		const row = this.#wikiExactFileStmt.get({ token, name }) as File | undefined;
-		return row ? { ...row } : undefined;
-	}
-
-	getWikiPlugins(token: string): WikiPluginsRow | undefined {
-		const row = this.#wikiPluginsStmt.get({ token }) as WikiPluginsRow | undefined;
-		return row ? { ...row } : undefined;
-	}
-
-	getWikiPluginsByHalftoken(halftoken: string): WikiPluginsRow | undefined {
-		const upperBound = computePrefixUpperBound(halftoken);
-		if (!upperBound) return undefined;
-		const row = this.#wikiPluginsPrefixStmt.get({ halftoken, upperBound }) as WikiPluginsRow | undefined;
-		return row ? { ...row } : undefined;
-	}
-
-	setWikiPlugins(row: WikiPluginsRow): void {
-		this.query(
-			sql`
-				INSERT INTO wiki_plugins (token, plugins_br, plugins_sha1, count, rawsize, updated_at)
-				VALUES (:token, :plugins_br, :plugins_sha1, :count, :rawsize, :updated_at)
-				ON CONFLICT (token) DO UPDATE SET
-					plugins_br = excluded.plugins_br,
-					plugins_sha1 = excluded.plugins_sha1,
-					count = excluded.count,
-					rawsize = excluded.rawsize,
-					updated_at = excluded.updated_at
-			`,
-			row,
-		);
-	}
-
-	deleteWikiPlugins(token: string): void {
-		this.query(sql`DELETE FROM wiki_plugins WHERE token = :token`, { token });
-	}
-
-	deleteAllWikiPlugins(): void {
-		this.query(sql`DELETE FROM wiki_plugins`);
-	}
-
-	*tiddlersChangedSince(token: string, since: Date) {
-		const iter = this.#changedStmt.iterate({ modsince: since.getTime(), token }) as IterableIterator<{
+	tiddlersChangedSinceSeq(token: string, sinceSeq: number, maxSeq: number, limit: number): Tiddler[] {
+		const rows = this.#changedSinceSeqStmt.all({
+			token,
+			sinceSeq,
+			maxSeq,
+			limit,
+		}) as Array<{
 			thash: Uint8Array;
 			iv?: Uint8Array;
 			ct?: Uint8Array;
@@ -838,42 +813,27 @@ export class SQLiteDatastore implements Datastore {
 			sbct?: Uint8Array;
 			mtime: number;
 			deleted: number;
+			server_seq: number;
 		}>;
-		for (const tiddler of iter) {
-			yield { ...tiddler, mtime: parseTime(tiddler.mtime), deleted: !!tiddler.deleted };
-		}
+		return rows.map((r) => ({
+			thash: r.thash,
+			iv: r.iv,
+			ct: r.ct,
+			sbiv: r.sbiv,
+			sbct: r.sbct,
+			mtime: parseTime(r.mtime),
+			deleted: Boolean(r.deleted),
+			serverSeq: Number(r.server_seq ?? 0),
+		}));
 	}
 
-	tiddlersChangedPage(
-		token: string,
-		afterMtimeMs: number,
-		afterThash: Uint8Array | null,
-		upperBoundMs: number,
-		limit: number,
-	): Tiddler[] {
-		const rows = (afterThash === null
-			? this.#changedPageFirstStmt.all({
-				token,
-				afterMtime: afterMtimeMs,
-				upperBound: upperBoundMs,
-				limit,
-			})
-			: this.#changedPageNextStmt.all({
-				token,
-				afterMtime: afterMtimeMs,
-				afterThash,
-				upperBound: upperBoundMs,
-				limit,
-			})) as Array<{
-				thash: Uint8Array;
-				iv?: Uint8Array;
-				ct?: Uint8Array;
-				sbiv?: Uint8Array;
-				sbct?: Uint8Array;
-				mtime: number;
-				deleted: number;
-			}>;
-		return rows.map((r) => ({ ...r, mtime: parseTime(r.mtime), deleted: !!r.deleted }));
+	getTiddlersByThashes(token: string, thashes: Uint8Array[]): Tiddler[] {
+		const out: Tiddler[] = [];
+		for (const thash of thashes) {
+			const row = this.getTiddler(token, thash);
+			if (row) out.push(row);
+		}
+		return out;
 	}
 
 	getTiddler(token: string, thash: Uint8Array): Tiddler | undefined {
@@ -885,9 +845,19 @@ export class SQLiteDatastore implements Datastore {
 			sbct?: Uint8Array;
 			mtime: number;
 			deleted: number;
+			server_seq: number;
 		} | undefined;
 		if (!row) return undefined;
-		return { ...row, mtime: parseTime(row.mtime), deleted: Boolean(row.deleted) };
+		return {
+			thash: row.thash,
+			iv: row.iv,
+			ct: row.ct,
+			sbiv: row.sbiv,
+			sbct: row.sbct,
+			mtime: parseTime(row.mtime),
+			deleted: Boolean(row.deleted),
+			serverSeq: Number(row.server_seq ?? 0),
+		};
 	}
 
 	maxMtime(token: string): number {
@@ -897,122 +867,157 @@ export class SQLiteDatastore implements Datastore {
 		return Math.max(tidMax, wiki?.last_mtime ?? 0);
 	}
 
-	getNextMtime(token: string): number {
-		const maxMtime = this.maxMtime(token);
-		return Math.max(Date.now(), maxMtime + 1);
-	}
-
 	upsertTiddler(
 		token: string,
 		tiddler: UpsertTiddlerInput,
 		writeMtimeMs?: number,
-	): { success: boolean; conflict?: boolean } {
-		const clientMtimeMs = tiddler.mtime.getTime();
-		const finalMtimeMs = writeMtimeMs !== undefined ? writeMtimeMs : clientMtimeMs;
-		const isDeleted = Boolean(tiddler.deleted);
-		const hasSoftDeletePayload = isDeleted && tiddler.ct !== undefined && tiddler.ct !== null;
-		const retainExistingPayload = isDeleted && Boolean(tiddler.retainPayload) && !hasSoftDeletePayload;
+	): { success: boolean; conflict?: boolean; serverSeq?: number; mtime?: number } {
+		let out: { success: boolean; conflict?: boolean; serverSeq?: number; mtime?: number } = {
+			success: false,
+			conflict: true,
+		};
+		const run = () => {
+			const clientMtimeMs = tiddler.mtime.getTime();
+			const finalMtimeMs = writeMtimeMs !== undefined ? writeMtimeMs : clientMtimeMs;
+			const isDeleted = Boolean(tiddler.deleted);
+			const hasSoftDeletePayload = isDeleted && tiddler.ct !== undefined && tiddler.ct !== null;
+			const retainExistingPayload = isDeleted && Boolean(tiddler.retainPayload) && !hasSoftDeletePayload;
 
-		let storedIv: Uint8Array | undefined = tiddler.iv;
-		let storedCt: Uint8Array | undefined = tiddler.ct;
-		let storedSbiv: Uint8Array | undefined = tiddler.sbiv;
-		let storedSbct: Uint8Array | undefined = tiddler.sbct;
+			let storedIv: Uint8Array | undefined = tiddler.iv;
+			let storedCt: Uint8Array | undefined = tiddler.ct;
+			let storedSbiv: Uint8Array | undefined = tiddler.sbiv;
+			let storedSbct: Uint8Array | undefined = tiddler.sbct;
 
-		if (isDeleted) {
-			if (hasSoftDeletePayload) {
-				const withinBinaryCap = tiddler.sbct !== undefined &&
-					tiddler.sbct !== null &&
-					tiddler.sbct.byteLength <= TRASH_BINARY_MAX_BYTES;
-				storedSbiv = withinBinaryCap ? tiddler.sbiv : undefined;
-				storedSbct = withinBinaryCap ? tiddler.sbct : undefined;
-			} else {
-				storedIv = undefined;
-				storedCt = undefined;
-				storedSbiv = undefined;
-				storedSbct = undefined;
+			if (isDeleted) {
+				if (hasSoftDeletePayload) {
+					const withinBinaryCap = tiddler.sbct !== undefined &&
+						tiddler.sbct !== null &&
+						tiddler.sbct.byteLength <= TRASH_BINARY_MAX_BYTES;
+					storedSbiv = withinBinaryCap ? tiddler.sbiv : undefined;
+					storedSbct = withinBinaryCap ? tiddler.sbct : undefined;
+				} else {
+					storedIv = undefined;
+					storedCt = undefined;
+					storedSbiv = undefined;
+					storedSbct = undefined;
+				}
 			}
-		}
 
-		const params = normalizeParams({
-			token,
-			thash: tiddler.thash,
-			iv: storedIv,
-			ct: storedCt,
-			sbiv: storedSbiv,
-			sbct: storedSbct,
-			mtime: finalMtimeMs,
-			deleted: isDeleted ? 1 : 0,
-		})!;
+			const nextSeq = this.getWikiSeqState(token).nextSeq + 1;
+			const params = normalizeParams({
+				token,
+				thash: tiddler.thash,
+				iv: storedIv,
+				ct: storedCt,
+				sbiv: storedSbiv,
+				sbct: storedSbct,
+				mtime: finalMtimeMs,
+				deleted: isDeleted ? 1 : 0,
+				serverSeq: nextSeq,
+			})!;
 
-		// Try insert first (handles the common case of new tiddlers).
-		this.#changes = Number(this.#insertStmt.run(params).changes);
-		if (this.#changes > 0) {
-			const upsertChanges = this.#changes;
-			this.query(
-				sql`UPDATE wikis SET last_mtime = MAX(last_mtime, :mtime) WHERE token = :token`,
-				{ token, mtime: finalMtimeMs },
-			);
-			this.#changes = upsertChanges;
-			return { success: true };
-		}
-
-		// Row exists - attempt atomic conditional update.
-		if (tiddler.baseMtime === null) {
-			// Concurrent offline creation collision: row already exists on server.
-			return { success: false, conflict: true };
-		}
-		if (tiddler.baseMtime !== undefined) {
-			if (retainExistingPayload) {
-				this.#changes = Number(
-					this.#updateRetainWithBaseMtimeStmt.run({
-						token,
-						thash: tiddler.thash,
-						mtime: finalMtimeMs,
-						maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
-						baseMtime: tiddler.baseMtime.getTime(),
-					}).changes,
+			// Try insert first (handles the common case of new tiddlers).
+			this.#changes = Number(this.#insertStmt.run(params).changes);
+			if (this.#changes > 0) {
+				const upsertChanges = this.#changes;
+				this.query(
+					sql`UPDATE wikis SET next_seq = MAX(next_seq, :serverSeq), last_mtime = MAX(last_mtime, :mtime) WHERE token = :token`,
+					{ token, serverSeq: nextSeq, mtime: finalMtimeMs },
 				);
-			} else {
-				this.#changes = Number(
-					this.#updateWithBaseMtimeStmt.run({
-						...params,
-						baseMtime: tiddler.baseMtime.getTime(),
-					}).changes,
-				);
+				this.#changes = upsertChanges;
+				out = { success: true, serverSeq: nextSeq, mtime: finalMtimeMs };
+				return;
 			}
+
+			// Row exists - attempt atomic conditional update.
+			if (tiddler.baseSeq === null || tiddler.baseMtime === null) {
+				// Concurrent offline creation collision: row already exists on server.
+				out = { success: false, conflict: true };
+				return;
+			}
+			if (tiddler.baseSeq !== undefined) {
+				if (retainExistingPayload) {
+					this.#changes = Number(
+						this.#updateRetainWithBaseSeqStmt.run({
+							token,
+							thash: tiddler.thash,
+							mtime: finalMtimeMs,
+							serverSeq: nextSeq,
+							maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
+							baseSeq: tiddler.baseSeq,
+						}).changes,
+					);
+				} else {
+					this.#changes = Number(
+						this.#updateWithBaseSeqStmt.run({
+							...params,
+							baseSeq: tiddler.baseSeq,
+						}).changes,
+					);
+				}
+			} else if (tiddler.baseMtime !== undefined) {
+				if (retainExistingPayload) {
+					this.#changes = Number(
+						this.#updateRetainWithBaseMtimeStmt.run({
+							token,
+							thash: tiddler.thash,
+							mtime: finalMtimeMs,
+							serverSeq: nextSeq,
+							maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
+							baseMtime: tiddler.baseMtime.getTime(),
+						}).changes,
+					);
+				} else {
+					this.#changes = Number(
+						this.#updateWithBaseMtimeStmt.run({
+							...params,
+							baseMtime: tiddler.baseMtime.getTime(),
+						}).changes,
+					);
+				}
+			} else {
+				// Backward compatibility: clamp clientMtime to prevent far-future OCC bypass.
+				const safeClientMtimeMs = Math.min(clientMtimeMs, Date.now() + 60_000);
+				if (retainExistingPayload) {
+					this.#changes = Number(
+						this.#updateRetainWithMtimeStmt.run({
+							token,
+							thash: tiddler.thash,
+							mtime: finalMtimeMs,
+							serverSeq: nextSeq,
+							maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
+							clientMtime: safeClientMtimeMs,
+						}).changes,
+					);
+				} else {
+					this.#changes = Number(
+						this.#updateWithMtimeStmt.run({
+							...params,
+							clientMtime: safeClientMtimeMs,
+						}).changes,
+					);
+				}
+			}
+
+			if (this.#changes > 0) {
+				const upsertChanges = this.#changes;
+				this.query(
+					sql`UPDATE wikis SET next_seq = MAX(next_seq, :serverSeq), last_mtime = MAX(last_mtime, :mtime) WHERE token = :token`,
+					{ token, serverSeq: nextSeq, mtime: finalMtimeMs },
+				);
+				this.#changes = upsertChanges;
+				out = { success: true, serverSeq: nextSeq, mtime: finalMtimeMs };
+				return;
+			}
+			out = { success: false, conflict: true };
+		};
+
+		if (this.#txnDepth === 0) {
+			this.transaction(run);
 		} else {
-			// Backward compatibility: clamp clientMtime to prevent far-future OCC bypass.
-			const safeClientMtimeMs = Math.min(clientMtimeMs, Date.now() + 60_000);
-			if (retainExistingPayload) {
-				this.#changes = Number(
-					this.#updateRetainWithMtimeStmt.run({
-						token,
-						thash: tiddler.thash,
-						mtime: finalMtimeMs,
-						maxTrashBinaryBytes: TRASH_BINARY_MAX_BYTES,
-						clientMtime: safeClientMtimeMs,
-					}).changes,
-				);
-			} else {
-				this.#changes = Number(
-					this.#updateWithMtimeStmt.run({
-						...params,
-						clientMtime: safeClientMtimeMs,
-					}).changes,
-				);
-			}
+			run();
 		}
-
-		if (this.#changes > 0) {
-			const upsertChanges = this.#changes;
-			this.query(
-				sql`UPDATE wikis SET last_mtime = MAX(last_mtime, :mtime) WHERE token = :token`,
-				{ token, mtime: finalMtimeMs },
-			);
-			this.#changes = upsertChanges;
-			return { success: true };
-		}
-		return { success: false, conflict: true };
+		return out;
 	}
 
 	stripExpiredTrashPayloads(cutoffMs?: number): number {
@@ -1036,12 +1041,6 @@ export class SQLiteDatastore implements Datastore {
 		return Number.isFinite(n) ? n : 0;
 	}
 
-	getWikiTombstoneHorizon(token: string): number {
-		const wiki = this.getWiki(token);
-		const n = wiki?.tombstone_horizon ?? 0;
-		return Number.isFinite(n) ? n : 0;
-	}
-
 	pruneTombstones(cutoffMs: number): number {
 		if (!Number.isFinite(cutoffMs) || cutoffMs <= 0) return 0;
 		let pruned = 0;
@@ -1057,13 +1056,23 @@ export class SQLiteDatastore implements Datastore {
 								WHERE tiddlers.token = wikis.token AND deleted = 1 AND mtime < :cutoffMs
 							), 0)
 						),
-						tombstone_horizon = MAX(tombstone_horizon, :cutoffMs)
+						tombstone_horizon = MAX(tombstone_horizon, :cutoffMs),
+						min_retained_seq = MAX(
+							min_retained_seq,
+							COALESCE((
+								SELECT MAX(server_seq) FROM tiddlers
+								WHERE tiddlers.token = wikis.token AND deleted = 1 AND mtime < :cutoffMs
+							), 0)
+						)
 					WHERE EXISTS (
 						SELECT 1 FROM tiddlers
 						WHERE tiddlers.token = wikis.token AND deleted = 1 AND mtime < :cutoffMs
 					)
 				`,
 				{ cutoffMs },
+			);
+			this.query(
+				sql`UPDATE wikis SET next_seq = MAX(next_seq, min_retained_seq) WHERE min_retained_seq > next_seq`,
 			);
 			this.query(sql`DELETE FROM tiddlers WHERE deleted = 1 AND mtime < :cutoffMs`, { cutoffMs });
 			pruned = this.#changes;
@@ -1287,10 +1296,9 @@ export class SQLiteDatastore implements Datastore {
 		return this.#changes > 0;
 	}
 
-	runMaintenance(nowMs: number): { prunedPatches: number; prunedFiles: number } {
+	runMaintenance(nowMs: number): { prunedPatches: number } {
 		const cutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
 		let prunedPatches = 0;
-		let prunedFiles = 0;
 		this.transaction(() => {
 			this.query(sql`DELETE FROM pending_watcher_patches WHERE created_at < :cutoffMs`, { cutoffMs });
 			prunedPatches += this.#changes;
@@ -1307,13 +1315,6 @@ export class SQLiteDatastore implements Datastore {
 				`,
 			);
 			prunedPatches += this.#changes;
-			this.query(
-				sql`
-					DELETE FROM files
-					WHERE NOT EXISTS (SELECT 1 FROM wikifiles WHERE wikifiles.etag = files.etag)
-				`,
-			);
-			prunedFiles = this.#changes;
 		});
 		if (this.#isFileBacked) {
 			try {
@@ -1322,7 +1323,7 @@ export class SQLiteDatastore implements Datastore {
 				// ignore checkpoint failures during maintenance
 			}
 		}
-		return { prunedPatches, prunedFiles };
+		return { prunedPatches };
 	}
 
 	listDueScheduledNotifications(nowMs: number): Array<ScheduledNotificationRow> {
