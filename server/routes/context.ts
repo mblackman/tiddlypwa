@@ -2,6 +2,13 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Wiki } from '../data.d.ts';
+import {
+	computeBodySha256B64Url,
+	type DeviceProofClaims,
+	isValidVaultAdminKeyB64,
+	type JtiReplayCache,
+	verifyVaultAdminProof,
+} from '../device_proof.ts';
 import type { SseBroker } from '../sse.ts';
 import type { VapidKeys } from '../webpush.ts';
 import type { DnsResolverFn } from '../watcher_runner.ts';
@@ -40,6 +47,7 @@ export interface ServerContext {
 	readonly maxBodyBytes: number;
 	readonly corsOrigin: string;
 	readonly sseBroker: SseBroker;
+	readonly jtiReplayCache: JtiReplayCache;
 	readonly defaultAppFiles: Map<string, DefaultAppFile>;
 	defaultAppVersion: string;
 	readonly pushFetchFn?: typeof fetch;
@@ -54,7 +62,7 @@ export interface ServerContext {
 		data?: Record<string, unknown>,
 		headers?: Headers,
 		options?: { allowUnregistered?: boolean },
-	): { ok: true; deviceId?: string } | { ok: false; response: Response };
+	): Promise<{ ok: true; deviceId?: string; proofClaims?: DeviceProofClaims } | { ok: false; response: Response }>;
 	mintPairingTicket(token: string): { ticket: string; expiresAt: number };
 	consumePairingTicket(ticket: unknown, token: string): boolean;
 	isAdminVerifySaturated(): boolean;
@@ -119,7 +127,10 @@ export function processEtag(etag: Uint8Array, headers: Headers): [boolean, strin
 	return [supportsBrotli, '"' + encodeBase64Url(etag) + (supportsBrotli ? '-b' : '-x') + '"'];
 }
 
-export async function readJsonBounded(req: Request, maxBytes: number): Promise<unknown> {
+export async function readRawAndJsonBounded(
+	req: Request,
+	maxBytes: number,
+): Promise<{ data: unknown; bodyHash: string }> {
 	const clHeader = req.headers.get('content-length');
 	if (clHeader !== null) {
 		const cl = Number(clHeader);
@@ -160,7 +171,14 @@ export async function readJsonBounded(req: Request, maxBytes: number): Promise<u
 		buf.set(chunk, offset);
 		offset += chunk.byteLength;
 	}
-	return JSON.parse(utfdec.decode(buf));
+	const bodyHash = computeBodySha256B64Url(buf);
+	const data = JSON.parse(utfdec.decode(buf));
+	return { data, bodyHash };
+}
+
+export async function readJsonBounded(req: Request, maxBytes: number): Promise<unknown> {
+	const { data } = await readRawAndJsonBounded(req, maxBytes);
+	return data;
 }
 
 export function parseDeviceEncryptedMeta(
@@ -368,12 +386,15 @@ export function lookupWiki(
 	return { ok: true, wiki, token };
 }
 
-export function requireWikiAndDeviceAuth(
+export async function requireWikiAndDeviceAuth(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
 	options: { allowUnregistered?: boolean } = {},
-): { ok: true; wiki: Wiki; token: string; authcode: string; deviceId?: string } | { ok: false; response: Response } {
+): Promise<
+	| { ok: true; wiki: Wiki; token: string; authcode: string; deviceId?: string; proofClaims?: DeviceProofClaims }
+	| { ok: false; response: Response }
+> {
 	const found = lookupWiki(ctx, data, 'EAUTH');
 	if (!found.ok) return found;
 	const { authcode } = data;
@@ -389,9 +410,50 @@ export function requireWikiAndDeviceAuth(
 			response: Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }),
 		};
 	}
-	const devCheck = ctx.checkDeviceAuth(found.wiki, data, headers, options);
+	const devCheck = await ctx.checkDeviceAuth(found.wiki, data, headers, options);
 	if (!devCheck.ok) return devCheck;
-	return { ok: true, wiki: found.wiki, token: found.token, authcode, deviceId: devCheck.deviceId };
+	return {
+		ok: true,
+		wiki: found.wiki,
+		token: found.token,
+		authcode,
+		deviceId: devCheck.deviceId,
+		proofClaims: devCheck.proofClaims,
+	};
+}
+
+export function requireVaultAdminStepUp(
+	ctx: ServerContext,
+	wiki: Wiki,
+	data: Record<string, unknown>,
+	proofClaims: DeviceProofClaims | undefined,
+	headers?: Headers,
+): { ok: true } | { ok: false; response: Response } {
+	const stepUpHeader = headers?.get('x-tiddlypwa-vault-admin-proof')?.trim();
+	if (!proofClaims) {
+		return {
+			ok: false,
+			response: Response.json({ error: 'ESTEPUPREQUIRED' }, { headers: ctx.corsHeaders(), status: 403 }),
+		};
+	}
+	let adminKey = wiki.vault_admin_key || null;
+	if (!adminKey && isValidVaultAdminKeyB64(data.vaultAdminKey)) {
+		if (!verifyVaultAdminProof(stepUpHeader, data.vaultAdminKey, proofClaims)) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'ESTEPUPREQUIRED' }, { headers: ctx.corsHeaders(), status: 403 }),
+			};
+		}
+		ctx.db.bindWikiVaultAdminKeyIfUnset(wiki.token, data.vaultAdminKey);
+		adminKey = ctx.db.getWiki(wiki.token)?.vault_admin_key || data.vaultAdminKey;
+	}
+	if (!adminKey || !verifyVaultAdminProof(stepUpHeader, adminKey, proofClaims)) {
+		return {
+			ok: false,
+			response: Response.json({ error: 'ESTEPUPREQUIRED' }, { headers: ctx.corsHeaders(), status: 403 }),
+		};
+	}
+	return { ok: true };
 }
 
 export function encodeDeviceMetaFields(

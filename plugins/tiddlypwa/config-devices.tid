@@ -66,6 +66,9 @@ You are currently offline. Showing the last cached device list; reconnect to ren
 <$reveal type="nomatch" state="!!device-online" text="yes">
 <span class="tiddlypwa-status-pill tiddlypwa-status-pill-muted" data-testid="device-offline-badge">Offline</span>
 </$reveal>
+<$reveal type="match" state="!!device-stale" text="yes">
+<span class="tiddlypwa-status-pill tiddlypwa-status-pill-warning" data-testid="device-stale-badge">Inactive &gt;90d</span>
+</$reveal>
 </$reveal>
 </div>
 <div class="tiddlypwa-device-row-actions">
@@ -92,13 +95,18 @@ ID: <code><$view field="device-id"/></code>
 <div class="tiddlypwa-callout-warning tiddlypwa-device-confirm" data-testid="device-revoke-confirm">
 <p><strong>Revoke access for <$view field="device-name"><$view field="device-id"/></$view>?</strong></p>
 <ol class="tiddlypwa-compact-list">
-<li><strong>Immediate server block:</strong> Closes active connections, removes push subscriptions, and blocks future syncing from this device without affecting other devices.</li>
-<li><strong>If the device was lost while unlocked:</strong> Remove its passkey and change your master passphrase in the <em>Security &amp; Lock</em> tab.</li>
+<li><strong>Revoke &amp; Lock (default):</strong> Immediately cuts server sync, removes push subscriptions, and clears the saved session on next connect while preserving encrypted local notes.</li>
+<li><strong>Revoke &amp; Remote Wipe (requires vault verification):</strong> Also deletes cached local notes/plugins the next time this device comes online and opens the PWA. Note: Remote Wipe cannot reach an offline or airplane-mode device; Biometric Lock + OS passcode is the offline theft barrier.</li>
 </ol>
 <div class="tiddlypwa-actions-row">
 <$button message="tiddlypwa-device-revoke" param={{!!device-id}} class="tiddlypwa-btn tiddlypwa-btn-danger" data-testid="device-revoke-confirm-btn">
 <$action-deletetiddler $tiddler="$:/temp/TiddlyPWADeviceRevokeConfirm"/>
-Confirm Revoke
+Revoke &amp; Lock
+</$button>
+<$button class="tiddlypwa-btn tiddlypwa-btn-danger" data-testid="device-revoke-wipe-btn">
+<$action-deletetiddler $tiddler="$:/temp/TiddlyPWADeviceRevokeConfirm"/>
+<$action-sendmessage $message="tiddlypwa-device-revoke" targetDeviceId={{!!device-id}} wipeRequested="yes" />
+Revoke &amp; Remote Wipe
 </$button>
 <$button set="$:/temp/TiddlyPWADeviceRevokeConfirm" setTo="" class="tiddlypwa-btn tiddlypwa-btn-secondary" data-testid="device-revoke-cancel-btn">Cancel</$button>
 </div>

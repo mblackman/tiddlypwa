@@ -13,7 +13,7 @@ export async function handleSyncWatchers(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { watcherPubKey, watchers, removedWatcherIds } = data;
 	if (
@@ -203,12 +203,12 @@ export async function handleSyncWatchers(
 	);
 }
 
-export function handleListWatchers(
+export async function handleListWatchers(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const rows = ctx.db.listWatcherModules(auth.token);
 	return Response.json(
@@ -233,7 +233,7 @@ export async function handleRunWatcher(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { watcherId } = data;
 	if (typeof watcherId !== 'string' || watcherId.length === 0) {

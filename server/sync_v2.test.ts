@@ -3,6 +3,7 @@ import { encodeBase64 } from '@std/encoding/base64';
 import { DatabaseSync } from 'node:sqlite';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 
 const ADMIN_SALT = 'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o';
 const ADMIN_HASH = 'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ';
@@ -15,27 +16,13 @@ function makeApp() {
 
 async function setupWiki(db: SQLiteDatastore, app: TiddlyPWASyncApp, token: string, authcode = 'auth-v2') {
 	db.createWiki(token);
-	const deviceId = 'dev_sync_v2_01';
-	const deviceSecret = 'secret-sync-v2-000001';
-	const reg = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({ tiddlypwa: 1, op: 'device_register', token, authcode, deviceId, deviceSecret }),
-		}),
-	);
-	assertEquals(reg.status, 200);
+	const dev = await registerTestDevice(app, token, authcode);
 	return {
 		token,
 		authcode,
-		deviceId,
-		deviceSecret,
+		deviceId: dev.deviceId,
 		rpc: (op: string, extra: Record<string, unknown> = {}) =>
-			app.handle(
-				new Request('http://example.com/tid.dly', {
-					method: 'POST',
-					body: JSON.stringify({ tiddlypwa: 1, op, token, authcode, deviceId, deviceSecret, ...extra }),
-				}),
-			),
+			postSignedRpc(app, dev, { op, token, authcode, ...extra }),
 	};
 }
 
@@ -87,7 +74,7 @@ Deno.test('SQLite v9 -> v10 migration drops retired tables and backfills monoton
 
 		const ds = new SQLiteDatastore(dbPath);
 		try {
-			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 10);
+			assertEquals(ds.query<[number]>('PRAGMA user_version')[0][0], 11);
 			const remainingLegacy = ds.query<[string]>(
 				`SELECT name FROM sqlite_master WHERE name IN ('files', 'wikifiles', 'wiki_plugins', 'files_cleanup')`,
 			);

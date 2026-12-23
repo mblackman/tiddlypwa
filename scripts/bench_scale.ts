@@ -7,6 +7,7 @@ import { hash as argon2Hash, variant as argon2Variant } from 'argon2ian';
 import { TiddlyPWASyncApp } from '../server/app.ts';
 import type { Tiddler } from '../server/data.d.ts';
 import { SQLiteDatastore } from '../server/sqlite.ts';
+import { buildTestDeviceHeaders, createTestDeviceIdentity } from '../server/test_device_helper.ts';
 import type { KeyEnvelopeV2 } from './decrypt_backup.ts';
 
 const utfenc = new TextEncoder();
@@ -1141,29 +1142,35 @@ export async function runScaleBenchmark(options: {
 		const addr = server.addr;
 		const baseUrl = `http://127.0.0.1:${addr.port}`;
 		const syncUrl = `${baseUrl}/tid.dly`;
-		const benchDeviceId = 'dev_bench_scale_01';
-		const benchDeviceSecret = 'secret-bench-scale-0001';
-		const regResp = await fetch(syncUrl, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
+		const benchDev = await createTestDeviceIdentity('dev_bench_scale_01');
+		const signedPost = async (op: string, bodyStr: string): Promise<Response> => {
+			const { headers } = await buildTestDeviceHeaders(benchDev, {
+				method: 'POST',
+				pathname: '/tid.dly',
+				op,
+				bodyStr,
+			});
+			return await fetch(syncUrl, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...headers },
+				body: bodyStr,
+			});
+		};
+		const regResp = await signedPost(
+			'device_register',
+			JSON.stringify({
 				tiddlypwa: 1,
 				op: 'device_register',
 				token: seeded.summary.wikiToken,
 				authcode: seeded.summary.authcode,
-				deviceId: benchDeviceId,
-				deviceSecret: benchDeviceSecret,
+				deviceId: benchDev.deviceId,
+				publicKey: benchDev.publicKey,
 			}),
-		});
+		);
 		if (!regResp.ok) {
 			throw new Error(`Benchmark device_register failed with HTTP ${regResp.status}`);
 		}
 		await regResp.body?.cancel();
-		const devHeaders = {
-			'content-type': 'application/json',
-			'x-tiddlypwa-device-id': benchDeviceId,
-			'x-tiddlypwa-device-secret': benchDeviceSecret,
-		};
 
 		let overallPeakRss = Deno.memoryUsage().rss;
 		const trackRss = (rss: number) => {
@@ -1177,10 +1184,9 @@ export async function runScaleBenchmark(options: {
 		let fullBytes = 0;
 		let fullPeakRss = Deno.memoryUsage().rss;
 		while (true) {
-			const fullResp = await fetch(syncUrl, {
-				method: 'POST',
-				headers: devHeaders,
-				body: JSON.stringify({
+			const fullResp = await signedPost(
+				'sync_pull',
+				JSON.stringify({
 					tiddlypwa: 1,
 					op: 'sync_pull',
 					token: seeded.summary.wikiToken,
@@ -1188,7 +1194,7 @@ export async function runScaleBenchmark(options: {
 					sinceSeq: fullSeq,
 					includeBlobs: true,
 				}),
-			});
+			);
 			if (!fullResp.ok) throw new Error(`Benchmark sync_pull failed with HTTP ${fullResp.status}`);
 			const text = await fullResp.text();
 			fullBytes += utfenc.encode(text).byteLength;
@@ -1246,10 +1252,9 @@ export async function runScaleBenchmark(options: {
 		let incBytes = 0;
 		let incPeakRss = Deno.memoryUsage().rss;
 		while (true) {
-			const incResp = await fetch(syncUrl, {
-				method: 'POST',
-				headers: devHeaders,
-				body: JSON.stringify({
+			const incResp = await signedPost(
+				'sync_pull',
+				JSON.stringify({
 					tiddlypwa: 1,
 					op: 'sync_pull',
 					token: seeded.summary.wikiToken,
@@ -1257,7 +1262,7 @@ export async function runScaleBenchmark(options: {
 					sinceSeq: incSeq,
 					includeBlobs: true,
 				}),
-			});
+			);
 			if (!incResp.ok) throw new Error(`Benchmark incremental sync_pull failed with HTTP ${incResp.status}`);
 			const text = await incResp.text();
 			incBytes += utfenc.encode(text).byteLength;
@@ -1314,11 +1319,7 @@ export async function runScaleBenchmark(options: {
 				changes: chunk,
 			});
 			pushRequestBytes += utfenc.encode(pushBody).byteLength;
-			const pushResp = await fetch(syncUrl, {
-				method: 'POST',
-				headers: devHeaders,
-				body: pushBody,
-			});
+			const pushResp = await signedPost('sync_push', pushBody);
 			if (!pushResp.ok) throw new Error(`Benchmark sync_push failed with HTTP ${pushResp.status}`);
 			await pushResp.text();
 			const rss = Deno.memoryUsage().rss;

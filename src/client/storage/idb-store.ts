@@ -10,19 +10,30 @@
  * - `blobs` (`keyPath: 'thash'`): separate encrypted binary/large bodies `{ thash, sbiv, sbct, size }`
  */
 
-export const WIKI_DB_VERSION = 2;
+export const WIKI_DB_VERSION = 3;
 export const PLUGINS_DB_VERSION = 1;
 export const META_KEY = 'meta';
 export const SESSION_KEY = 'current';
+export const DEVICE_KEY = 'current';
 export const PRIMARY_SERVER_KEY = 'primary';
 
 export const REQUIRED_WIKI_STORES = [
 	'metadata',
 	'session',
+	'device',
 	'syncserver',
 	'tiddlers',
 	'blobs',
 ] as const;
+
+export interface WikiDeviceRecord {
+	deviceId: string;
+	keyPair: CryptoKeyPair;
+	publicKeySpkiB64: string;
+	deviceName: string;
+	platform: string;
+	createdAt: number;
+}
 
 export interface WikiMetadataRecord {
 	salt?: Uint8Array;
@@ -264,6 +275,7 @@ export function upgradeWikiDb(db: IDBDatabase, tx: IDBTransaction, oldVersion: n
 	if (oldVersion < 1) {
 		if (!db.objectStoreNames.contains('metadata')) db.createObjectStore('metadata');
 		if (!db.objectStoreNames.contains('session')) db.createObjectStore('session');
+		if (!db.objectStoreNames.contains('device')) db.createObjectStore('device');
 		if (!db.objectStoreNames.contains('syncserver')) db.createObjectStore('syncserver');
 		if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'thash' });
 		const tiddlers = db.objectStoreNames.contains('tiddlers')
@@ -370,6 +382,12 @@ export function upgradeWikiDb(db: IDBDatabase, tx: IDBTransaction, oldVersion: n
 			}
 			cursor.continue();
 		};
+	}
+
+	if (oldVersion < 3) {
+		if (!db.objectStoreNames.contains('device')) {
+			db.createObjectStore('device');
+		}
 	}
 }
 
@@ -592,6 +610,28 @@ export class IdbStore {
 		const db = this.#requireDb();
 		const tx = db.transaction('session', 'readwrite');
 		tx.objectStore('session').clear();
+		await txComplete(tx);
+	}
+
+	async getDevice(): Promise<WikiDeviceRecord | null> {
+		const db = this.#requireDb();
+		if (!db.objectStoreNames.contains('device')) return null;
+		const val = await idbRequest(db.transaction('device', 'readonly').objectStore('device').get(DEVICE_KEY));
+		return (val as WikiDeviceRecord | undefined) ?? null;
+	}
+
+	async putDevice(device: WikiDeviceRecord): Promise<void> {
+		const db = this.#requireDb();
+		const tx = db.transaction('device', 'readwrite');
+		tx.objectStore('device').put(device, DEVICE_KEY);
+		await txComplete(tx);
+	}
+
+	async clearDevice(): Promise<void> {
+		const db = this.#requireDb();
+		if (!db.objectStoreNames.contains('device')) return;
+		const tx = db.transaction('device', 'readwrite');
+		tx.objectStore('device').clear();
 		await txComplete(tx);
 	}
 

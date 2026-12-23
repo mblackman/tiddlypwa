@@ -522,7 +522,13 @@ export async function syncOneUnlocked(
 			const bodyStr = JSON.stringify(body);
 			const bodyBytes = utfenc.encode(bodyStr).byteLength;
 			const useKeepalive = Boolean((rpcOpts.keepalive ?? wantKeepalive) && bodyBytes < KEEPALIVE_MAX_BYTES);
-			try {
+			const doPost = async (retriedTimeSync = false): Promise<T> => {
+				const signedHeaders = await host.buildSignedDeviceHeaders({
+					method: 'POST',
+					url,
+					op: String(body.op || ''),
+					bodyStr,
+				});
 				const resp = await fetch(url, {
 					signal: syncSignal,
 					method: 'POST',
@@ -530,25 +536,37 @@ export async function syncOneUnlocked(
 					headers: {
 						'Content-Type': 'application/json',
 						...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-						...host.getDeviceAuthHeaders(),
+						...signedHeaders,
 					},
 					body: bodyStr,
 				});
+				const serverTimeRaw = resp.headers?.get?.('x-server-time');
+				if (serverTimeRaw) {
+					const serverMs = Number(serverTimeRaw);
+					if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+						host._serverClockOffsetMs = serverMs - Date.now();
+					}
+				}
 				if (!resp.ok) {
-					const errCode = await resp
+					const errJson = await resp
 						.json()
-						.then((d: { error?: string }) => d?.error ?? null)
-						.catch(() => null);
+						.then((d: Record<string, unknown>) => d)
+						.catch(() => ({} as Record<string, unknown>));
+					const errCode = typeof errJson?.error === 'string' ? errJson.error : null;
 					if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
 						host.handleUpgradeRequired?.();
 						throw new Error(KNOWN_ERRORS.EUPGRADEREQUIRED);
 					}
-					if (errCode === 'EDEVICEREVOKED') {
+					if (errCode === 'ETIMESYNC' && !retriedTimeSync) {
+						return await doPost(true);
+					}
+					if (errCode === 'EDEVICEUNREGISTERED') {
 						if (!options?._deviceRetry && host._registeredDeviceServers?.has(serverKey)) {
 							retryDeviceAuth = true;
-							throw Object.assign(new Error('EDEVICEREVOKED_RETRY'), { _deviceRetry: true });
+							throw Object.assign(new Error('EDEVICEUNREGISTERED_RETRY'), { _deviceRetry: true });
 						}
-						host.handleDeviceRevoked();
+					} else if (errCode === 'EDEVICEREVOKED') {
+						await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 					}
 					throw new Error(
 						(errCode && (KNOWN_ERRORS[errCode] || errCode)) || 'Server returned error ' + resp.status,
@@ -561,6 +579,9 @@ export async function syncOneUnlocked(
 					}
 				}
 				return json;
+			};
+			try {
+				return await doPost(false);
 			} catch (e) {
 				const errObj = e as { _deviceRetry?: boolean; name?: string; message?: string } | null;
 				if (errObj?._deviceRetry) throw e;

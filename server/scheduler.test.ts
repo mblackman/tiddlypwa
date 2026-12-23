@@ -3,6 +3,7 @@ import { encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 import { decryptWebPushPayload, getOrCreateVapidKeys } from './webpush.ts';
 import { tickScheduledNotifications } from './scheduler.ts';
 
@@ -41,21 +42,7 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 	const token = 'wiki_sched_token_12345678901234567890';
 	db.createWiki(token, 'Schedule Wiki');
 	db.updateWikiAuthcode(token, 'valid_auth');
-	const deviceId = 'dev_sched_test_01';
-	const deviceSecret = 'secret-sched-test-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'valid_auth',
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const dev = await registerTestDevice(app, token, 'valid_auth');
 
 	const subA = await generateMockBrowserSubscription();
 	const subB = await generateMockBrowserSubscription();
@@ -99,42 +86,34 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 	const ct2 = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv2 }, pushKey, plain2));
 
 	// Call op: 'sync_schedules' via app.handle
-	const syncResp = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_schedules',
-				token,
-				authcode: 'valid_auth',
-				deviceId,
-				deviceSecret,
-				upserts: [
-					{
-						// Tier 2 rule notification: due at t=5000, broadcast to all devices
-						scheduleId: 'sched_rule_1',
-						triggerAt: 5000,
-						payload: { mode: 'encrypted', iv: encodeBase64(iv1), ct: encodeBase64(ct1) },
-						targetEndpoint: null,
-					},
-					{
-						// Tier 3 ad-hoc timer: due at t=5500, scoped only to Device A
-						scheduleId: 'sched_timer_devA',
-						triggerAt: 5500,
-						payload: { mode: 'encrypted', iv: encodeBase64(iv2), ct: encodeBase64(ct2) },
-						targetEndpoint: endpointA,
-					},
-					{
-						// Future schedule due at t=9000
-						scheduleId: 'sched_future',
-						triggerAt: 9000,
-						payload: { mode: 'encrypted', iv: encodeBase64(iv1), ct: encodeBase64(ct1) },
-						targetEndpoint: null,
-					},
-				],
-			}),
-		}),
-	);
+	const syncResp = await postSignedRpc(app, dev, {
+		op: 'sync_schedules',
+		token,
+		authcode: 'valid_auth',
+		upserts: [
+			{
+				// Tier 2 rule notification: due at t=5000, broadcast to all devices
+				scheduleId: 'sched_rule_1',
+				triggerAt: 5000,
+				payload: { mode: 'encrypted', iv: encodeBase64(iv1), ct: encodeBase64(ct1) },
+				targetEndpoint: null,
+			},
+			{
+				// Tier 3 ad-hoc timer: due at t=5500, scoped only to Device A
+				scheduleId: 'sched_timer_devA',
+				triggerAt: 5500,
+				payload: { mode: 'encrypted', iv: encodeBase64(iv2), ct: encodeBase64(ct2) },
+				targetEndpoint: endpointA,
+			},
+			{
+				// Future schedule due at t=9000
+				scheduleId: 'sched_future',
+				triggerAt: 9000,
+				payload: { mode: 'encrypted', iv: encodeBase64(iv1), ct: encodeBase64(ct1) },
+				targetEndpoint: null,
+			},
+		],
+	});
 	assertEquals(syncResp.status, 200);
 	const syncJson = await syncResp.json();
 	assertEquals(syncJson, { ok: true, upserted: 3, removed: 0 });
@@ -174,20 +153,12 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 	assertEquals(remaining[0].schedule_id, 'sched_future');
 
 	// Cancel sched_future via op: 'sync_schedules' removals
-	const cancelResp = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_schedules',
-				token,
-				authcode: 'valid_auth',
-				deviceId,
-				deviceSecret,
-				removals: ['sched_future'],
-			}),
-		}),
-	);
+	const cancelResp = await postSignedRpc(app, dev, {
+		op: 'sync_schedules',
+		token,
+		authcode: 'valid_auth',
+		removals: ['sched_future'],
+	});
 	assertEquals(cancelResp.status, 200);
 	assertEquals(await cancelResp.json(), { ok: true, upserted: 0, removed: 1 });
 	assertEquals(db.listScheduledNotifications(token).length, 0);
@@ -202,58 +173,28 @@ Deno.test('sync_schedules: rejects wrong authcode or malformed payloads', async 
 	const token = 'wiki_sched_err_12345678901234567890';
 	db.createWiki(token, 'Schedule Error Wiki');
 	db.updateWikiAuthcode(token, 'correct_auth');
-	const deviceId = 'dev_sched_err_01';
-	const deviceSecret = 'secret-sched-err-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'correct_auth',
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const dev = await registerTestDevice(app, token, 'correct_auth');
 
 	// Wrong authcode
-	const badAuth = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_schedules',
-				token,
-				authcode: 'wrong_auth',
-				deviceId,
-				deviceSecret,
-				upserts: [],
-			}),
-		}),
-	);
+	const badAuth = await postSignedRpc(app, dev, {
+		op: 'sync_schedules',
+		token,
+		authcode: 'wrong_auth',
+		upserts: [],
+	});
 	assertEquals(badAuth.status, 401);
 
 	// Invalid payload mode
-	const badMode = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_schedules',
-				token,
-				authcode: 'correct_auth',
-				deviceId,
-				deviceSecret,
-				upserts: [{
-					scheduleId: 's1',
-					triggerAt: 5000,
-					payload: { mode: 'unknown' },
-				}],
-			}),
-		}),
-	);
+	const badMode = await postSignedRpc(app, dev, {
+		op: 'sync_schedules',
+		token,
+		authcode: 'correct_auth',
+		upserts: [{
+			scheduleId: 's1',
+			triggerAt: 5000,
+			payload: { mode: 'unknown' },
+		}],
+	});
 	assertEquals(badMode.status, 400);
 });
 
@@ -357,21 +298,7 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 	const token = 'wiki_sched_race_12345678901234567890';
 	db.createWiki(token);
 	db.updateWikiAuthcode(token, 'auth1');
-	const deviceId = 'dev_sched_race_01';
-	const deviceSecret = 'secret-sched-race-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'auth1',
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const dev = await registerTestDevice(app, token, 'auth1');
 	const sub = await generateMockBrowserSubscription();
 	db.upsertPushSubscription({
 		token,
@@ -392,24 +319,16 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 	const vapid = await getOrCreateVapidKeys(db);
 	const slowFetch: typeof fetch = async () => {
 		// Simulate client snoozing/rescheduling the same schedule_id while push fetch is in flight
-		await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_schedules',
-					token,
-					authcode: 'auth1',
-					deviceId,
-					deviceSecret,
-					upserts: [{
-						scheduleId: 'snoozable-1',
-						triggerAt: 999999999,
-						payload: { mode: 'plain', notification: { title: 'Snoozed' } },
-					}],
-				}),
-			}),
-		);
+		await postSignedRpc(app, dev, {
+			op: 'sync_schedules',
+			token,
+			authcode: 'auth1',
+			upserts: [{
+				scheduleId: 'snoozable-1',
+				triggerAt: 999999999,
+				payload: { mode: 'plain', notification: { title: 'Snoozed' } },
+			}],
+		});
 		return new Response(null, { status: 201 });
 	};
 

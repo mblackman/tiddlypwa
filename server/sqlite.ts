@@ -2,6 +2,7 @@ import { DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
 	ConsumeShareResult,
 	Datastore,
+	PairingSessionRow,
 	PendingWatcherPatchRow,
 	PushSubscriptionRow,
 	ScheduledNotificationRow,
@@ -637,6 +638,60 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+		const verAfterV10 = this.query<[number]>('PRAGMA user_version')[0][0];
+		if (verAfterV10 < 11) {
+			const wikiCols = this.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
+			const addVaultAdminKeySql = wikiCols.includes('vault_admin_key')
+				? ''
+				: 'ALTER TABLE wikis ADD COLUMN vault_admin_key TEXT;';
+			this.execute(sql`
+				BEGIN IMMEDIATE;
+				${addVaultAdminKeySql}
+				DROP TABLE IF EXISTS wiki_devices;
+				CREATE TABLE wiki_devices (
+					token TEXT NOT NULL,
+					device_id TEXT NOT NULL,
+					public_key TEXT NOT NULL,
+					enc_meta_iv BLOB,
+					enc_meta_ct BLOB,
+					push_endpoint TEXT,
+					created_at INTEGER NOT NULL,
+					last_seen_at INTEGER NOT NULL,
+					revoked_at INTEGER,
+					wipe_requested INTEGER NOT NULL DEFAULT 0,
+					PRIMARY KEY (token, device_id),
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+				CREATE INDEX IF NOT EXISTS idx_wiki_devices_token_active
+					ON wiki_devices (token, revoked_at, last_seen_at);
+				CREATE TABLE IF NOT EXISTS pairing_sessions (
+					session_id TEXT PRIMARY KEY NOT NULL,
+					token TEXT NOT NULL,
+					short_code TEXT NOT NULL,
+					flow_type TEXT NOT NULL,
+					eph_pub_a TEXT,
+					eph_pub_b TEXT,
+					device_id_b TEXT,
+					device_pub_b TEXT,
+					device_hint TEXT,
+					enc_payload TEXT,
+					has_dek_payload INTEGER NOT NULL DEFAULT 0,
+					status TEXT NOT NULL,
+					attempts INTEGER NOT NULL DEFAULT 0,
+					created_at INTEGER NOT NULL,
+					expires_at INTEGER NOT NULL,
+					FOREIGN KEY(token) REFERENCES wikis(token) ON DELETE CASCADE
+				) STRICT;
+				CREATE INDEX IF NOT EXISTS idx_pairing_sessions_token_status
+					ON pairing_sessions (token, status, expires_at);
+				CREATE INDEX IF NOT EXISTS idx_pairing_sessions_code
+					ON pairing_sessions (token, short_code);
+				PRAGMA user_version = 11;
+				COMMIT;
+			`);
+			this.#stmtCache.clear();
+			this.#arrayStmtCache.clear();
+		}
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -771,14 +826,23 @@ export class SQLiteDatastore implements Datastore {
 		return result;
 	}
 
+	bindWikiVaultAdminKeyIfUnset(token: string, vaultAdminKey: string): boolean {
+		this.query(
+			sql`UPDATE wikis SET vault_admin_key = :vaultAdminKey WHERE token = :token AND vault_admin_key IS NULL`,
+			{ token, vaultAdminKey },
+		);
+		return this.#changes > 0;
+	}
+
 	clearWikiAuth(token: string): void {
 		this.transaction(() => {
 			this.query(
-				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 1 WHERE token = :token`,
+				sql`UPDATE wikis SET authcode = NULL, salt = NULL, watcher_pubkey = NULL, key_envelope = NULL, key_envelope_version = 0, require_device_auth = 1, vault_admin_key = NULL WHERE token = :token`,
 				{ token },
 			);
 			this.query(sql`DELETE FROM watcher_modules WHERE token = :token`, { token });
 			this.query(sql`DELETE FROM wiki_devices WHERE token = :token`, { token });
+			this.query(sql`DELETE FROM pairing_sessions WHERE token = :token`, { token });
 		});
 	}
 
@@ -1347,7 +1411,10 @@ export class SQLiteDatastore implements Datastore {
 	}
 
 	upsertWikiDevice(
-		device: Omit<WikiDeviceRow, 'revoked_at'> & { revoked_at?: number | null },
+		device: Omit<WikiDeviceRow, 'revoked_at' | 'wipe_requested'> & {
+			revoked_at?: number | null;
+			wipe_requested?: number;
+		},
 		maxDevicesPerWiki = DEFAULT_MAX_DEVICES_PER_WIKI,
 	): { ok: boolean; reason?: 'limit' | 'revoked' } {
 		let result: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
@@ -1364,7 +1431,7 @@ export class SQLiteDatastore implements Datastore {
 				this.query(
 					sql`
 						UPDATE wiki_devices
-						SET device_secret_hash = :device_secret_hash,
+						SET public_key = :public_key,
 							enc_meta_iv = COALESCE(:enc_meta_iv, enc_meta_iv),
 							enc_meta_ct = COALESCE(:enc_meta_ct, enc_meta_ct),
 							push_endpoint = CASE WHEN :has_push_endpoint = 1 THEN :push_endpoint ELSE push_endpoint END,
@@ -1374,7 +1441,7 @@ export class SQLiteDatastore implements Datastore {
 					{
 						token: device.token,
 						device_id: device.device_id,
-						device_secret_hash: device.device_secret_hash,
+						public_key: device.public_key,
 						enc_meta_iv: device.enc_meta_iv ?? null,
 						enc_meta_ct: device.enc_meta_ct ?? null,
 						has_push_endpoint: device.push_endpoint !== undefined ? 1 : 0,
@@ -1397,15 +1464,15 @@ export class SQLiteDatastore implements Datastore {
 			this.query(
 				sql`
 					INSERT INTO wiki_devices (
-						token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+						token, device_id, public_key, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at, wipe_requested
 					) VALUES (
-						:token, :device_id, :device_secret_hash, :enc_meta_iv, :enc_meta_ct, :push_endpoint, :created_at, :last_seen_at, NULL
+						:token, :device_id, :public_key, :enc_meta_iv, :enc_meta_ct, :push_endpoint, :created_at, :last_seen_at, NULL, 0
 					)
 				`,
 				{
 					token: device.token,
 					device_id: device.device_id,
-					device_secret_hash: device.device_secret_hash,
+					public_key: device.public_key,
 					enc_meta_iv: device.enc_meta_iv ?? null,
 					enc_meta_ct: device.enc_meta_ct ?? null,
 					push_endpoint: device.push_endpoint ?? null,
@@ -1420,7 +1487,7 @@ export class SQLiteDatastore implements Datastore {
 	getWikiDevice(token: string, deviceId: string): WikiDeviceRow | undefined {
 		const rows = this.queryEntries<WikiDeviceRow>(
 			sql`
-				SELECT token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+				SELECT token, device_id, public_key, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at, wipe_requested
 				FROM wiki_devices WHERE token = :token AND device_id = :deviceId
 			`,
 			{ token, deviceId },
@@ -1431,7 +1498,7 @@ export class SQLiteDatastore implements Datastore {
 	listWikiDevices(token: string): Array<WikiDeviceRow> {
 		return this.queryEntries<WikiDeviceRow>(
 			sql`
-				SELECT token, device_id, device_secret_hash, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at
+				SELECT token, device_id, public_key, enc_meta_iv, enc_meta_ct, push_endpoint, created_at, last_seen_at, revoked_at, wipe_requested
 				FROM wiki_devices
 				WHERE token = :token
 				ORDER BY (revoked_at IS NOT NULL) ASC, last_seen_at DESC, created_at ASC
@@ -1479,6 +1546,7 @@ export class SQLiteDatastore implements Datastore {
 		token: string,
 		deviceId: string,
 		nowMs: number,
+		wipeRequested = false,
 	): { revoked: boolean; pushEndpoint?: string | null } {
 		let result: { revoked: boolean; pushEndpoint?: string | null } = { revoked: false };
 		this.transaction(() => {
@@ -1494,10 +1562,11 @@ export class SQLiteDatastore implements Datastore {
 				sql`
 					UPDATE wiki_devices
 					SET revoked_at = COALESCE(revoked_at, :nowMs),
+						wipe_requested = CASE WHEN :wipeRequested = 1 THEN 1 ELSE wipe_requested END,
 						push_endpoint = NULL
 					WHERE token = :token AND device_id = :deviceId
 				`,
-				{ token, deviceId, nowMs },
+				{ token, deviceId, nowMs, wipeRequested: wipeRequested ? 1 : 0 },
 			);
 			if (row.push_endpoint) {
 				this.query(
@@ -1508,6 +1577,168 @@ export class SQLiteDatastore implements Datastore {
 			result = { revoked: true, pushEndpoint: row.push_endpoint };
 		});
 		return result;
+	}
+
+	createPairingSession(
+		session: Omit<PairingSessionRow, 'attempts' | 'has_dek_payload'> & { has_dek_payload?: number },
+		maxActivePerWiki = 3,
+	): { ok: boolean; reason?: 'limit' | 'duplicate' } {
+		let result: { ok: boolean; reason?: 'limit' | 'duplicate' } = { ok: true };
+		const nowMs = session.created_at;
+		this.transaction(() => {
+			this.query(sql`DELETE FROM pairing_sessions WHERE expires_at <= :nowMs`, { nowMs });
+			const existing = this.query<[number]>(
+				sql`SELECT count(*) FROM pairing_sessions WHERE session_id = :session_id`,
+				{ session_id: session.session_id },
+			)[0][0];
+			if (Number(existing) > 0) {
+				result = { ok: false, reason: 'duplicate' };
+				return;
+			}
+			const activeCount = this.query<[number]>(
+				sql`SELECT count(*) FROM pairing_sessions WHERE token = :token AND expires_at > :nowMs`,
+				{ token: session.token, nowMs },
+			)[0][0];
+			if (Number(activeCount) >= maxActivePerWiki) {
+				result = { ok: false, reason: 'limit' };
+				return;
+			}
+			this.query(
+				sql`
+					INSERT INTO pairing_sessions (
+						session_id, token, short_code, flow_type, eph_pub_a, eph_pub_b,
+						device_id_b, device_pub_b, device_hint, enc_payload, has_dek_payload,
+						status, attempts, created_at, expires_at
+					) VALUES (
+						:session_id, :token, :short_code, :flow_type, :eph_pub_a, :eph_pub_b,
+						:device_id_b, :device_pub_b, :device_hint, :enc_payload, :has_dek_payload,
+						:status, 0, :created_at, :expires_at
+					)
+				`,
+				{
+					session_id: session.session_id,
+					token: session.token,
+					short_code: session.short_code,
+					flow_type: session.flow_type,
+					eph_pub_a: session.eph_pub_a ?? null,
+					eph_pub_b: session.eph_pub_b ?? null,
+					device_id_b: session.device_id_b ?? null,
+					device_pub_b: session.device_pub_b ?? null,
+					device_hint: session.device_hint ?? null,
+					enc_payload: session.enc_payload ?? null,
+					has_dek_payload: session.has_dek_payload ?? 0,
+					status: session.status,
+					created_at: session.created_at,
+					expires_at: session.expires_at,
+				},
+			);
+		});
+		return result;
+	}
+
+	getPairingSession(sessionId: string): PairingSessionRow | undefined {
+		const rows = this.queryEntries<PairingSessionRow>(
+			sql`SELECT * FROM pairing_sessions WHERE session_id = :sessionId`,
+			{ sessionId },
+		);
+		return rows[0];
+	}
+
+	getPairingSessionByCode(token: string, shortCode: string): PairingSessionRow | undefined {
+		const rows = this.queryEntries<PairingSessionRow>(
+			sql`SELECT * FROM pairing_sessions WHERE token = :token AND short_code = :shortCode`,
+			{ token, shortCode },
+		);
+		return rows[0];
+	}
+
+	claimPairingSession(
+		sessionId: string,
+		patch: { eph_pub_b: string; device_id_b: string; device_pub_b: string; device_hint?: string | null },
+	): boolean {
+		this.query(
+			sql`
+				UPDATE pairing_sessions
+				SET eph_pub_b = :eph_pub_b,
+					device_id_b = :device_id_b,
+					device_pub_b = :device_pub_b,
+					device_hint = :device_hint,
+					status = 'claimed'
+				WHERE session_id = :sessionId AND status = 'pending'
+			`,
+			{
+				sessionId,
+				eph_pub_b: patch.eph_pub_b,
+				device_id_b: patch.device_id_b,
+				device_pub_b: patch.device_pub_b,
+				device_hint: patch.device_hint ?? null,
+			},
+		);
+		return this.#changes > 0;
+	}
+
+	incrementPairingAttempts(sessionId: string): number {
+		this.query(
+			sql`UPDATE pairing_sessions SET attempts = attempts + 1 WHERE session_id = :sessionId`,
+			{ sessionId },
+		);
+		const row = this.queryEntries<{ attempts: number }>(
+			sql`SELECT attempts FROM pairing_sessions WHERE session_id = :sessionId`,
+			{ sessionId },
+		)[0];
+		return row ? Number(row.attempts) : 0;
+	}
+
+	approvePairingSession(
+		sessionId: string,
+		patch: {
+			eph_pub_a?: string | null;
+			enc_payload: string;
+			has_dek_payload: number;
+			expires_at: number;
+		},
+	): boolean {
+		this.query(
+			sql`
+				UPDATE pairing_sessions
+				SET eph_pub_a = COALESCE(:eph_pub_a, eph_pub_a),
+					enc_payload = :enc_payload,
+					has_dek_payload = :has_dek_payload,
+					status = 'approved',
+					expires_at = :expires_at
+				WHERE session_id = :sessionId AND status = 'claimed'
+			`,
+			{
+				sessionId,
+				eph_pub_a: patch.eph_pub_a ?? null,
+				enc_payload: patch.enc_payload,
+				has_dek_payload: patch.has_dek_payload,
+				expires_at: patch.expires_at,
+			},
+		);
+		return this.#changes > 0;
+	}
+
+	consumePairingSession(sessionId: string, deviceIdB: string, nowMs = Date.now()): PairingSessionRow | undefined {
+		let row: PairingSessionRow | undefined;
+		this.transaction(() => {
+			const found = this.queryEntries<PairingSessionRow>(
+				sql`
+					SELECT * FROM pairing_sessions
+					WHERE session_id = :sessionId AND device_id_b = :deviceIdB AND status = 'approved' AND expires_at > :nowMs
+				`,
+				{ sessionId, deviceIdB, nowMs },
+			)[0];
+			if (!found) return;
+			this.query(sql`DELETE FROM pairing_sessions WHERE session_id = :sessionId`, { sessionId });
+			row = found;
+		});
+		return row;
+	}
+
+	deleteExpiredPairingSessions(nowMs = Date.now()): number {
+		this.query(sql`DELETE FROM pairing_sessions WHERE expires_at <= :nowMs`, { nowMs });
+		return this.#changes;
 	}
 
 	createShare(

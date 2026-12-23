@@ -8,6 +8,7 @@ import {
 	lookupWiki,
 	parseStoredKeyEnvelope,
 	processEtag,
+	requireVaultAdminStepUp,
 	requireWikiAndDeviceAuth,
 	type ServerContext,
 	validateKeyEnvelopeV2,
@@ -76,11 +77,11 @@ function validateAckPatches(ackPatches: unknown): ackPatches is string[] | undef
 		ackPatches.every((p) => typeof p === 'string' && p.length >= 1 && p.length <= 256);
 }
 
-export function handleSyncPush(
+export async function handleSyncPush(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers: Headers,
-): Response {
+): Promise<Response> {
 	const found = lookupWiki(ctx, data, 'EAUTH');
 	if (!found.ok) return found.response;
 	const { wiki, token } = found;
@@ -96,7 +97,7 @@ export function handleSyncPush(
 	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
 		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 	}
-	const devCheck = ctx.checkDeviceAuth(wiki, data, headers);
+	const devCheck = await ctx.checkDeviceAuth(wiki, data, headers);
 	if (!devCheck.ok) return devCheck.response;
 
 	const maxDecodedBytes = changes.length === 1 ? MAX_SYNC_SINGLE_ITEM_DECODED_BYTES : MAX_SYNC_PUSH_DECODED_BYTES;
@@ -243,11 +244,11 @@ export function handleSyncPush(
 	);
 }
 
-export function handleSyncPull(
+export async function handleSyncPull(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers: Headers,
-): Response {
+): Promise<Response> {
 	const found = lookupWiki(ctx, data, 'EAUTH');
 	if (!found.ok) return found.response;
 	const { wiki, token } = found;
@@ -279,7 +280,7 @@ export function handleSyncPull(
 	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
 		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 	}
-	const devCheck = ctx.checkDeviceAuth(wiki, data, headers);
+	const devCheck = await ctx.checkDeviceAuth(wiki, data, headers);
 	if (!devCheck.ok) return devCheck.response;
 
 	const effectiveLimit = Math.min(Math.max(1, limit ?? DEFAULT_SYNC_PULL_LIMIT), MAX_SYNC_PULL_LIMIT);
@@ -411,12 +412,12 @@ export function handleSyncPull(
 	});
 }
 
-export function handleGetTiddlers(
+export async function handleGetTiddlers(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 
 	const { thashes } = data;
@@ -449,12 +450,12 @@ export function handleGetTiddlers(
 	return Response.json({ tiddlers }, { headers: ctx.corsHeaders(), status: 200 });
 }
 
-export function handleVerifyAuth(
+export async function handleVerifyAuth(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
 	if (!auth.ok) return auth.response;
 	return Response.json({ ok: true, hasAuthcode: Boolean(auth.wiki.authcode) }, {
 		headers: ctx.corsHeaders(),
@@ -462,12 +463,12 @@ export function handleVerifyAuth(
 	});
 }
 
-export function handleGetKeyEnvelope(
+export async function handleGetKeyEnvelope(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	return Response.json(
 		{
@@ -478,13 +479,15 @@ export function handleGetKeyEnvelope(
 	);
 }
 
-export function handleUpdateKeyEnvelope(
+export async function handleUpdateKeyEnvelope(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
+	const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
+	if (!stepUp.ok) return stepUp.response;
 	const { browserToken, keyEnvelope, expectedVersion } = data;
 	if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion) || expectedVersion < 0) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });

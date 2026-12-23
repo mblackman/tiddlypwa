@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 import { getOrCreateVapidKeys } from './webpush.ts';
 import { matchesCron, tickWatchers } from './scheduler.ts';
 import {
@@ -327,23 +328,7 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	const authcode = 'wiki-auth-1';
 	db.createWiki(token, 'Watcher E2E Wiki');
 	db.updateWikiAuthcode(token, authcode);
-	const deviceId = 'dev_watcher_e2e_01';
-	const deviceSecret = 'secret-watcher-e2e-0001';
-	const regResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
-	assertEquals(regResp.status, 200);
+	const dev = await registerTestDevice(app, token, authcode);
 
 	await getOrCreateVapidKeys(db);
 
@@ -444,63 +429,45 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	);
 
 	// 1. Tampered codeSource or watchedItems must be rejected with 401/400
-	const tamperedResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_watchers',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				watcherPubKey: publicKeyB64Url,
-				watchers: [
-					{
-						watcherId,
-						codeHash,
-						codeSource: watcherCode,
-						allowedHosts: 'www.kobo.com, attacker.example.com', // tampered!
-						scheduleCron,
-						timezone,
-						watchedItems,
-						signature,
-					},
-				],
-			}),
-		}),
-	);
+	const tamperedResp = await postSignedRpc(app, dev, {
+		op: 'sync_watchers',
+		token,
+		authcode,
+		watcherPubKey: publicKeyB64Url,
+		watchers: [
+			{
+				watcherId,
+				codeHash,
+				codeSource: watcherCode,
+				allowedHosts: 'www.kobo.com, attacker.example.com', // tampered!
+				scheduleCron,
+				timezone,
+				watchedItems,
+				signature,
+			},
+		],
+	});
 	assertEquals(tamperedResp.status, 401);
 
 	// 2. Valid sync_watchers binds watcher_pubkey (TOFU) and stores watcher
-	const syncResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_watchers',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				watcherPubKey: publicKeyB64Url,
-				watchers: [
-					{
-						watcherId,
-						codeHash,
-						codeSource: watcherCode,
-						allowedHosts,
-						scheduleCron,
-						timezone,
-						watchedItems,
-						signature,
-					},
-				],
-			}),
-		}),
-	);
+	const syncResp = await postSignedRpc(app, dev, {
+		op: 'sync_watchers',
+		token,
+		authcode,
+		watcherPubKey: publicKeyB64Url,
+		watchers: [
+			{
+				watcherId,
+				codeHash,
+				codeSource: watcherCode,
+				allowedHosts,
+				scheduleCron,
+				timezone,
+				watchedItems,
+				signature,
+			},
+		],
+	});
 	assertEquals(syncResp.status, 200);
 	const syncJson = await syncResp.json();
 	assertEquals(syncJson, { ok: true, upserted: 1, removed: 0 });
@@ -515,33 +482,24 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 		timezone,
 		watchedItems,
 	});
-	const wrongKeyResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_watchers',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				watcherPubKey: otherKp.publicKeyB64Url,
-				watchers: [
-					{
-						watcherId,
-						codeHash,
-						codeSource: watcherCode,
-						allowedHosts,
-						scheduleCron,
-						timezone,
-						watchedItems,
-						signature: otherSig,
-					},
-				],
-			}),
-		}),
-	);
+	const wrongKeyResp = await postSignedRpc(app, dev, {
+		op: 'sync_watchers',
+		token,
+		authcode,
+		watcherPubKey: otherKp.publicKeyB64Url,
+		watchers: [
+			{
+				watcherId,
+				codeHash,
+				codeSource: watcherCode,
+				allowedHosts,
+				scheduleCron,
+				timezone,
+				watchedItems,
+				signature: otherSig,
+			},
+		],
+	});
 	assertEquals(wrongKeyResp.status, 401);
 
 	// 4. Verify cron matching in America/Denver timezone (14:00 MDT = 20:00 UTC in October)
@@ -565,21 +523,12 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	assertEquals(pushDeliveries, 1);
 
 	// 6. Client syncs and receives pendingPatches, then acks them
-	const syncPullResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				sinceSeq: 0,
-			}),
-		}),
-	);
+	const syncPullResp = await postSignedRpc(app, dev, {
+		op: 'sync_pull',
+		token,
+		authcode,
+		sinceSeq: 0,
+	});
 	assertEquals(syncPullResp.status, 200);
 	const syncPullData = await syncPullResp.json();
 	assertEquals(syncPullData.pendingPatches.length, 1);
@@ -590,60 +539,33 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	});
 
 	const ackId = syncPullData.pendingPatches[0].patchId;
-	const syncAckResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				sinceSeq: 0,
-				ackPatches: [ackId],
-			}),
-		}),
-	);
+	const syncAckResp = await postSignedRpc(app, dev, {
+		op: 'sync_pull',
+		token,
+		authcode,
+		sinceSeq: 0,
+		ackPatches: [ackId],
+	});
 	assertEquals(syncAckResp.status, 200);
 	const syncAckData = await syncAckResp.json();
 	assertEquals(syncAckData.pendingPatches, undefined);
 
 	// 7. Manual op: 'run_watcher' & op: 'list_watchers'
-	const runResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'run_watcher',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				watcherId,
-			}),
-		}),
-	);
+	const runResp = await postSignedRpc(app, dev, {
+		op: 'run_watcher',
+		token,
+		authcode,
+		watcherId,
+	});
 	assertEquals(runResp.status, 200);
 	const runJson = await runResp.json();
 	assertEquals(runJson.ok, true);
 
-	const listResp = await app.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'list_watchers',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const listResp = await postSignedRpc(app, dev, {
+		op: 'list_watchers',
+		token,
+		authcode,
+	});
 	assertEquals(listResp.status, 200);
 	const listJson = await listResp.json();
 	assertEquals(listJson.watchers.length, 1);

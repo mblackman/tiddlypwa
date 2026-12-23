@@ -3,6 +3,12 @@ import { assertEquals, assertNotEquals } from '@std/assert';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import {
+	createTestDeviceIdentity,
+	postSignedRpc,
+	registerTestDevice,
+	type TestDeviceIdentity,
+} from './test_device_helper.ts';
 
 const utfenc = new TextEncoder();
 const utfdec = new TextDecoder();
@@ -63,6 +69,7 @@ export class SimulatedDevice {
 	conflictTiddlers: any[] = [];
 	activeDrafts: Map<string, string> = new Map(); // originalTitle -> draftText
 	registeredApps: WeakSet<TiddlyPWASyncApp> = new WeakSet();
+	_identity?: TestDeviceIdentity;
 
 	constructor(name: string, clientCrypto: any) {
 		this.name = name;
@@ -73,8 +80,11 @@ export class SimulatedDevice {
 		return `dev_sim_${this.name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 	}
 
-	get deviceSecret(): string {
-		return 'secret-sim-device-0001-abcdef';
+	async ensureIdentity(): Promise<TestDeviceIdentity> {
+		if (!this._identity) {
+			this._identity = await createTestDeviceIdentity(this.deviceId);
+		}
+		return this._identity;
 	}
 
 	openDraft(originalTitle: string, draftText: string) {
@@ -179,54 +189,35 @@ export class SimulatedDevice {
 		}
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
+		const identity = await this.ensureIdentity();
 		if (!this.registeredApps.has(app)) {
-			let regResp = await app.handle(
-				new Request('http://example.com/tid.dly', {
-					method: 'POST',
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'device_register',
-						token,
-						authcode,
-						deviceId: this.deviceId,
-						deviceSecret: this.deviceSecret,
-					}),
-				}),
-			);
+			let regResp = await postSignedRpc(app, identity, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: identity.deviceId,
+				publicKey: identity.publicKey,
+			});
 			if (regResp.status === 403) {
 				const { ticket } = app.mintPairingTicket(token);
-				regResp = await app.handle(
-					new Request('http://example.com/tid.dly', {
-						method: 'POST',
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'device_register',
-							token,
-							authcode,
-							deviceId: this.deviceId,
-							deviceSecret: this.deviceSecret,
-							pairingTicket: ticket,
-						}),
-					}),
-				);
+				regResp = await postSignedRpc(app, identity, {
+					op: 'device_register',
+					token,
+					authcode,
+					deviceId: identity.deviceId,
+					publicKey: identity.publicKey,
+					pairingTicket: ticket,
+				});
 			}
 			assertEquals(regResp.status, 200);
 			this.registeredApps.add(app);
 		}
-		const pushResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_push',
-					token,
-					authcode,
-					deviceId: this.deviceId,
-					deviceSecret: this.deviceSecret,
-					changes: clientChanges,
-				}),
-			}),
-		);
+		const pushResp = await postSignedRpc(app, identity, {
+			op: 'sync_push',
+			token,
+			authcode,
+			changes: clientChanges,
+		});
 		if (duringFetch) {
 			await duringFetch();
 		}
@@ -242,21 +233,13 @@ export class SimulatedDevice {
 		let cursorSeq = (this as any).lastSeq ?? 0;
 		let finalHeadSeq = cursorSeq;
 		while (true) {
-			const pullResp = await app.handle(
-				new Request('http://example.com/tid.dly', {
-					method: 'POST',
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'sync_pull',
-						token,
-						authcode,
-						deviceId: this.deviceId,
-						deviceSecret: this.deviceSecret,
-						sinceSeq: cursorSeq,
-						includeBlobs: true,
-					}),
-				}),
-			);
+			const pullResp = await postSignedRpc(app, identity, {
+				op: 'sync_pull',
+				token,
+				authcode,
+				sinceSeq: cursorSeq,
+				includeBlobs: true,
+			});
 			const pullJson = await pullResp.json();
 			pullChanges.push(...(pullJson.changes || []));
 			cursorSeq = pullJson.nextSeq ?? cursorSeq;
@@ -884,71 +867,41 @@ Deno.test('P0-3: concurrent offline creation with explicit baseMtime: null trigg
 	const devAPayload = await crypto.encrypt({ title: 'SameNote', text: 'Device A version' });
 	const devBPayload = await crypto.encrypt({ title: 'SameNote', text: 'Device B offline version' });
 	const authcode = encodeBase64(await crypto.titleHash(tok));
-	const devId = 'dev_p03_offline';
-	const devSecret = 'secret-p03-offline-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode,
-				deviceId: devId,
-				deviceSecret: devSecret,
-			}),
-		}),
-	);
+	const dev = await registerTestDevice(app, tok, authcode);
 
 	// Device A creates offline and syncs first (at older timestamp t1)
 	const t1 = new Date(Date.now() - 10_000).toISOString();
-	const respA = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: tok,
-				authcode,
-				deviceId: devId,
-				deviceSecret: devSecret,
-				changes: [{
-					thash: thashB64,
-					iv: encodeBase64(devAPayload.iv),
-					ct: encodeBase64(devAPayload.ct),
-					mtime: t1,
-					deleted: false,
-					baseSeq: null,
-				}],
-			}),
-		}),
-	);
+	const respA = await postSignedRpc(app, dev, {
+		op: 'sync_push',
+		token: tok,
+		authcode,
+		changes: [{
+			thash: thashB64,
+			iv: encodeBase64(devAPayload.iv),
+			ct: encodeBase64(devAPayload.ct),
+			mtime: t1,
+			deleted: false,
+			baseSeq: null,
+		}],
+	});
 	const jsonA = await respA.json();
 	assertEquals(jsonA.conflicts ?? [], []);
 
 	// Device B created the same title offline independently (newer mtime t2 > server mtime, STILL baseSeq: null!)
 	const t2 = new Date(Date.now() + 5_000).toISOString();
-	const respB = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: tok,
-				authcode,
-				deviceId: devId,
-				deviceSecret: devSecret,
-				changes: [{
-					thash: thashB64,
-					iv: encodeBase64(devBPayload.iv),
-					ct: encodeBase64(devBPayload.ct),
-					mtime: t2,
-					deleted: false,
-					baseSeq: null,
-				}],
-			}),
-		}),
-	);
+	const respB = await postSignedRpc(app, dev, {
+		op: 'sync_push',
+		token: tok,
+		authcode,
+		changes: [{
+			thash: thashB64,
+			iv: encodeBase64(devBPayload.iv),
+			ct: encodeBase64(devBPayload.ct),
+			mtime: t2,
+			deleted: false,
+			baseSeq: null,
+		}],
+	});
 	const jsonB = await respB.json();
 	assertEquals(jsonB.conflicts.map((c: any) => c.thash), [thashB64]);
 
@@ -997,41 +950,16 @@ Deno.test('P2-6: pruneTombstones deletes expired tombstones and triggers tombsto
 
 	// Client syncing with a non-zero sinceSeq older than min_retained_seq receives resetRequired: true + liveThashes
 	const tombAuth = encodeBase64(await crypto.titleHash(tok));
-	const tombDevId = 'dev_tombstone_p26';
-	const tombDevSecret = 'secret-tombstone-p26-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode: tombAuth,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-			}),
-		}),
-	);
-	// oldHash was seq 1 -> pruned -> min_retained_seq = 1. A client with sinceSeq = 1? Wait: min_retained_seq is 1;
-	// let's make sure a client with sinceSeq < min_retained_seq triggers resetRequired.
-	// Insert a second expired tombstone so min_retained_seq >= 2, then sync with sinceSeq = 1!
+	const tombDev = await registerTestDevice(app, tok, tombAuth);
 	const oldHash2 = await crypto.titleHash('OldDeleted2');
 	db.upsertTiddler(tok, { thash: oldHash2, deleted: true, mtime: new Date(cutoff - 5_000) });
 	db.pruneTombstones(cutoff);
-	const resp = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token: tok,
-				authcode: tombAuth,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-				sinceSeq: 1,
-			}),
-		}),
-	);
+	const resp = await postSignedRpc(app, tombDev, {
+		op: 'sync_pull',
+		token: tok,
+		authcode: tombAuth,
+		sinceSeq: 1,
+	});
 	const json = await resp.json();
 	assertEquals(json.resetRequired, true);
 	assertEquals(json.liveThashes.includes(encodeBase64(liveHash)), true);
@@ -1084,87 +1012,37 @@ Deno.test('Batch 2 tombstone: per-wiki horizon isolates unaffected wikis and x-s
 	// maxMtime must not regress below the pruned tombstone's mtime
 	assertEquals(db.maxMtime(tokA) >= cutoff - 10_000, true);
 
-	const tombDevId = 'dev_tombstone_iso';
-	const tombDevSecret = 'secret-tombstone-iso-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tokA,
-				authcode: authA,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-			}),
-		}),
-	);
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tokB,
-				authcode: authB,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-			}),
-		}),
-	);
+	const tombDevA = await registerTestDevice(app, tokA, authA);
+	const tombDevB = await registerTestDevice(app, tokB, authB);
 
 	// tokB had 0 pruned tombstones and must NOT get resetRequired
-	const respB = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token: tokB,
-				authcode: authB,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-				sinceSeq: 1,
-			}),
-		}),
-	);
+	const respB = await postSignedRpc(app, tombDevB, {
+		op: 'sync_pull',
+		token: tokB,
+		authcode: authB,
+		sinceSeq: 1,
+	});
 	const jsonB = await respB.json();
 	assertEquals(jsonB.resetRequired, false);
 
 	// tokA's first sync after pruning (sinceSeq = 1 < min_retained_seq = 2) gets resetRequired: true
-	const respA1 = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token: tokA,
-				authcode: authA,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-				sinceSeq: 1,
-			}),
-		}),
-	);
+	const respA1 = await postSignedRpc(app, tombDevA, {
+		op: 'sync_pull',
+		token: tokA,
+		authcode: authA,
+		sinceSeq: 1,
+	});
 	const jsonA1 = await respA1.json();
 	assertEquals(jsonA1.resetRequired, true);
 	assertEquals(jsonA1.nextSeq >= 2, true);
 
 	// Second sync using nextSeq must NOT loop
-	const respA2 = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token: tokA,
-				authcode: authA,
-				deviceId: tombDevId,
-				deviceSecret: tombDevSecret,
-				sinceSeq: jsonA1.nextSeq,
-			}),
-		}),
-	);
+	const respA2 = await postSignedRpc(app, tombDevA, {
+		op: 'sync_pull',
+		token: tokA,
+		authcode: authA,
+		sinceSeq: jsonA1.nextSeq,
+	});
 	const jsonA2 = await respA2.json();
 	assertEquals(jsonA2.resetRequired, false);
 	assertEquals(jsonA2.changes, []);
@@ -1190,70 +1068,40 @@ Deno.test('Batch 2 OCC: legacy sync clamps far-future mtime and deleted tombston
 	db.upsertTiddler(tok, { thash, iv: enc1.iv, ct: enc1.ct, deleted: false, mtime: new Date() }, newerTimeMs);
 
 	// Legacy sync without baseMtime using year 9999 mtime must NOT bypass OCC
-	const occDevId = 'dev_occ_clamp_01';
-	const occDevSecret = 'secret-occ-clamp-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode,
-				deviceId: occDevId,
-				deviceSecret: occDevSecret,
-			}),
-		}),
-	);
+	const occDev = await registerTestDevice(app, tok, authcode);
 	const encEvil = await crypto.encrypt({ title: 'Note1', text: 'clobber-9999' });
-	const resFuture = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: tok,
-				authcode,
-				deviceId: occDevId,
-				deviceSecret: occDevSecret,
-				changes: [{
-					thash: thashB64,
-					iv: encodeBase64(encEvil.iv),
-					ct: encodeBase64(encEvil.ct),
-					mtime: '9999-01-01T00:00:00.000Z',
-					deleted: false,
-				}],
-			}),
-		}),
-	).then((r) => r.json());
+	const resFuture = await postSignedRpc(app, occDev, {
+		op: 'sync_push',
+		token: tok,
+		authcode,
+		changes: [{
+			thash: thashB64,
+			iv: encodeBase64(encEvil.iv),
+			ct: encodeBase64(encEvil.ct),
+			mtime: '9999-01-01T00:00:00.000Z',
+			deleted: false,
+		}],
+	}).then((r) => r.json());
 	assertEquals(resFuture.conflicts.map((c: any) => c.thash), [thashB64]);
 	const after = db.getTiddler(tok, thash)!;
 	assertEquals((await crypto.decrypt(after.iv!, after.ct!))?.text, 'server-current');
 
 	// Deleting a tiddler must strip iv/ct/sbiv/sbct in SQLite
-	const delRes = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: tok,
-				authcode,
-				deviceId: occDevId,
-				deviceSecret: occDevSecret,
-				changes: [{
-					thash: thashB64,
-					iv: encodeBase64(encEvil.iv),
-					ct: encodeBase64(encEvil.ct),
-					sbiv: encodeBase64(encEvil.iv),
-					sbct: encodeBase64(encEvil.ct),
-					mtime: new Date().toISOString(),
-					baseMtime: new Date(newerTimeMs).toISOString(),
-					deleted: true,
-				}],
-			}),
-		}),
-	).then((r) => r.json());
+	const delRes = await postSignedRpc(app, occDev, {
+		op: 'sync_push',
+		token: tok,
+		authcode,
+		changes: [{
+			thash: thashB64,
+			iv: encodeBase64(encEvil.iv),
+			ct: encodeBase64(encEvil.ct),
+			sbiv: encodeBase64(encEvil.iv),
+			sbct: encodeBase64(encEvil.ct),
+			mtime: new Date().toISOString(),
+			baseMtime: new Date(newerTimeMs).toISOString(),
+			deleted: true,
+		}],
+	}).then((r) => r.json());
 	assertEquals(delRes.conflicts, []);
 	const storedDel = db.getTiddler(tok, thash)!;
 	assertEquals(storedDel.deleted, true);
@@ -1440,6 +1288,7 @@ class ThreeWaySimulatedDevice {
 	observedDeleteConflicts = 0;
 	observedBinaryConflicts = 0;
 	registeredApps: WeakSet<TiddlyPWASyncApp> = new WeakSet();
+	_identity?: TestDeviceIdentity;
 
 	constructor(name: string, clientCrypto: any, mergeEngine: any) {
 		this.name = name;
@@ -1451,8 +1300,11 @@ class ThreeWaySimulatedDevice {
 		return `dev_fuzz_${this.name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 	}
 
-	get deviceSecret(): string {
-		return 'secret-fuzz-device-0001-abcdef';
+	async ensureIdentity(): Promise<TestDeviceIdentity> {
+		if (!this._identity) {
+			this._identity = await createTestDeviceIdentity(this.deviceId);
+		}
+		return this._identity;
 	}
 
 	private isCleanlySynced(existing: any): boolean {
@@ -1562,54 +1414,35 @@ class ThreeWaySimulatedDevice {
 		}
 
 		const authcode = encodeBase64(await this.crypto.titleHash(token));
+		const identity = await this.ensureIdentity();
 		if (!this.registeredApps.has(app)) {
-			let regResp = await app.handle(
-				new Request('http://example.com/tid.dly', {
-					method: 'POST',
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'device_register',
-						token,
-						authcode,
-						deviceId: this.deviceId,
-						deviceSecret: this.deviceSecret,
-					}),
-				}),
-			);
+			let regResp = await postSignedRpc(app, identity, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: identity.deviceId,
+				publicKey: identity.publicKey,
+			});
 			if (regResp.status === 403) {
 				const { ticket } = app.mintPairingTicket(token);
-				regResp = await app.handle(
-					new Request('http://example.com/tid.dly', {
-						method: 'POST',
-						body: JSON.stringify({
-							tiddlypwa: 1,
-							op: 'device_register',
-							token,
-							authcode,
-							deviceId: this.deviceId,
-							deviceSecret: this.deviceSecret,
-							pairingTicket: ticket,
-						}),
-					}),
-				);
+				regResp = await postSignedRpc(app, identity, {
+					op: 'device_register',
+					token,
+					authcode,
+					deviceId: identity.deviceId,
+					publicKey: identity.publicKey,
+					pairingTicket: ticket,
+				});
 			}
 			assertEquals(regResp.status, 200);
 			this.registeredApps.add(app);
 		}
-		const pushResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_push',
-					token,
-					authcode,
-					deviceId: this.deviceId,
-					deviceSecret: this.deviceSecret,
-					changes: clientChanges,
-				}),
-			}),
-		);
+		const pushResp = await postSignedRpc(app, identity, {
+			op: 'sync_push',
+			token,
+			authcode,
+			changes: clientChanges,
+		});
 		const pushData = await pushResp.json();
 		const pushConflicts = (pushData.conflicts || []) as Array<{ thash: string; serverRow: any }>;
 		const conflictSet = new Set<string>(pushConflicts.map((c) => c.thash));
@@ -1622,21 +1455,13 @@ class ThreeWaySimulatedDevice {
 		let cursorSeq = (this as any).lastSeq ?? 0;
 		let finalHeadSeq = cursorSeq;
 		while (true) {
-			const pullResp = await app.handle(
-				new Request('http://example.com/tid.dly', {
-					method: 'POST',
-					body: JSON.stringify({
-						tiddlypwa: 1,
-						op: 'sync_pull',
-						token,
-						authcode,
-						deviceId: this.deviceId,
-						deviceSecret: this.deviceSecret,
-						sinceSeq: cursorSeq,
-						includeBlobs: true,
-					}),
-				}),
-			);
+			const pullResp = await postSignedRpc(app, identity, {
+				op: 'sync_pull',
+				token,
+				authcode,
+				sinceSeq: cursorSeq,
+				includeBlobs: true,
+			});
 			const pullJson = await pullResp.json();
 			pullChanges.push(...(pullJson.changes || []));
 			cursorSeq = pullJson.nextSeq ?? cursorSeq;

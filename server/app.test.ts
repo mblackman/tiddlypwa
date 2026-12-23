@@ -3,6 +3,12 @@ import { brotliDecompressSync } from 'node:zlib';
 import { assertEquals } from '@std/assert';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import {
+	buildTestDeviceHeaders,
+	createTestDeviceIdentity,
+	postSignedRpc,
+	registerTestDevice,
+} from './test_device_helper.ts';
 
 const app = new TiddlyPWASyncApp(
 	new SQLiteDatastore(),
@@ -11,8 +17,7 @@ const app = new TiddlyPWASyncApp(
 );
 await app.loadDefaultApp();
 
-const TEST_DEV_ID = 'dev_app_test_01';
-const TEST_DEV_SECRET = 'secret-app-test-0001';
+const TEST_DEV = await createTestDeviceIdentity('dev_app_test_01');
 
 const api = (data: any) =>
 	app.handle(
@@ -22,19 +27,13 @@ const api = (data: any) =>
 		}),
 	).then((x) => x.json());
 
-const apiWithDev = (data: any) => api({ deviceId: TEST_DEV_ID, deviceSecret: TEST_DEV_SECRET, ...data });
+const apiWithDev = (data: any) => postSignedRpc(app, TEST_DEV, data).then((x) => x.json());
 
 const _page = (path: string) => app.handle(new Request('http://example.com/' + path));
 
 const createWiki = async (authcode = 'test') => {
 	const token = (await api({ op: 'create', atoken: 'test' }).then((x) => x.token)) as string;
-	await api({
-		op: 'device_register',
-		token,
-		authcode,
-		deviceId: TEST_DEV_ID,
-		deviceSecret: TEST_DEV_SECRET,
-	});
+	await registerTestDevice(app, token, authcode, TEST_DEV);
 	return token;
 };
 const deleteWiki = (token: string) => api({ op: 'delete', atoken: 'test', token });
@@ -233,9 +232,9 @@ Deno.test('schema migration from version 1 to 2 preserves data and allows multi-
 	// Run migration
 	ds.migrate();
 
-	// Verify user_version is now 10
+	// Verify user_version is now 11
 	const ver = ds.query('PRAGMA user_version')[0][0] as number;
-	assertEquals(ver, 10);
+	assertEquals(ver, 11);
 
 	// Verify migrated row exists
 	const rows = ds.tiddlersChangedSinceSeq('wiki1', 0, Number.MAX_SAFE_INTEGER, 100);
@@ -291,20 +290,12 @@ Deno.test('exact token prefix matching and wildcard rejection', async () => {
 
 Deno.test('invalid Date handling in sync_push rejects cleanly with EPROTO', async () => {
 	const tok = await createWiki();
-	const resp = await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token: tok,
-				authcode: 'test',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				changes: [{ thash: 'T3dP', ct: '1111', mtime: 'not-a-valid-date' }],
-			}),
-		}),
-	);
+	const resp = await postSignedRpc(app, TEST_DEV, {
+		op: 'sync_push',
+		token: tok,
+		authcode: 'test',
+		changes: [{ thash: 'T3dP', ct: '1111', mtime: 'not-a-valid-date' }],
+	});
 	assertEquals(resp.status, 400);
 	const body = await resp.json();
 	assertEquals(body, { error: 'EPROTO' });
@@ -511,13 +502,7 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 	assertEquals(await freshRes.json(), { ok: true, hasAuthcode: false });
 
 	// Register device and bind authcode via sync
-	await api({
-		op: 'device_register',
-		token: tok,
-		authcode: 'real-authcode',
-		deviceId: TEST_DEV_ID,
-		deviceSecret: TEST_DEV_SECRET,
-	});
+	await registerTestDevice(app, tok, 'real-authcode', TEST_DEV);
 	await syncPull(tok, 'real-authcode', 0);
 
 	// Matching authcode succeeds
@@ -658,56 +643,28 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(await emptyAuth.json(), { error: 'EPROTO' });
 
 	// Reject duplicate thash in single sync_push batch
-	await testApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'auth-one',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
-	const dupRes = await testApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_push',
-				token,
-				authcode: 'auth-one',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				salt: 'c2FsdDE=',
-				changes: [
-					{ thash: 'T3dP', ct: '1111', baseSeq: null },
-					{ thash: 'T3dP', ct: '2222', baseSeq: null },
-				],
-			}),
-		}),
-	);
+	await registerTestDevice(testApp, token, 'auth-one', TEST_DEV);
+	const dupRes = await postSignedRpc(testApp, TEST_DEV, {
+		op: 'sync_push',
+		token,
+		authcode: 'auth-one',
+		salt: 'c2FsdDE=',
+		changes: [
+			{ thash: 'T3dP', ct: '1111', baseSeq: null },
+			{ thash: 'T3dP', ct: '2222', baseSeq: null },
+		],
+	});
 	assertEquals(dupRes.status, 400);
 	assertEquals(await dupRes.json(), { error: 'EPROTO' });
 
 	// Initial pairing sets authcode and salt
-	await testApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode: 'auth-one',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				salt: 'c2FsdDE=',
-				sinceSeq: 0,
-			}),
-		}),
-	).then((r) => r.json());
+	await postSignedRpc(testApp, TEST_DEV, {
+		op: 'sync_pull',
+		token,
+		authcode: 'auth-one',
+		salt: 'c2FsdDE=',
+		sinceSeq: 0,
+	}).then((r) => r.json());
 
 	db.updateWikiWatcherPubKey(token, 'pubkey1');
 	db.upsertWatcherModule({
@@ -744,34 +701,14 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	assertEquals(bootCleared.salt, null);
 
 	// Re-register device and re-pair with new authcode and new salt
-	await testApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'auth-two',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
-	await testApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode: 'auth-two',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				salt: 'c2FsdDI=',
-				sinceSeq: 0,
-			}),
-		}),
-	).then((r) => r.json());
+	await registerTestDevice(testApp, token, 'auth-two', TEST_DEV);
+	await postSignedRpc(testApp, TEST_DEV, {
+		op: 'sync_pull',
+		token,
+		authcode: 'auth-two',
+		salt: 'c2FsdDI=',
+		sinceSeq: 0,
+	}).then((r) => r.json());
 
 	const bootAfter = await testApp.handle(new Request(`http://example.com/${half}/bootstrap.json`)).then((r) =>
 		r.json()
@@ -856,34 +793,14 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
 	).then((r) => r.json());
-	await listApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode: 'super-secret-authcode',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
-	await listApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode: 'super-secret-authcode',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-				salt: 'c2FsdA==',
-				sinceSeq: 0,
-			}),
-		}),
-	).then((r) => r.json());
+	await registerTestDevice(listApp, token, 'super-secret-authcode', TEST_DEV);
+	await postSignedRpc(listApp, TEST_DEV, {
+		op: 'sync_pull',
+		token,
+		authcode: 'super-secret-authcode',
+		salt: 'c2FsdA==',
+		sinceSeq: 0,
+	}).then((r) => r.json());
 
 	const listRes = await listApp.handle(
 		new Request('http://example.com/tid.dly', {
@@ -1027,19 +944,12 @@ Deno.test('Batch 5 shutdown: app.shutdown closes active SSE /api/events streams 
 	);
 	const tok = 'wiki-sse-shutdown-1234567890123456';
 	db.createWiki(tok);
-	await sApp.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode: 'sse-auth',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
+	await registerTestDevice(sApp, tok, 'sse-auth', TEST_DEV);
+	const { headers: sseDevHeaders } = await buildTestDeviceHeaders(TEST_DEV, {
+		method: 'GET',
+		pathname: '/api/events',
+		op: 'sse',
+	});
 
 	const resp = await sApp.handle(
 		new Request('http://example.com/api/events', {
@@ -1047,8 +957,7 @@ Deno.test('Batch 5 shutdown: app.shutdown closes active SSE /api/events streams 
 			headers: {
 				'x-tiddlypwa-token': tok,
 				'x-tiddlypwa-authcode': 'sse-auth',
-				'x-tiddlypwa-device-id': TEST_DEV_ID,
-				'x-tiddlypwa-device-secret': TEST_DEV_SECRET,
+				...sseDevHeaders,
 			},
 		}),
 	);
@@ -1096,27 +1005,19 @@ Deno.test('Batch 6 ops: healthz, strict basepath, x-accel-buffering, CORS, and e
 	// SSE /api/events includes x-accel-buffering: no and custom CORS origin
 	const tok = 'wiki-b6-123456789012345678901234567890123456';
 	db.createWiki(tok);
-	await appWithBase.handle(
-		new Request('http://example.com/mywiki/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode: 'b6-auth',
-				deviceId: TEST_DEV_ID,
-				deviceSecret: TEST_DEV_SECRET,
-			}),
-		}),
-	);
+	await registerTestDevice(appWithBase, tok, 'b6-auth', TEST_DEV, { url: 'http://example.com/mywiki/tid.dly' });
+	const { headers: b6SseHeaders } = await buildTestDeviceHeaders(TEST_DEV, {
+		method: 'GET',
+		pathname: '/mywiki/api/events',
+		op: 'sse',
+	});
 	const sseResp = await appWithBase.handle(
 		new Request('http://example.com/mywiki/api/events', {
 			method: 'GET',
 			headers: {
 				'x-tiddlypwa-token': tok,
 				'x-tiddlypwa-authcode': 'b6-auth',
-				'x-tiddlypwa-device-id': TEST_DEV_ID,
-				'x-tiddlypwa-device-secret': TEST_DEV_SECRET,
+				...b6SseHeaders,
 			},
 		}),
 	);

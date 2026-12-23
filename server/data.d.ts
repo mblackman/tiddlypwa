@@ -11,6 +11,7 @@ export type Wiki = {
 	key_envelope?: string | null;
 	key_envelope_version?: number;
 	require_device_auth?: number;
+	vault_admin_key?: string | null;
 };
 
 export type UpdateKeyEnvelopeResult =
@@ -84,13 +85,32 @@ export type ScheduledNotificationRow = {
 export type WikiDeviceRow = {
 	token: string;
 	device_id: string;
-	device_secret_hash: string;
+	public_key: string;
 	enc_meta_iv?: Uint8Array | null;
 	enc_meta_ct?: Uint8Array | null;
 	push_endpoint?: string | null;
 	created_at: number;
 	last_seen_at: number;
 	revoked_at?: number | null;
+	wipe_requested: number;
+};
+
+export type PairingSessionRow = {
+	session_id: string;
+	token: string;
+	short_code: string;
+	flow_type: 'trusted_init' | 'new_device_init';
+	eph_pub_a?: string | null;
+	eph_pub_b?: string | null;
+	device_id_b?: string | null;
+	device_pub_b?: string | null;
+	device_hint?: string | null;
+	enc_payload?: string | null;
+	has_dek_payload: number;
+	status: 'pending' | 'claimed' | 'approved';
+	attempts: number;
+	created_at: number;
+	expires_at: number;
 };
 
 export type SharedTiddlerRow = {
@@ -136,6 +156,7 @@ export interface Datastore {
 	bindWikiAuthcodeIfUnset(token: string, authcode: string): boolean;
 	bindWikiSaltIfUnset(token: string, salt: string): boolean;
 	bindWikiWatcherPubKeyIfUnset(token: string, pubkey: string): boolean;
+	bindWikiVaultAdminKeyIfUnset(token: string, vaultAdminKey: string): boolean;
 	updateWikiKeyEnvelope(
 		token: string,
 		envelopeJson: string,
@@ -187,7 +208,10 @@ export interface Datastore {
 	listDueScheduledNotifications(nowMs: number): Array<ScheduledNotificationRow>;
 	listScheduledNotifications(token: string): Array<ScheduledNotificationRow>;
 	upsertWikiDevice(
-		device: Omit<WikiDeviceRow, 'revoked_at'> & { revoked_at?: number | null },
+		device: Omit<WikiDeviceRow, 'revoked_at' | 'wipe_requested'> & {
+			revoked_at?: number | null;
+			wipe_requested?: number;
+		},
 		maxDevicesPerWiki?: number,
 	): { ok: boolean; reason?: 'limit' | 'revoked' };
 	getWikiDevice(token: string, deviceId: string): WikiDeviceRow | undefined;
@@ -199,7 +223,34 @@ export interface Datastore {
 		encMetaCt: Uint8Array | null,
 	): boolean;
 	touchWikiDeviceLastSeen(token: string, deviceId: string, nowMs: number, minIntervalMs?: number): boolean;
-	revokeWikiDevice(token: string, deviceId: string, nowMs: number): { revoked: boolean; pushEndpoint?: string | null };
+	revokeWikiDevice(
+		token: string,
+		deviceId: string,
+		nowMs: number,
+		wipeRequested?: boolean,
+	): { revoked: boolean; pushEndpoint?: string | null };
+	createPairingSession(
+		session: Omit<PairingSessionRow, 'attempts' | 'has_dek_payload'> & { has_dek_payload?: number },
+		maxActivePerWiki?: number,
+	): { ok: boolean; reason?: 'limit' | 'duplicate' };
+	getPairingSession(sessionId: string): PairingSessionRow | undefined;
+	getPairingSessionByCode(token: string, shortCode: string): PairingSessionRow | undefined;
+	claimPairingSession(
+		sessionId: string,
+		patch: { eph_pub_b: string; device_id_b: string; device_pub_b: string; device_hint?: string | null },
+	): boolean;
+	incrementPairingAttempts(sessionId: string): number;
+	approvePairingSession(
+		sessionId: string,
+		patch: {
+			eph_pub_a?: string | null;
+			enc_payload: string;
+			has_dek_payload: number;
+			expires_at: number;
+		},
+	): boolean;
+	consumePairingSession(sessionId: string, deviceIdB: string, nowMs?: number): PairingSessionRow | undefined;
+	deleteExpiredPairingSessions(nowMs?: number): number;
 	createShare(
 		share: Omit<SharedTiddlerRow, 'views_used' | 'revoked_at' | 'size_bytes'> & { size_bytes?: number },
 		maxActivePerWiki?: number,

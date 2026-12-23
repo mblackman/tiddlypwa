@@ -3,6 +3,13 @@ import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { SseBroker } from './sse.ts';
+import {
+	buildTestDeviceHeaders,
+	createTestDeviceIdentity,
+	postSignedRpc,
+	registerTestDevice,
+	type TestDeviceIdentity,
+} from './test_device_helper.ts';
 
 const TEST_ADMIN_SALT = 'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o';
 const TEST_ADMIN_HASH = 'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ';
@@ -49,9 +56,6 @@ async function apiPost(
 	);
 }
 
-const TEST_DEV_ID = 'dev_sse_test_01';
-const TEST_DEV_SECRET = 'secret-sse-test-0001';
-
 async function createWiki(app: TiddlyPWASyncApp, basepath = ''): Promise<string> {
 	const resp = await apiPost(app, { op: 'create', atoken: 'test' }, undefined, basepath);
 	assertEquals(resp.status, 201);
@@ -59,30 +63,38 @@ async function createWiki(app: TiddlyPWASyncApp, basepath = ''): Promise<string>
 	return json.token;
 }
 
+interface RegisteredTestDev {
+	identity: TestDeviceIdentity;
+	sseHeaders: (basepath?: string) => Promise<Record<string, string>>;
+	post: (
+		data: Record<string, unknown>,
+		extraHeaders?: Record<string, string>,
+		opts?: { includeStepUp?: boolean; basepath?: string },
+	) => Promise<Response>;
+}
+
 async function registerDevice(
 	app: TiddlyPWASyncApp,
 	token: string,
 	authcode: string,
 	basepath = '',
-	deviceId = TEST_DEV_ID,
-	deviceSecret = TEST_DEV_SECRET,
-): Promise<Record<string, string>> {
-	const resp = await apiPost(
-		app,
-		{
-			op: 'device_register',
-			token,
-			authcode,
-			deviceId,
-			deviceSecret,
-		},
-		undefined,
-		basepath,
-	);
-	assertEquals(resp.status, 200);
+): Promise<RegisteredTestDev> {
+	const identity = await createTestDeviceIdentity();
+	await registerTestDevice(app, token, authcode, identity, { url: `http://example.com${basepath}/tid.dly` });
 	return {
-		'x-tiddlypwa-device-id': deviceId,
-		'x-tiddlypwa-device-secret': deviceSecret,
+		identity,
+		sseHeaders: async (bp = basepath) =>
+			(await buildTestDeviceHeaders(identity, {
+				method: 'GET',
+				pathname: `${bp}/api/events`,
+				op: 'sse',
+			})).headers,
+		post: (data, extraHeaders, opts) =>
+			postSignedRpc(app, identity, data, {
+				url: `http://example.com${opts?.basepath ?? basepath}/tid.dly`,
+				extraHeaders,
+				includeStepUp: opts?.includeStepUp,
+			}),
 	};
 }
 
@@ -240,35 +252,31 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 	await unboundUnreg.body!.cancel();
 
 	// Bind authcode and register device via device_register
-	const devHeaders = await registerDevice(app, token, 'secret-auth');
+	const dev = await registerDevice(app, token, 'secret-auth');
 
 	// Registered device + valid token + authcode -> 200
 	const boundOkResp = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'secret-auth', ...devHeaders },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'secret-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(boundOkResp.status, 200);
 	await boundOkResp.body!.cancel();
 
 	// Bind check: halftoken with authcode & device -> 200
-	const bindResp = await apiPost(
-		app,
-		{
-			op: 'sync_pull',
-			token,
-			authcode: 'secret-auth',
-			sinceSeq: 0,
-		},
-		devHeaders,
-	);
+	const bindResp = await dev.post({
+		op: 'sync_pull',
+		token,
+		authcode: 'secret-auth',
+		sinceSeq: 0,
+	});
 	assertEquals(bindResp.status, 200);
 	await bindResp.text();
 
 	// Token without authcode after binding -> 401 EAUTH
 	const missingAuthcode = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, ...devHeaders },
+			headers: { 'x-tiddlypwa-token': token, ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(missingAuthcode.status, 401);
@@ -280,7 +288,7 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 			headers: {
 				'x-tiddlypwa-token': token,
 				'x-tiddlypwa-authcode': 'wrong-auth',
-				...devHeaders,
+				...(await dev.sseHeaders()),
 			},
 		}),
 	);
@@ -293,7 +301,7 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 			headers: {
 				'x-tiddlypwa-token': token,
 				'x-tiddlypwa-authcode': 'secret-auth',
-				...devHeaders,
+				...(await dev.sseHeaders()),
 			},
 		}),
 	);
@@ -306,7 +314,7 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 			headers: {
 				'x-tiddlypwa-halftoken': halftoken,
 				'x-tiddlypwa-authcode': 'secret-auth',
-				...devHeaders,
+				...(await dev.sseHeaders()),
 			},
 		}),
 	);
@@ -343,7 +351,7 @@ Deno.test('GET /api/events: auth enforcement and query-string credential rejecti
 Deno.test('GET /api/events: reverse-proxy headers, CORS_ORIGIN, OPTIONS preflight, and BASE_PATH', async () => {
 	const app = createApp('/wiki', { corsOrigin: 'https://notes.example.com' });
 	const token = await createWiki(app, '/wiki');
-	const devHeaders = await registerDevice(app, token, 'proxy-auth', '/wiki');
+	const dev = await registerDevice(app, token, 'proxy-auth', '/wiki');
 
 	// OPTIONS preflight
 	const preflight = await app.handle(
@@ -363,7 +371,7 @@ Deno.test('GET /api/events: reverse-proxy headers, CORS_ORIGIN, OPTIONS prefligh
 	// GET with BASE_PATH
 	const resp = await app.handle(
 		new Request('http://example.com/wiki/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'proxy-auth', ...devHeaders },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'proxy-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(resp.status, 200);
@@ -381,7 +389,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	const app = createApp('');
 	const token = await createWiki(app);
 	const authcode = 'zk-auth-secret-999';
-	const devHeaders = await registerDevice(app, token, authcode);
+	const dev = await registerDevice(app, token, authcode);
 
 	const sseResp = await app.handle(
 		new Request('http://example.com/api/events', {
@@ -389,7 +397,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 				'x-tiddlypwa-token': token,
 				'x-tiddlypwa-authcode': authcode,
 				'x-client-id': 'listener-tab',
-				...devHeaders,
+				...(await dev.sseHeaders()),
 			},
 		}),
 	);
@@ -406,8 +414,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	// Committed sync write with X-Client-Id header
 	const thash = 'T3dP';
 	const ct = 'c2VjcmV0LXBsYWludGV4dA==';
-	const syncWriteResp = await apiPost(
-		app,
+	const syncWriteResp = await dev.post(
 		{
 			op: 'sync_push',
 			token,
@@ -415,7 +422,7 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 			browserToken: 'bt-ignored-when-header-present',
 			changes: [{ thash, ct, baseSeq: null }],
 		},
-		{ 'x-client-id': 'tab-alpha', ...devHeaders },
+		{ 'x-client-id': 'tab-alpha' },
 	);
 	assertEquals(syncWriteResp.status, 200);
 	await syncWriteResp.text();
@@ -434,41 +441,32 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 	assertEquals(syncEvt1.data, { rev: 1, origin: 'tab-alpha' });
 
 	// Read-only sync (no changes) must NOT emit an SSE event
-	const readOnlyResp = await apiPost(
-		app,
-		{
-			op: 'sync_pull',
-			token,
-			authcode,
-			sinceSeq: 0,
-		},
-		devHeaders,
-	);
+	const readOnlyResp = await dev.post({
+		op: 'sync_pull',
+		token,
+		authcode,
+		sinceSeq: 0,
+	});
 	assertEquals(readOnlyResp.status, 200);
 	await readOnlyResp.text();
 	assertEquals(app.sseBroker.getRevision(token), 1);
 
 	// Sync write without X-Client-Id falls back to browserToken
-	const syncWriteResp2 = await apiPost(
-		app,
-		{
-			op: 'sync_push',
-			token,
-			authcode,
-			browserToken: 'bt-fallback',
-			changes: [{ thash: 'VXdV', ct: 'MTExMQ==', baseSeq: null }],
-		},
-		devHeaders,
-	);
+	const syncWriteResp2 = await dev.post({
+		op: 'sync_push',
+		token,
+		authcode,
+		browserToken: 'bt-fallback',
+		changes: [{ thash: 'VXdV', ct: 'MTExMQ==', baseSeq: null }],
+	});
 	assertEquals(syncWriteResp2.status, 200);
 	await syncWriteResp2.text();
 
 	const syncEvt2 = parseSseEvent((await reader.nextFrame())!);
 	assertEquals(syncEvt2, { event: 'sync', data: { rev: 2, origin: 'bt-fallback' } });
 
-	// update_key_envelope triggers SSE notify with X-Client-Id
-	const envResp = await apiPost(
-		app,
+	// update_key_envelope triggers SSE notify with X-Client-Id (server-enforced step-up)
+	const envResp = await dev.post(
 		{
 			op: 'update_key_envelope',
 			token,
@@ -476,7 +474,8 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 			keyEnvelope: makeValidEnvelopeV2(),
 			expectedVersion: 0,
 		},
-		{ 'x-client-id': 'key-rotator', ...devHeaders },
+		{ 'x-client-id': 'key-rotator' },
+		{ includeStepUp: true },
 	);
 	assertEquals(envResp.status, 200);
 	await envResp.text();
@@ -491,11 +490,11 @@ Deno.test('GET /api/events: zero-knowledge frames, X-Client-Id origin echo, and 
 Deno.test('GET /api/events: heartbeat keepalive and zero leaked timers on disconnect', async () => {
 	const app = createApp('', { sseHeartbeatMs: 30 });
 	const token = await createWiki(app);
-	const devHeaders = await registerDevice(app, token, 'hb-auth');
+	const dev = await registerDevice(app, token, 'hb-auth');
 
 	const resp = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'hb-auth', ...devHeaders },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'hb-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(resp.status, 200);
@@ -519,34 +518,34 @@ Deno.test('GET /api/events: per-wiki and global caps enforce HTTP 429 ERATELIMIT
 	const app = createApp('', { maxSsePerWiki: 2, maxSseTotal: 3 });
 	const wiki1 = await createWiki(app);
 	const wiki2 = await createWiki(app);
-	const devH1 = await registerDevice(app, wiki1, 'cap-auth-1');
-	const devH2 = await registerDevice(app, wiki2, 'cap-auth-2');
+	const dev1 = await registerDevice(app, wiki1, 'cap-auth-1');
+	const dev2 = await registerDevice(app, wiki2, 'cap-auth-2');
 
-	const openStream = (tok: string, auth: string, h: Record<string, string>) =>
+	const openStream = async (tok: string, auth: string, dev: RegisteredTestDev) =>
 		app.handle(
 			new Request('http://example.com/api/events', {
-				headers: { 'x-tiddlypwa-token': tok, 'x-tiddlypwa-authcode': auth, ...h },
+				headers: { 'x-tiddlypwa-token': tok, 'x-tiddlypwa-authcode': auth, ...(await dev.sseHeaders()) },
 			}),
 		);
 
-	const s1 = await openStream(wiki1, 'cap-auth-1', devH1);
-	const s2 = await openStream(wiki1, 'cap-auth-1', devH1);
+	const s1 = await openStream(wiki1, 'cap-auth-1', dev1);
+	const s2 = await openStream(wiki1, 'cap-auth-1', dev1);
 	assertEquals(s1.status, 200);
 	assertEquals(s2.status, 200);
 
 	// 3rd connection on wiki1 exceeds maxSsePerWiki (2)
-	const perWikiRejected = await openStream(wiki1, 'cap-auth-1', devH1);
+	const perWikiRejected = await openStream(wiki1, 'cap-auth-1', dev1);
 	assertEquals(perWikiRejected.status, 429);
 	assertEquals(perWikiRejected.headers.get('retry-after'), '5');
 	assertEquals(await perWikiRejected.json(), { error: 'ERATELIMIT' });
 
 	// 1st connection on wiki2 succeeds (total = 3)
-	const s3 = await openStream(wiki2, 'cap-auth-2', devH2);
+	const s3 = await openStream(wiki2, 'cap-auth-2', dev2);
 	assertEquals(s3.status, 200);
 	assertEquals(app.sseBroker.totalConnections, 3);
 
 	// 2nd connection on wiki2 exceeds maxSseTotal (3)
-	const totalRejected = await openStream(wiki2, 'cap-auth-2', devH2);
+	const totalRejected = await openStream(wiki2, 'cap-auth-2', dev2);
 	assertEquals(totalRejected.status, 429);
 	assertEquals(totalRejected.headers.get('retry-after'), '5');
 	assertEquals(await totalRejected.json(), { error: 'ERATELIMIT' });
@@ -555,7 +554,7 @@ Deno.test('GET /api/events: per-wiki and global caps enforce HTTP 429 ERATELIMIT
 	await s1.body!.cancel();
 	assertEquals(app.sseBroker.totalConnections, 2);
 
-	const s4 = await openStream(wiki2, 'cap-auth-2', devH2);
+	const s4 = await openStream(wiki2, 'cap-auth-2', dev2);
 	assertEquals(s4.status, 200);
 	assertEquals(app.sseBroker.totalConnections, 3);
 
@@ -570,17 +569,17 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 	const app = createApp();
 	const wiki1 = await createWiki(app);
 	const wiki2 = await createWiki(app);
-	const devH1 = await registerDevice(app, wiki1, 'a1');
-	const devH2 = await registerDevice(app, wiki2, 'a2');
+	const dev1 = await registerDevice(app, wiki1, 'a1');
+	const dev2 = await registerDevice(app, wiki2, 'a2');
 
 	const resp1 = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': wiki1, 'x-tiddlypwa-authcode': 'a1', ...devH1 },
+			headers: { 'x-tiddlypwa-token': wiki1, 'x-tiddlypwa-authcode': 'a1', ...(await dev1.sseHeaders()) },
 		}),
 	);
 	const resp2 = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': wiki2, 'x-tiddlypwa-authcode': 'a2', ...devH2 },
+			headers: { 'x-tiddlypwa-token': wiki2, 'x-tiddlypwa-authcode': 'a2', ...(await dev2.sseHeaders()) },
 		}),
 	);
 	const r1 = new SseFrameReader(resp1.body!);
@@ -589,28 +588,26 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 	assertEquals(parseSseEvent((await r2.nextFrame())!).event, 'connected');
 
 	// Write to wiki1
-	const w1 = await apiPost(
-		app,
+	const w1 = await dev1.post(
 		{
 			op: 'sync_push',
 			token: wiki1,
 			authcode: 'a1',
 			changes: [{ thash: 'T3dP', ct: 'MTExMQ==', baseSeq: null }],
 		},
-		{ 'x-client-id': 'origin-w1', ...devH1 },
+		{ 'x-client-id': 'origin-w1' },
 	);
 	await w1.text();
 
 	// Write to wiki2
-	const w2 = await apiPost(
-		app,
+	const w2 = await dev2.post(
 		{
 			op: 'sync_push',
 			token: wiki2,
 			authcode: 'a2',
 			changes: [{ thash: 'T3dP', ct: 'MjIyMg==', baseSeq: null }],
 		},
-		{ 'x-client-id': 'origin-w2', ...devH2 },
+		{ 'x-client-id': 'origin-w2' },
 	);
 	await w2.text();
 
@@ -625,13 +622,13 @@ Deno.test('GET /api/events: multi-wiki isolation', async () => {
 Deno.test('GET /api/events: req.signal abort and app.shutdown() immediate teardown', async () => {
 	const app = createApp('', { sseHeartbeatMs: 5000 });
 	const token = await createWiki(app);
-	const devH = await registerDevice(app, token, 'shut-auth');
+	const dev = await registerDevice(app, token, 'shut-auth');
 
 	// 1. Client disconnect via AbortController
 	const ac = new AbortController();
 	const respAbort = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...devH },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...(await dev.sseHeaders()) },
 			signal: ac.signal,
 		}),
 	);
@@ -649,12 +646,12 @@ Deno.test('GET /api/events: req.signal abort and app.shutdown() immediate teardo
 	// 2. Server graceful shutdown tears down all active SSE streams immediately
 	const resp1 = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...devH },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	const resp2 = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...devH },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(app.sseBroker.totalConnections, 2);
@@ -673,7 +670,7 @@ Deno.test('GET /api/events: req.signal abort and app.shutdown() immediate teardo
 	// After shutdown, new SSE connections get 503
 	const afterShutdown = await app.handle(
 		new Request('http://example.com/api/events', {
-			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...devH },
+			headers: { 'x-tiddlypwa-token': token, 'x-tiddlypwa-authcode': 'shut-auth', ...(await dev.sseHeaders()) },
 		}),
 	);
 	assertEquals(afterShutdown.status, 503);

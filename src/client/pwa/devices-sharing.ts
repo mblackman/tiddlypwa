@@ -3,6 +3,12 @@
  * and Zero-Knowledge Encrypted Share Links (`src/client/pwa/devices-sharing.ts`).
  */
 
+import {
+	buildDeviceProofHeader,
+	buildVaultAdminProofHeader,
+	deriveVaultAdminKeyB64,
+	generateDeviceKeyPair,
+} from '../crypto/device-proof.ts';
 import { b64dec, b64enc, b64encSync } from '../shared/encoding.ts';
 import {
 	type DeviceIdentity,
@@ -54,59 +60,72 @@ export function detectDefaultDevicePlatform(): string {
 	return `${browser} on ${os}`;
 }
 
-export function ensureLocalDeviceIdentity(host: PwaStorageHost): DeviceIdentity {
+export function updateServerClockOffset(host: PwaStorageHost, resp: Response): void {
+	const raw = resp.headers?.get?.('x-server-time');
+	if (!raw) return;
+	const serverMs = Number(raw);
+	if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+		host._serverClockOffsetMs = serverMs - Date.now();
+	}
+}
+
+export async function ensureLocalDeviceIdentity(host: PwaStorageHost): Promise<DeviceIdentity> {
 	if (host._localDeviceIdentity) return host._localDeviceIdentity;
-	const key = deviceStorageKey(host);
-	const legacyKey = `tiddlypwa-device:${location.pathname}`;
 	let stored: DeviceIdentity | null = null;
-	let migratedFromLegacy = false;
 	try {
-		let raw = localStorage.getItem(key);
-		if (!raw && legacyKey !== key) {
-			raw = localStorage.getItem(legacyKey);
-			if (raw) migratedFromLegacy = true;
-		}
-		if (raw) {
-			const parsed = JSON.parse(raw) as Partial<DeviceIdentity>;
-			if (
-				parsed && typeof parsed.deviceId === 'string' && parsed.deviceId.length >= 16 &&
-				typeof parsed.deviceSecret === 'string' && parsed.deviceSecret.length >= 32
-			) {
-				stored = {
-					deviceId: parsed.deviceId,
-					deviceSecret: parsed.deviceSecret,
-					deviceName: parsed.deviceName || parsed.name || parsed.platform || 'Web Browser',
-					platform: parsed.platform || detectDefaultDevicePlatform(),
-				};
-				if (migratedFromLegacy) {
-					try {
-						localStorage.setItem(key, JSON.stringify(stored));
-					} catch (_e) {
-						// ignore storage quota errors
-					}
-				}
-			}
+		const rec = await host.store?.getDevice?.();
+		if (
+			rec &&
+			typeof rec.deviceId === 'string' && rec.deviceId.length >= 16 &&
+			typeof rec.publicKeySpkiB64 === 'string' && rec.publicKeySpkiB64.length >= 64 &&
+			rec.keyPair?.privateKey && rec.keyPair?.publicKey
+		) {
+			stored = {
+				deviceId: rec.deviceId,
+				keyPair: rec.keyPair,
+				publicKeySpkiB64: rec.publicKeySpkiB64,
+				deviceName: rec.deviceName || rec.platform || 'Web Browser',
+				platform: rec.platform || detectDefaultDevicePlatform(),
+				createdAt: rec.createdAt || Date.now(),
+			};
 		}
 	} catch (_e) {
 		stored = null;
 	}
 	if (!stored) {
 		const idBytes = new Uint8Array(16);
-		const secBytes = new Uint8Array(32);
 		crypto.getRandomValues(idBytes);
-		crypto.getRandomValues(secBytes);
 		const toB64Url = (u8: Uint8Array) => b64encSync(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 		const platform = detectDefaultDevicePlatform();
+		const { keyPair, publicKeySpkiB64 } = await generateDeviceKeyPair();
 		stored = {
 			deviceId: toB64Url(idBytes),
-			deviceSecret: toB64Url(secBytes),
+			keyPair,
+			publicKeySpkiB64,
 			deviceName: platform,
 			platform,
+			createdAt: Date.now(),
 		};
 		try {
-			localStorage.setItem(key, JSON.stringify(stored));
+			await host.store?.putDevice?.({
+				deviceId: stored.deviceId,
+				keyPair: stored.keyPair,
+				publicKeySpkiB64: stored.publicKeySpkiB64,
+				deviceName: stored.deviceName || platform,
+				platform: stored.platform,
+				createdAt: typeof stored.createdAt === 'number' ? stored.createdAt : Date.now(),
+			});
+		} catch (e) {
+			console.warn('Could not persist ECDSA device identity to IDB (using in-memory identity):', e);
+		}
+		// Clean up legacy plaintext localStorage device secrets on cutover
+		try {
+			const scopePath = host.getScopePath?.() || location.pathname;
+			for (const p of new Set([scopePath, location.pathname])) {
+				globalThis.localStorage?.removeItem(`tiddlypwa-device:${p}`);
+			}
 		} catch (_e) {
-			// ignore storage quota errors
+			// ignore storage errors
 		}
 	}
 	host._localDeviceIdentity = stored;
@@ -117,12 +136,34 @@ export function ensureLocalDeviceIdentity(host: PwaStorageHost): DeviceIdentity 
 	return stored;
 }
 
-export function getDeviceAuthHeaders(host: PwaStorageHost): Record<string, string> {
-	const id = ensureLocalDeviceIdentity(host);
-	return {
+export async function buildSignedDeviceHeaders(
+	host: PwaStorageHost,
+	opts: {
+		method: string;
+		url: string;
+		op: string;
+		bodyStr?: string;
+		stepUpDek?: Uint8Array<ArrayBuffer> | null;
+	},
+): Promise<Record<string, string>> {
+	const id = host._localDeviceIdentity || (await ensureLocalDeviceIdentity(host));
+	const pathname = new URL(opts.url, typeof location !== 'undefined' ? location.href : 'https://localhost').pathname;
+	const { header, claims } = await buildDeviceProofHeader(id, {
+		method: opts.method,
+		pathname,
+		op: opts.op,
+		bodyStr: opts.bodyStr,
+		clockOffsetMs: host._serverClockOffsetMs || 0,
+	});
+	const headers: Record<string, string> = {
 		'X-TiddlyPWA-Device-Id': id.deviceId,
-		'X-TiddlyPWA-Device-Secret': id.deviceSecret,
+		'X-TiddlyPWA-Device-Proof': header,
 	};
+	if (opts.stepUpDek) {
+		const adminKeyB64 = await deriveVaultAdminKeyB64(opts.stepUpDek);
+		headers['X-TiddlyPWA-Vault-Admin-Proof'] = await buildVaultAdminProofHeader(adminKeyB64, claims);
+	}
+	return headers;
 }
 
 export async function encryptDeviceMeta(
@@ -187,14 +228,89 @@ export function handleUpgradeRequired(host: PwaStorageHost): void {
 	host.updateSyncUiStatus?.({ state: 'error', error: KNOWN_ERRORS.EUPGRADEREQUIRED });
 }
 
-export function handleDeviceRevoked(host: PwaStorageHost): void {
+export async function handleDeviceRevoked(
+	host: PwaStorageHost,
+	opts: { wipeRequested?: boolean } = {},
+): Promise<void> {
+	const wipeRequested = Boolean(opts.wipeRequested);
 	host.deviceRevoked = true;
 	host.stopRealtimeMonitor('disabled');
+	try {
+		await host.clearSessionRecord?.();
+	} catch (_e) {
+		// ignore session clear errors
+	}
+	try {
+		const pushDb = await host.openPushDb?.();
+		if (pushDb) {
+			try {
+				await new Promise<void>((resolve) => {
+					const tx = pushDb.transaction('state', 'readwrite');
+					tx.objectStore('state').delete('pushKey');
+					tx.oncomplete = () => resolve();
+					tx.onerror = () => resolve();
+				});
+			} finally {
+				pushDb.close();
+			}
+		}
+	} catch (_e) {
+		// ignore push DB clear errors
+	}
+	try {
+		if (typeof navigator !== 'undefined' && navigator.serviceWorker?.getRegistration) {
+			const reg = await navigator.serviceWorker.getRegistration();
+			const sub = await reg?.pushManager?.getSubscription?.();
+			if (sub) await sub.unsubscribe().catch(() => {});
+		}
+	} catch (_e) {
+		// ignore PushManager unsubscribe errors
+	}
+	if (wipeRequested) {
+		const scopePath = host.getScopePath?.() || location.pathname;
+		try {
+			if (host.db) {
+				const stores = ['tiddlers', 'blobs'].filter((s) => host.db!.objectStoreNames.contains(s));
+				if (stores.length > 0) {
+					await new Promise<void>((resolve) => {
+						const tx = host.db!.transaction(stores, 'readwrite');
+						for (const s of stores) tx.objectStore(s).clear();
+						tx.oncomplete = () => resolve();
+						tx.onerror = () => resolve();
+					});
+				}
+			}
+		} catch (_e) {
+			// ignore local cache wipe error
+		}
+		await Promise.all([
+			host.deleteDatabaseSafe?.(`tiddlypwa-plugins:${scopePath}`),
+			host.deleteDatabaseSafe?.(`tiddlypwa-capture:${scopePath}`),
+		]).catch(() => {});
+	}
+	if (host.basebits instanceof Uint8Array) {
+		host.basebits.fill(0);
+	}
+	host.basebits = undefined;
+	host.enckeys = undefined;
+	host.mackey = undefined;
+	host.pushKey = null;
+	host.deviceMetaKey = null;
+	host.shareMetaKey = null;
+	host.watcherSignKey = null;
+	host.watcherPubKeyB64 = null;
+	host.biometricSession = null;
+	host.broadcastTabEvent?.({ type: 'session-updated', remembered: false, biometric: false });
+	host.broadcastTabEvent?.({ type: 'vault-locked', reason: 'revoked' });
 	if (host.wiki) {
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
+		host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',
-			text:
-				'This device has been revoked (EDEVICEREVOKED). Sync and realtime updates are stopped. Clear site data or re-pair to enroll a new device.',
+			text: wipeRequested
+				? 'This device has been revoked and its local cached notes were wiped (EDEVICEREVOKED). Re-pair to enroll a new device.'
+				: 'This device has been revoked (EDEVICEREVOKED). Session cleared and sync stopped. Local encrypted notes were preserved.',
 		});
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWASyncError',
@@ -216,17 +332,19 @@ export async function ensureDeviceRegistered(
 	const inFlight = host._deviceRegisterPromises.get(serverKey);
 	if (inFlight) return await inFlight;
 	const promise = (async () => {
-		const id = ensureLocalDeviceIdentity(host);
+		const id = await ensureLocalDeviceIdentity(host);
 		const { encMetaIv, encMetaCt } = await encryptDeviceMeta(
 			host,
 			id.deviceName || id.platform || 'Web Browser',
 			id.platform || detectDefaultDevicePlatform(),
 		);
 		const pairingTicket = host._pendingPairingTicket || undefined;
+		const vaultAdminKey = host.basebits ? await deriveVaultAdminKeyB64(host.basebits) : undefined;
 		await rpcToServer(host, server, {
 			op: 'device_register',
 			deviceId: id.deviceId,
-			deviceSecret: id.deviceSecret,
+			publicKey: id.publicKeySpkiB64,
+			...(vaultAdminKey ? { vaultAdminKey } : {}),
 			...(pairingTicket ? { pairingTicket } : {}),
 			...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
 		});
@@ -247,15 +365,36 @@ export async function rpcToServer(
 	host: PwaStorageHost,
 	server: PrimarySyncServerRecord,
 	payload: Record<string, unknown>,
-	retriedDeviceAuth = false,
+	optsOrRetried:
+		| boolean
+		| { retriedDeviceAuth?: boolean; retriedTimeSync?: boolean; stepUpDek?: Uint8Array<ArrayBuffer> | null } = {},
 ): Promise<Record<string, unknown>> {
+	const opts = typeof optsOrRetried === 'boolean' ? { retriedDeviceAuth: optsOrRetried } : (optsOrRetried || {});
 	if (!server || !host.mackey) {
 		throw new Error('Sync server or encryption keys not ready');
 	}
-	if (payload?.op !== 'device_register') {
+	const op = String(payload?.op || '');
+	if (op !== 'device_register') {
 		await ensureDeviceRegistered(host, server);
 	}
 	const authcode = await b64enc(await host.titlehash(server.token));
+	const bodyObj: Record<string, unknown> = {
+		tiddlypwa: 1,
+		token: server.token,
+		authcode,
+		...payload,
+	};
+	if (opts.stepUpDek && bodyObj.vaultAdminKey === undefined) {
+		bodyObj.vaultAdminKey = await deriveVaultAdminKeyB64(opts.stepUpDek);
+	}
+	const bodyStr = JSON.stringify(bodyObj);
+	const signedHeaders = await buildSignedDeviceHeaders(host, {
+		method: 'POST',
+		url: server.url,
+		op,
+		bodyStr,
+		stepUpDek: opts.stepUpDek,
+	});
 	let resp: Response;
 	try {
 		resp = await fetch(server.url, {
@@ -263,18 +402,14 @@ export async function rpcToServer(
 			headers: {
 				'Content-Type': 'application/json',
 				...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-				...getDeviceAuthHeaders(host),
+				...signedHeaders,
 			},
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				token: server.token,
-				authcode,
-				...payload,
-			}),
+			body: bodyStr,
 		});
 	} catch (e) {
 		throw new FetchError(e);
 	}
+	updateServerClockOffset(host, resp);
 	const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
 	if (!resp.ok) {
 		const errCode = typeof json?.error === 'string'
@@ -282,16 +417,17 @@ export async function rpcToServer(
 			: (resp.status === 426 ? 'EUPGRADEREQUIRED' : `HTTP_${resp.status}`);
 		if (resp.status === 426 || errCode === 'EUPGRADEREQUIRED') {
 			handleUpgradeRequired(host);
-		} else if (errCode === 'EDEVICEREVOKED') {
+		} else if (errCode === 'ETIMESYNC' && !opts.retriedTimeSync) {
+			return await rpcToServer(host, server, payload, { ...opts, retriedTimeSync: true });
+		} else if (errCode === 'EDEVICEUNREGISTERED') {
 			const serverKey = host.getServerSyncKey(server);
-			if (
-				payload?.op !== 'device_register' && !retriedDeviceAuth && host._registeredDeviceServers?.has(serverKey)
-			) {
-				host._registeredDeviceServers.delete(serverKey);
+			if (op !== 'device_register' && !opts.retriedDeviceAuth) {
+				host._registeredDeviceServers?.delete(serverKey);
 				await ensureDeviceRegistered(host, server);
-				return await rpcToServer(host, server, payload, true);
+				return await rpcToServer(host, server, payload, { ...opts, retriedDeviceAuth: true });
 			}
-			handleDeviceRevoked(host);
+		} else if (errCode === 'EDEVICEREVOKED') {
+			await handleDeviceRevoked(host, { wipeRequested: Boolean(json?.wipeRequested) });
 		}
 		const err = new Error(KNOWN_ERRORS[errCode] || errCode) as Error & {
 			code?: string;
@@ -310,13 +446,18 @@ export async function ensureInitialKeyEnvelopeUploaded(
 	host: PwaStorageHost,
 	server: PrimarySyncServerRecord,
 ): Promise<void> {
-	if (!server || !host.keyEnvelope || host.keyEnvelopeVersion || !host.mackey) return;
+	if (!server || !host.keyEnvelope || host.keyEnvelopeVersion || !host.mackey || !host.basebits) return;
 	try {
-		const res = await rpcToServer(host, server, {
-			op: 'update_key_envelope',
-			keyEnvelope: host.keyEnvelope,
-			expectedVersion: 0,
-		});
+		const res = await rpcToServer(
+			host,
+			server,
+			{
+				op: 'update_key_envelope',
+				keyEnvelope: host.keyEnvelope,
+				expectedVersion: 0,
+			},
+			{ stepUpDek: host.basebits },
+		);
 		if (typeof res?.keyEnvelopeVersion === 'number') {
 			host.keyEnvelopeVersion = res.keyEnvelopeVersion;
 			await host.saveMetadata();
@@ -345,11 +486,13 @@ export async function refreshDevicesList(host: PwaStorageHost): Promise<void> {
 	try {
 		await ensureDeviceRegistered(host, server);
 		const res = await rpcToServer(host, server, { op: 'device_list' });
-		const currentId = ensureLocalDeviceIdentity(host).deviceId;
+		const currentId = (await ensureLocalDeviceIdentity(host)).deviceId;
 		for (const oldTitle of host.wiki.getTiddlersWithTag('$:/temp/TiddlyPWADeviceItem')) {
 			host.wiki.deleteTiddler(oldTitle);
 		}
 		const devices = Array.isArray(res.devices) ? (res.devices as Array<Record<string, unknown>>) : [];
+		const nowMs = Date.now();
+		const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
 		for (const dev of devices) {
 			const devId = String(dev.deviceId || '');
 			const meta = await decryptDeviceMeta(
@@ -359,9 +502,9 @@ export async function refreshDevicesList(host: PwaStorageHost): Promise<void> {
 			);
 			const displayName = meta?.name || devId;
 			const platform = meta?.platform || '';
-			const lastSeen = typeof dev.lastSeenAt === 'number' && dev.lastSeenAt > 0
-				? new Date(dev.lastSeenAt).toISOString()
-				: '';
+			const lastSeenMs = typeof dev.lastSeenAt === 'number' && dev.lastSeenAt > 0 ? dev.lastSeenAt : 0;
+			const lastSeen = lastSeenMs > 0 ? new Date(lastSeenMs).toISOString() : '';
+			const isStale = Boolean(!dev.revokedAt && lastSeenMs > 0 && (nowMs - lastSeenMs) > staleThresholdMs);
 			host.wiki.addTiddler({
 				title: `$:/temp/TiddlyPWADeviceItem/${devId}`,
 				tags: '$:/temp/TiddlyPWADeviceItem',
@@ -370,7 +513,9 @@ export async function refreshDevicesList(host: PwaStorageHost): Promise<void> {
 				'device-platform': platform,
 				'device-online': dev.isOnline ? 'yes' : 'no',
 				'device-last-seen': lastSeen,
+				'device-stale': isStale ? 'yes' : 'no',
 				'device-revoked': dev.revokedAt ? 'yes' : 'no',
+				'device-wipe-requested': dev.wipeRequested ? 'yes' : 'no',
 				'device-is-current': devId === currentId ? 'yes' : 'no',
 				'device-has-push': dev.hasPush ? 'yes' : 'no',
 			});
@@ -405,7 +550,7 @@ export async function renameDevice(host: PwaStorageHost, targetDeviceId?: string
 		});
 		return;
 	}
-	const id = ensureLocalDeviceIdentity(host);
+	const id = await ensureLocalDeviceIdentity(host);
 	const targetId = targetDeviceId || id.deviceId;
 	const platform = id.platform || detectDefaultDevicePlatform();
 	const { encMetaIv, encMetaCt } = await encryptDeviceMeta(host, newName, platform);
@@ -420,7 +565,14 @@ export async function renameDevice(host: PwaStorageHost, targetDeviceId?: string
 		if (targetId === id.deviceId) {
 			id.deviceName = newName;
 			try {
-				localStorage.setItem(deviceStorageKey(), JSON.stringify(id));
+				await host.store?.putDevice?.({
+					deviceId: id.deviceId,
+					keyPair: id.keyPair,
+					publicKeySpkiB64: id.publicKeySpkiB64,
+					deviceName: id.deviceName,
+					platform: id.platform,
+					createdAt: typeof id.createdAt === 'number' ? id.createdAt : Date.now(),
+				});
 			} catch (_e) {
 				// ignore
 			}
@@ -438,23 +590,60 @@ export async function renameDevice(host: PwaStorageHost, targetDeviceId?: string
 	}
 }
 
-export async function revokeDevice(host: PwaStorageHost, targetDeviceId: string): Promise<void> {
+export async function revokeDevice(
+	host: PwaStorageHost,
+	targetDeviceId: string,
+	opts: { wipeRequested?: boolean } = {},
+): Promise<void> {
 	const server = await host.getPrimarySyncServer();
 	if (!server || !targetDeviceId) return;
-	try {
-		await rpcToServer(host, server, {
-			op: 'device_revoke',
-			targetDeviceId,
-		});
-		if (targetDeviceId === ensureLocalDeviceIdentity(host).deviceId) {
-			handleDeviceRevoked(host);
+	const wipeRequested = Boolean(opts.wipeRequested);
+	const doRevoke = async (stepUpDek?: Uint8Array<ArrayBuffer> | null) => {
+		await rpcToServer(
+			host,
+			server,
+			{
+				op: 'device_revoke',
+				targetDeviceId,
+				...(wipeRequested ? { wipeRequested: true } : {}),
+			},
+			stepUpDek ? { stepUpDek } : {},
+		);
+		const currentId = (await ensureLocalDeviceIdentity(host)).deviceId;
+		if (targetDeviceId === currentId) {
+			await handleDeviceRevoked(host, { wipeRequested });
 			return;
 		}
 		await refreshDevicesList(host);
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',
-			text: `Revoked device ${targetDeviceId}. Active SSE stream closed and future syncs blocked.`,
+			text: wipeRequested
+				? `Revoked device ${targetDeviceId} with Remote Wipe requested. Cached notes will be wiped when it next opens online.`
+				: `Revoked device ${targetDeviceId}. Active SSE stream closed and future syncs blocked.`,
 		});
+	};
+	try {
+		if (wipeRequested) {
+			if (!host.withStepUpBasebits) {
+				host.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: 'Step-up verification is required for Revoke & Remote Wipe.',
+				});
+				return;
+			}
+			const ran = await host.withStepUpBasebits(
+				'revoke and remotely wipe this device',
+				async (dek) => await doRevoke(dek),
+			);
+			if (ran === null) {
+				host.wiki.addTiddler({
+					title: '$:/status/TiddlyPWADevicesNotice',
+					text: 'Revoke & Remote Wipe cancelled.',
+				});
+			}
+			return;
+		}
+		await doRevoke();
 	} catch (e) {
 		const err = e as { message?: string } | null;
 		host.wiki.addTiddler({

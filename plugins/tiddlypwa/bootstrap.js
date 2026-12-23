@@ -831,6 +831,8 @@ Formatted with `deno fmt`.
 		trustDeviceInput = null;
 		trustDeviceLbl = null;
 		iosInstallNoticeShown = false;
+		pairExistingCallback = null;
+		pairExistingBtn = null;
 		submit = dm('button', { class: 'tiddlypwa-btn-primary', attributes: { type: 'submit' }, text: 'Log in' });
 		feedback = dm('div', {});
 
@@ -1427,6 +1429,15 @@ Formatted with `deno fmt`.
 		}
 
 		/**
+		 * Enables the "Pair with an existing device" button on fresh/unpaired devices (Flow B).
+		 * @param {() => void} onClick - Callback triggered when user clicks to start Flow B pairing.
+		 * @returns {void}
+		 */
+		enablePairWithExistingDevice(onClick) {
+			this.pairExistingCallback = onClick;
+		}
+
+		/**
 		 * Sets feedback HTML inside the form and mirrors plain text to the splash status when closed.
 		 * @param {string} html - Trusted HTML feedback content.
 		 * @returns {void}
@@ -1611,6 +1622,21 @@ Formatted with `deno fmt`.
 						}],
 					});
 					this.form.appendChild(this.recoveryToggleBtn);
+				}
+				if (this.pairExistingCallback) {
+					this.pairExistingBtn = dm('button', {
+						class: 'tiddlypwa-btn-secondary',
+						attributes: {
+							type: 'button',
+							'data-testid': 'unlock-pair-existing-device-btn',
+						},
+						text: 'Pair with an existing device',
+						eventListeners: [{
+							name: 'click',
+							handlerFunction: () => this.pairExistingCallback?.(),
+						}],
+					});
+					this.form.appendChild(this.pairExistingBtn);
 				}
 			}
 			this.form.appendChild(this.feedback);

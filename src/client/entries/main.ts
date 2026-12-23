@@ -11,6 +11,7 @@ import { afterUnlock, runGetStatus } from '../crypto/bootstrap-flow.ts';
 import * as sessionMod from '../crypto/session.ts';
 import * as pluginLifecycle from '../plugins/plugin-lifecycle.ts';
 import * as devicesSharing from '../pwa/devices-sharing.ts';
+import * as pairingClient from '../pwa/pairing-client.ts';
 import * as pushWatcher from '../pwa/push-watcher-client.ts';
 import { BlobLruCache, DEFAULT_BLOB_CACHE_MAX_BYTES } from '../shared/blob_cache.ts';
 import type { KeyEnvelopeV2, PrfKeySlot } from '../shared/crypto_envelope.ts';
@@ -555,10 +556,29 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			);
 			on('tiddlypwa-device-revoke', (evt) => {
 				const po = evt?.paramObject as Record<string, string> | undefined;
-				return this.revokeDevice(String(evt?.param || po?.targetDeviceId || '')).catch((e) =>
-					console.warn('Failed to revoke device:', e)
+				const targetId = String(po?.targetDeviceId || evt?.param || '');
+				const wipeRequested = po?.wipeRequested === 'yes' || po?.wipeRequested === 'true';
+				return this.revokeDevice(targetId, { wipeRequested }).catch((e) => console.warn('Failed to revoke device:', e));
+			});
+			on(
+				'tiddlypwa-pair-start',
+				() => pairingClient.startPairingSession(this).catch((e) => console.warn('Failed to start pairing:', e)),
+			);
+			on(
+				'tiddlypwa-pair-lookup-code',
+				() =>
+					pairingClient.lookupPairingCodeForApproval(this).catch((e) =>
+						console.warn('Failed to look up pairing code:', e)
+					),
+			);
+			on('tiddlypwa-pair-approve', (evt) => {
+				const po = evt?.paramObject as Record<string, string> | undefined;
+				const includeDek = po?.includeDek !== 'no' && po?.includeDek !== 'false';
+				return pairingClient.approveActivePairing(this, { includeDek }).catch((e) =>
+					console.warn('Failed to approve pairing:', e)
 				);
 			});
+			on('tiddlypwa-pair-cancel', () => pairingClient.cancelActivePairing(this));
 			on('tiddlypwa-open-share-dialog', (evt) => {
 				const po = evt?.paramObject as Record<string, string> | undefined;
 				return this.openShareDialog(String(evt?.param || po?.title || '')).catch((e) =>
@@ -1167,11 +1187,17 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		ensureLocalDeviceIdentity() {
 			return devicesSharing.ensureLocalDeviceIdentity(this);
 		}
-		getDeviceAuthHeaders() {
-			return devicesSharing.getDeviceAuthHeaders(this);
+		buildSignedDeviceHeaders(opts: {
+			method: string;
+			url: string;
+			op: string;
+			bodyStr?: string;
+			stepUpDek?: Uint8Array<ArrayBuffer> | null;
+		}) {
+			return devicesSharing.buildSignedDeviceHeaders(this, opts);
 		}
-		handleDeviceRevoked() {
-			return devicesSharing.handleDeviceRevoked(this);
+		handleDeviceRevoked(opts?: { wipeRequested?: boolean }) {
+			return devicesSharing.handleDeviceRevoked(this, opts);
 		}
 		handleUpgradeRequired() {
 			return devicesSharing.handleUpgradeRequired(this);
@@ -1179,8 +1205,14 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		ensureDeviceRegistered(server: PrimarySyncServerRecord) {
 			return devicesSharing.ensureDeviceRegistered(this, server);
 		}
-		rpcToServer(server: PrimarySyncServerRecord, payload: Record<string, unknown>, retriedDeviceAuth = false) {
-			return devicesSharing.rpcToServer(this, server, payload, retriedDeviceAuth);
+		rpcToServer(
+			server: PrimarySyncServerRecord,
+			payload: Record<string, unknown>,
+			opts?:
+				| boolean
+				| { retriedDeviceAuth?: boolean; retriedTimeSync?: boolean; stepUpDek?: Uint8Array<ArrayBuffer> | null },
+		) {
+			return devicesSharing.rpcToServer(this, server, payload, opts);
 		}
 		ensureInitialKeyEnvelopeUploaded(server: PrimarySyncServerRecord) {
 			return devicesSharing.ensureInitialKeyEnvelopeUploaded(this, server);
@@ -1191,8 +1223,11 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		renameDevice(targetDeviceId?: string) {
 			return devicesSharing.renameDevice(this, targetDeviceId);
 		}
-		revokeDevice(targetDeviceId: string) {
-			return devicesSharing.revokeDevice(this, targetDeviceId);
+		revokeDevice(targetDeviceId: string, opts?: { wipeRequested?: boolean }) {
+			return devicesSharing.revokeDevice(this, targetDeviceId, opts);
+		}
+		onPairingRequestEvent(sessionId: string) {
+			return pairingClient.onPairingRequestEvent(this, sessionId);
 		}
 		openShareDialog(title: string) {
 			return devicesSharing.openShareDialog(this, shareLinkMod, title);

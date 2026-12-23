@@ -20,7 +20,7 @@ declare const self: ServiceWorkerGlobalScope & {
 	};
 };
 
-export const SW_PROTOCOL_VERSION = 2;
+export const SW_PROTOCOL_VERSION = 3;
 
 interface SwPersistentMeta {
 	protocolVersion: number;

@@ -1522,10 +1522,15 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 	}
 	const sseUrl = buildSseUrl(server);
 	const authcode = host.mackey ? await b64enc(await host.titlehash(server.token)).catch(() => null) : null;
-	const getHeaders = () => {
+	const getHeaders = async () => {
+		const signed = await host.buildSignedDeviceHeaders({
+			method: 'GET',
+			url: sseUrl,
+			op: 'sse',
+		});
 		const headers: Record<string, string> = {
 			'X-Client-Id': host.browserToken || '',
-			...host.getDeviceAuthHeaders(),
+			...signed,
 		};
 		const hasSyncedBefore = server.lastSync && new Date(server.lastSync).getTime() > 0;
 		if (hasSyncedBefore && authcode) {
@@ -1565,26 +1570,50 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 				});
 			}
 			let resp = await fetch(input, init);
+			const serverTimeRaw = resp.headers?.get?.('x-server-time');
+			if (serverTimeRaw) {
+				const serverMs = Number(serverTimeRaw);
+				if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+					host._serverClockOffsetMs = serverMs - Date.now();
+				}
+			}
 			if (resp.status === 426) {
 				host.handleUpgradeRequired?.();
 				return resp;
 			}
+			if (resp.status === 401) {
+				const errJson = await resp
+					.clone()
+					.json()
+					.then((d: Record<string, unknown>) => d)
+					.catch(() => ({} as Record<string, unknown>));
+				if (errJson?.error === 'ETIMESYNC') {
+					const freshHeaders = await getHeaders();
+					resp = await fetch(input, { ...init, headers: freshHeaders });
+				}
+			}
 			if (resp.status === 403) {
-				const errCode = await resp.clone().json().then((d: { error?: string }) => d?.error).catch(() => null);
-				if (errCode === 'EDEVICEREVOKED') {
+				const errJson = await resp
+					.clone()
+					.json()
+					.then((d: Record<string, unknown>) => d)
+					.catch(() => ({} as Record<string, unknown>));
+				const errCode = typeof errJson?.error === 'string' ? errJson.error : null;
+				if (errCode === 'EDEVICEUNREGISTERED') {
 					if (host._registeredDeviceServers?.has(serverKey) && !host.deviceRevoked) {
 						host._registeredDeviceServers.delete(serverKey);
 						try {
 							await host.ensureDeviceRegistered(server);
 							if (!host.deviceRevoked) {
-								resp = await fetch(input, init);
+								const freshHeaders = await getHeaders();
+								resp = await fetch(input, { ...init, headers: freshHeaders });
 							}
 						} catch (_e) {
-							// handleDeviceRevoked already called if server confirmed revocation
+							// Registration failed; caller will handle status
 						}
-					} else {
-						host.handleDeviceRevoked();
 					}
+				} else if (errCode === 'EDEVICEREVOKED') {
+					await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 				}
 			}
 			return resp;
@@ -1596,6 +1625,12 @@ export async function startRealtimeMonitorInner(host: PwaStorageHost): Promise<v
 					return;
 				}
 				scheduleRealtimePull(host);
+			} else if (evt.event === 'pairing_request') {
+				const pairingEvt = evt as unknown as { sessionId?: string; deviceHint?: string | null };
+				if (typeof pairingEvt.sessionId === 'string') {
+					(host as unknown as { onPairingRequestEvent?: (sessionId: string, hint?: string | null) => void })
+						.onPairingRequestEvent?.(pairingEvt.sessionId, pairingEvt.deviceHint ?? null);
+				}
 			}
 		},
 		onStateChange: (state) => {

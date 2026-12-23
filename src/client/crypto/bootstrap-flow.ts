@@ -5,6 +5,7 @@
  * and post-unlock initialization (`src/client/crypto/bootstrap-flow.ts`).
  */
 
+import { extractHalftokenFromPathname, runNewDevicePairingFlow } from '../pwa/pairing-client.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc } from '../shared/encoding.ts';
@@ -62,7 +63,7 @@ export async function runGetStatus(
 	host.ensureTabCoordinator();
 	let pairToken: string | null = null;
 	let pairSalt: string | null = null;
-	let pairKey: string | null = null;
+	let pairSessionParam: { sessionId: string; qrSec: string | null } | null = null;
 	let searchToken: string | null = null;
 	let isPaired = false;
 
@@ -88,10 +89,16 @@ export async function runGetStatus(
 			const hashParams = new URLSearchParams(location.hash.slice(1));
 			if (hashParams.has('token')) pairToken = hashParams.get('token');
 			if (hashParams.has('salt')) pairSalt = hashParams.get('salt');
-			if (hashParams.has('key')) pairKey = hashParams.get('key');
+			const rawPair = hashParams.get('pair');
+			if (rawPair) {
+				const dotIdx = rawPair.indexOf('.');
+				pairSessionParam = dotIdx > 0
+					? { sessionId: rawPair.slice(0, dotIdx), qrSec: rawPair.slice(dotIdx + 1) || null }
+					: { sessionId: rawPair, qrSec: null };
+			}
 			const pairTicket = hashParams.get('ticket');
 			if (pairTicket) host._pendingPairingTicket = pairTicket;
-			if (pairToken || pairSalt || pairKey || pairTicket) {
+			if (pairToken || pairSalt || pairSessionParam || pairTicket) {
 				isPaired = true;
 				history.replaceState(null, '', location.pathname + location.search);
 				clearTwLocationHash($tw);
@@ -248,82 +255,70 @@ export async function runGetStatus(
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: hasTrustedSession ? 'yes' : 'no' });
 	}
 
-	if (pairKey && !host.enckeys) {
-		try {
-			const rawKey = b64dec(pairKey);
-			if (rawKey && rawKey.byteLength === 32) {
-				host.basebits = rawKey;
-				if (pairSalt) {
-					host.salt = b64dec(pairSalt);
-				}
-				await host.deriveKeysFromBasebits(host.basebits);
-				let pairServerUrl: string | null = null;
-				if (pairToken) {
-					pairServerUrl = new URL('/tid.dly', document.location.href).href;
-					try {
-						const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
-						if (bResp.ok) {
-							const bData = (await bResp.json()) as {
-								endpoint?: string;
-								keyEnvelope?: KeyEnvelopeV2;
-								keyEnvelopeVersion?: number;
-							};
-							if (typeof bData.endpoint === 'string' && bData.endpoint) {
-								pairServerUrl = new URL(bData.endpoint, document.location.href).href;
-							}
-							if (bData.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid) {
-								host.keyEnvelope = bData.keyEnvelope;
-								host.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
-								if (!host.salt && bData.keyEnvelope.passphraseSlot?.salt) {
-									host.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
-								}
-							}
+	if (pairSessionParam && !host.enckeys) {
+		const halftoken = extractHalftokenFromPathname(location.pathname);
+		if (halftoken) {
+			try {
+				let pairServerUrl = new URL('/tid.dly', document.location.href).href;
+				try {
+					const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
+					if (bResp.ok) {
+						const bData = (await bResp.json()) as { endpoint?: string };
+						if (typeof bData.endpoint === 'string' && bData.endpoint) {
+							pairServerUrl = new URL(bData.endpoint, document.location.href).href;
 						}
-					} catch (_e) {
-						// Fallback to /tid.dly
+					}
+				} catch (_e) {
+					// Fallback to /tid.dly
+				}
+				host.modal?.showModal();
+				const completed = await runNewDevicePairingFlow(host, {
+					mode: 'qr_claim',
+					sessionId: pairSessionParam.sessionId,
+					qrSec: pairSessionParam.qrSec,
+					serverUrl: pairServerUrl,
+					halftoken,
+					onStatus: (html) => host.modal?.setBody(html),
+				});
+				if (completed) {
+					pairToken = completed.wikiToken;
+					if (completed.salt) host.salt = completed.salt;
+					if (completed.keyEnvelope && cryptoEnvelope.validateEnvelopeStructure(completed.keyEnvelope).valid) {
+						host.keyEnvelope = completed.keyEnvelope;
+						host.keyEnvelopeVersion = completed.keyEnvelopeVersion || 0;
+					}
+					if (completed.dek && completed.dek.byteLength === 32) {
+						host.basebits = completed.dek;
+						await host.deriveKeysFromBasebits(host.basebits);
+						const ok = await host.initialRead();
+						if (ok) {
+							clearManualLockFlag(host);
+							host.modal?.close();
+							delete host.modal;
+							if (freshDb && host.salt) await host.saveMetadata();
+							if (!host.biometricSession && host.persistTrustedDeviceSession) {
+								await host.persistTrustedDeviceSession({ silent: true });
+							}
+							await host.putPrimarySyncServer({
+								url: completed.serverUrl,
+								token: completed.wikiToken,
+								lastSeq: 0,
+								lastSync: new Date(0),
+							});
+							host.backgroundSync();
+							afterUnlock(host, freshDb);
+							return;
+						}
 					}
 				}
-				let authOk = true;
-				if (freshDb && pairToken && pairServerUrl) {
-					const authRes = await host.verifyAuthWithServer(pairServerUrl, pairToken);
-					if (!authRes.ok && authRes.reason === 'EAUTH') {
-						authOk = false;
-					}
-				}
-				const ok = authOk && (await host.initialRead());
-				if (ok) {
-					host.logger.log('Unlocked directly via instant-pairing key');
-					clearManualLockFlag(host);
-					host.modal?.close();
-					delete host.modal;
-					if (freshDb && host.salt) {
-						await host.saveMetadata();
-					}
-					if (!host.biometricSession && host.persistTrustedDeviceSession) {
-						await host.persistTrustedDeviceSession({ silent: true });
-					}
-					if (pairToken && pairServerUrl) {
-						await host.putPrimarySyncServer({
-							url: pairServerUrl,
-							token: pairToken,
-							lastSeq: 0,
-							lastSync: new Date(0),
-						});
-						host.backgroundSync();
-					}
-					afterUnlock(host, freshDb);
-					return;
-				} else {
-					host.enckeys = undefined;
-					host.mackey = undefined;
-					host.basebits = undefined;
-				}
+			} catch (e) {
+				console.error('E2EE QR pairing failed:', e);
+				host.modal?.setFeedback(
+					`<p class="tiddlypwa-form-error">Pairing failed (${
+						$tw.utils.htmlEncode((e as Error)?.message || String(e))
+					}). You can still log in with your credentials below.</p>`,
+				);
 			}
-		} catch (e) {
-			console.error('Instant pairing key failed:', e);
-			host.enckeys = undefined;
-			host.mackey = undefined;
-			host.basebits = undefined;
 		}
 	}
 
@@ -483,6 +478,71 @@ export async function runGetStatus(
 					}
 					if (host.keyEnvelope?.recoverySlot) {
 						host.modal?.enableRecoveryKeyOption();
+					}
+					const ht = extractHalftokenFromPathname(location.pathname);
+					const flowBEndpoint = endpoint ? new URL(endpoint, document.location.href).href : null;
+					if (ht && flowBEndpoint && host.modal?.enablePairWithExistingDevice) {
+						host.modal.enablePairWithExistingDevice(() => {
+							void (async () => {
+								try {
+									const completed = await runNewDevicePairingFlow(host, {
+										mode: 'new_device_init',
+										serverUrl: flowBEndpoint,
+										halftoken: ht,
+										onStatus: (html) => host.modal?.setBody(html),
+									});
+									if (!completed) {
+										host.modal?.setFeedback(
+											'<p class="tiddlypwa-form-error">Pairing code expired. Try again or enter your master password below.</p>',
+										);
+										return;
+									}
+									if (completed.salt) host.salt = completed.salt;
+									if (
+										completed.keyEnvelope &&
+										cryptoEnvelope.validateEnvelopeStructure(completed.keyEnvelope).valid
+									) {
+										host.keyEnvelope = completed.keyEnvelope;
+										host.keyEnvelopeVersion = completed.keyEnvelopeVersion || 0;
+									}
+									if (completed.dek && completed.dek.byteLength === 32) {
+										host.basebits = completed.dek;
+										await host.deriveKeysFromBasebits(host.basebits);
+										const ok = await host.initialRead();
+										if (ok) {
+											clearManualLockFlag(host);
+											host.modal?.close();
+											delete host.modal;
+											if (freshDb && host.salt) await host.saveMetadata();
+											if (!host.biometricSession && host.persistTrustedDeviceSession) {
+												await host.persistTrustedDeviceSession({ silent: true });
+											}
+											await host.putPrimarySyncServer({
+												url: completed.serverUrl,
+												token: completed.wikiToken,
+												lastSeq: 0,
+												lastSync: new Date(0),
+											});
+											host.backgroundSync();
+											afterUnlock(host, freshDb);
+										}
+									} else {
+										if (!bootstrapEndpoint) bootstrapEndpoint = {};
+										bootstrapEndpoint.token = completed.wikiToken;
+										bootstrapEndpoint.url = completed.serverUrl;
+										host.modal?.setPairedNotice(
+											'<strong>Device Approved</strong>: Enter your master password or passkey below to unlock.',
+										);
+									}
+								} catch (e) {
+									host.modal?.setFeedback(
+										`<p class="tiddlypwa-form-error">Pairing failed: ${
+											$tw.utils.htmlEncode((e as Error)?.message || String(e))
+										}</p>`,
+									);
+								}
+							})();
+						});
 					}
 					host.afterSyncOnceHook = async () => {
 						await host.firstChange();
@@ -850,6 +910,8 @@ export function afterUnlock(host: PwaStorageHost, freshDb: boolean): void {
 	host.syncWakeLockPin();
 	host.syncAppBadge({ clearUnreadPush: true });
 	(async () => {
+		// Pre-warm non-extractable ECDSA P-256 device identity in RAM for keepalive teardown syncs
+		await host.ensureLocalDeviceIdentity().catch((e) => console.warn('Failed to pre-warm device identity:', e));
 		await host.drainStagedCaptures();
 		try {
 			const osLaunch = host.getOsLaunch();

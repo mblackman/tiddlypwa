@@ -487,26 +487,70 @@ export async function fetchMissingBodyFromServer(
 	try {
 		await host.ensureDeviceRegistered(server);
 		const authcode = await b64enc(await host.titlehash(server.token));
-		const resp = await fetch(server.url, {
+		const bodyStr = JSON.stringify({
+			tiddlypwa: 1,
+			op: 'get_tiddlers',
+			token: server.token,
+			authcode,
+			thashes: [b64thash],
+		});
+		const signedHeaders = await host.buildSignedDeviceHeaders({
+			method: 'POST',
+			url: server.url,
+			op: 'get_tiddlers',
+			bodyStr,
+		});
+		let resp = await fetch(server.url, {
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
 				...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
-				...host.getDeviceAuthHeaders(),
+				...signedHeaders,
 			},
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'get_tiddlers',
-				token: server.token,
-				authcode,
-				thashes: [b64thash],
-			}),
+			body: bodyStr,
 		});
+		const serverTimeRaw = resp.headers?.get?.('x-server-time');
+		if (serverTimeRaw) {
+			const serverMs = Number(serverTimeRaw);
+			if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+				host._serverClockOffsetMs = serverMs - Date.now();
+			}
+		}
+		if (resp.status === 401) {
+			const errJson = await resp
+				.clone()
+				.json()
+				.then((d: Record<string, unknown>) => d)
+				.catch(() => ({} as Record<string, unknown>));
+			if (errJson?.error === 'ETIMESYNC') {
+				const retryHeaders = await host.buildSignedDeviceHeaders({
+					method: 'POST',
+					url: server.url,
+					op: 'get_tiddlers',
+					bodyStr,
+				});
+				resp = await fetch(server.url, {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						...(host.browserToken ? { 'X-Client-Id': host.browserToken } : {}),
+						...retryHeaders,
+					},
+					body: bodyStr,
+				});
+			}
+		}
 		if (!resp.ok) {
-			if (resp.status === 403) {
-				const errCode = await resp.clone().json().then((d: { error?: string }) => d?.error).catch(() => null);
-				if (errCode === 'EDEVICEREVOKED') {
-					host.handleDeviceRevoked();
+			if (resp.status === 426) {
+				host.handleUpgradeRequired?.();
+			} else if (resp.status === 403) {
+				const errJson = await resp
+					.clone()
+					.json()
+					.then((d: Record<string, unknown>) => d)
+					.catch(() => ({} as Record<string, unknown>));
+				if (errJson?.error === 'EDEVICEREVOKED') {
+					await host.handleDeviceRevoked({ wipeRequested: Boolean(errJson?.wipeRequested) });
 				}
 			}
 			return null;

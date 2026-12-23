@@ -7,7 +7,7 @@ export async function handlePushInfo(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { endpoint } = data;
 	const vapid = await ctx.ensureVapidKeys();
@@ -30,7 +30,7 @@ export async function handlePushSubscribe(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { subscription, uaHint } = data;
 	if (
@@ -93,12 +93,12 @@ export async function handlePushSubscribe(
 	);
 }
 
-export function handlePushUnsubscribe(
+export async function handlePushUnsubscribe(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { endpoint, all } = data;
 	if (all === true) {
@@ -116,7 +116,7 @@ export async function handlePushTest(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { endpoint, payload } = data;
 	if (endpoint !== undefined && typeof endpoint !== 'string') {
@@ -158,12 +158,12 @@ export async function handlePushTest(
 	return Response.json({ ok: true, ...res }, { headers: ctx.corsHeaders(), status: 200 });
 }
 
-export function handleSyncSchedules(
+export async function handleSyncSchedules(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
 	headers?: Headers,
-): Response {
-	const auth = requireWikiAndDeviceAuth(ctx, data, headers);
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 	const { upserts, removals } = data;
 	if (

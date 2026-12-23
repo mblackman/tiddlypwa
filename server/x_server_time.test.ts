@@ -1,6 +1,7 @@
 import { assertEquals } from '@std/assert';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 
 const app = new TiddlyPWASyncApp(
 	new SQLiteDatastore(),
@@ -8,10 +9,7 @@ const app = new TiddlyPWASyncApp(
 	'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 );
 
-const DEVICE_ID = 'dev_x_server_time_01';
-const DEVICE_SECRET = 'secret-x-server-time-0001';
-
-const api = (data: Record<string, unknown>) =>
+const adminApi = (data: Record<string, unknown>) =>
 	app.handle(
 		new Request('http://example.com/tid.dly', {
 			method: 'POST',
@@ -20,21 +18,19 @@ const api = (data: Record<string, unknown>) =>
 	);
 
 const createWikiWithDevice = async (authcode = 'test') => {
-	const createRes = await api({ op: 'create', atoken: 'test' });
+	const createRes = await adminApi({ op: 'create', atoken: 'test' });
 	const { token } = await createRes.json();
-	await api({ op: 'device_register', token, authcode, deviceId: DEVICE_ID, deviceSecret: DEVICE_SECRET });
-	return token as string;
+	const dev = await registerTestDevice(app, token as string, authcode);
+	return { token: token as string, dev };
 };
 
 Deno.test('sync_pull returns headSeq 0 for empty database', async () => {
-	const token = await createWikiWithDevice();
+	const { token, dev } = await createWikiWithDevice();
 
-	const syncResp = await api({
+	const syncResp = await postSignedRpc(app, dev, {
 		op: 'sync_pull',
 		token,
 		authcode: 'test',
-		deviceId: DEVICE_ID,
-		deviceSecret: DEVICE_SECRET,
 		sinceSeq: 0,
 	});
 	assertEquals(syncResp.status, 200);
@@ -44,19 +40,17 @@ Deno.test('sync_pull returns headSeq 0 for empty database', async () => {
 	assertEquals(json.hasMore, false);
 	assertEquals(json.changes.length, 0);
 
-	await api({ op: 'delete', atoken: 'test', token });
+	await adminApi({ op: 'delete', atoken: 'test', token });
 });
 
 Deno.test('sync_push assigns monotonic serverSeq and sync_pull advances nextSeq', async () => {
-	const token = await createWikiWithDevice();
+	const { token, dev } = await createWikiWithDevice();
 
 	// 1. Write a tiddler
-	const writeResp = await api({
+	const writeResp = await postSignedRpc(app, dev, {
 		op: 'sync_push',
 		token,
 		authcode: 'test',
-		deviceId: DEVICE_ID,
-		deviceSecret: DEVICE_SECRET,
 		changes: [
 			{ thash: 'T3dP', ct: '1111', baseSeq: null },
 		],
@@ -68,12 +62,10 @@ Deno.test('sync_push assigns monotonic serverSeq and sync_pull advances nextSeq'
 	assertEquals(writeJson.headSeq, 1);
 
 	// 2. Read the tiddler via sync_pull
-	const readResp = await api({
+	const readResp = await postSignedRpc(app, dev, {
 		op: 'sync_pull',
 		token,
 		authcode: 'test',
-		deviceId: DEVICE_ID,
-		deviceSecret: DEVICE_SECRET,
 		sinceSeq: 0,
 	});
 	const readJson = await readResp.json();
@@ -82,5 +74,5 @@ Deno.test('sync_push assigns monotonic serverSeq and sync_pull advances nextSeq'
 	assertEquals(readJson.changes.length, 1);
 	assertEquals(readJson.changes[0].serverSeq, 1);
 
-	await api({ op: 'delete', atoken: 'test', token });
+	await adminApi({ op: 'delete', atoken: 'test', token });
 });

@@ -2,6 +2,7 @@ import { assertEquals, assertMatch } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { DatabaseSync } from 'node:sqlite';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 import { runBackup, runCliOps, runVerify } from './cli_ops.ts';
 import { SQLiteDatastore } from './sqlite.ts';
 
@@ -415,9 +416,9 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		// Open with current v0.5.0 SQLiteDatastore to trigger in-place migration.
 		migratedDb = new SQLiteDatastore(dbPath);
 
-		// Schema upgraded cleanly to user_version = 10 with v0.5.0+ and Sync v2 columns added.
+		// Schema upgraded cleanly to user_version = 11 with v0.5.0+ and Sync v2 + PoP columns added.
 		const verAfter = migratedDb.query<[number]>('PRAGMA user_version')[0][0];
-		assertEquals(verAfter, 10);
+		assertEquals(verAfter, 11);
 		const colsAfter = migratedDb.query<[number, string]>('PRAGMA table_info(wikis)').map((r) => r[1]);
 		assertEquals(colsAfter.includes('key_envelope'), true);
 		assertEquals(colsAfter.includes('key_envelope_version'), true);
@@ -521,7 +522,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: in-place schema upgrade preserves all v1 
 		migratedDb.checkpointAndClose();
 		migratedDb = null;
 		reopenedDb = new SQLiteDatastore(dbPath);
-		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 10);
+		assertEquals(reopenedDb.query<[number]>('PRAGMA user_version')[0][0], 11);
 		assertEquals(reopenedDb.getTiddler(fx.tokenA, fx.tiddlerWithBlob.thash)?.sbct, fx.tiddlerWithBlob.sbct);
 		assertEquals(reopenedDb.getWiki(fx.tokenA)?.key_envelope_version, 1);
 	} finally {
@@ -561,39 +562,16 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		assertEquals(bootstrapJson.keyEnvelopeVersion, 0);
 
 		// Register device for migrated wiki before syncing
-		const devId = 'dev_migrated_v041';
-		const devSecret = 'secret-migrated-v041-abcdef';
-		const regResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'device_register',
-					token: fx.tokenA,
-					authcode: fx.authcodeA,
-					deviceId: devId,
-					deviceSecret: devSecret,
-				}),
-			}),
-		);
-		assertEquals(regResp.status, 200);
+		const dev = await registerTestDevice(app, fx.tokenA, fx.authcodeA);
 
 		// 2. Full sync_pull from sinceSeq: 0 returns all existing v1 tiddlers, separate-body blobs, and tombstones.
-		const syncReadResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_pull',
-					token: fx.tokenA,
-					authcode: fx.authcodeA,
-					deviceId: devId,
-					deviceSecret: devSecret,
-					sinceSeq: 0,
-					includeBlobs: true,
-				}),
-			}),
-		);
+		const syncReadResp = await postSignedRpc(app, dev, {
+			op: 'sync_pull',
+			token: fx.tokenA,
+			authcode: fx.authcodeA,
+			sinceSeq: 0,
+			includeBlobs: true,
+		});
 		assertEquals(syncReadResp.status, 200);
 		const syncRead = await syncReadResp.json() as {
 			headSeq: number;
@@ -668,22 +646,14 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		const newThash = encodeBase64(makeBytes(201, 32));
 		const newIv = encodeBase64(makeBytes(211, 12));
 		const newCt = encodeBase64(makeBytes(221, 48));
-		const syncWriteResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_push',
-					token: fx.tokenA,
-					authcode: fx.authcodeA,
-					deviceId: devId,
-					deviceSecret: devSecret,
-					changes: [
-						{ thash: newThash, iv: newIv, ct: newCt, baseSeq: null },
-					],
-				}),
-			}),
-		);
+		const syncWriteResp = await postSignedRpc(app, dev, {
+			op: 'sync_push',
+			token: fx.tokenA,
+			authcode: fx.authcodeA,
+			changes: [
+				{ thash: newThash, iv: newIv, ct: newCt, baseSeq: null },
+			],
+		});
 		assertEquals(syncWriteResp.status, 200);
 		const syncWrite = await syncWriteResp.json() as {
 			committed: Array<{ thash: string; mtime: string; serverSeq: number }>;
@@ -696,20 +666,12 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		assertEquals(syncWrite.headSeq, 4);
 		assertEquals(syncWrite.conflicts.length, 0);
 
-		const syncDeltaResp = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'sync_pull',
-					token: fx.tokenA,
-					authcode: fx.authcodeA,
-					deviceId: devId,
-					deviceSecret: devSecret,
-					sinceSeq: 3,
-				}),
-			}),
-		);
+		const syncDeltaResp = await postSignedRpc(app, dev, {
+			op: 'sync_pull',
+			token: fx.tokenA,
+			authcode: fx.authcodeA,
+			sinceSeq: 3,
+		});
 		const syncDelta = await syncDeltaResp.json() as {
 			changes: Array<{ thash: string; iv: string; ct: string; serverSeq: number }>;
 		};
@@ -739,7 +701,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		// 1. Direct verify on live migrated DB in WAL mode.
 		const verifyLive = runVerify(dbPath);
 		assertEquals(verifyLive.ok, true);
-		assertEquals(verifyLive.schemaVersion, 10);
+		assertEquals(verifyLive.schemaVersion, 11);
 		assertEquals(verifyLive.integrityCheck, ['ok']);
 		assertEquals(verifyLive.foreignKeyViolations.length, 0);
 		assertEquals(verifyLive.wikis.length, 2);
@@ -762,7 +724,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 
 		const verifyBackup = runVerify(backupPath);
 		assertEquals(verifyBackup.ok, true);
-		assertEquals(verifyBackup.schemaVersion, 10);
+		assertEquals(verifyBackup.schemaVersion, 11);
 		assertEquals(verifyBackup.integrityCheck, ['ok']);
 		assertEquals(verifyBackup.foreignKeyViolations.length, 0);
 		assertEquals(verifyBackup.wikis, verifyLive.wikis);
@@ -774,7 +736,7 @@ Deno.test('migration v0.4.1 -> v0.5.0: verify and backup CLI ops succeed on migr
 		assertEquals(backupExit, 0);
 		const verifyCliBackup = runVerify(cliBackupPath);
 		assertEquals(verifyCliBackup.ok, true);
-		assertEquals(verifyCliBackup.schemaVersion, 10);
+		assertEquals(verifyCliBackup.schemaVersion, 11);
 		assertEquals(verifyCliBackup.wikis, verifyLive.wikis);
 
 		// 4. Open backup snapshot with SQLiteDatastore and confirm exact data fidelity.

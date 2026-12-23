@@ -2,6 +2,7 @@ import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } fr
 import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from '../../server/sqlite.ts';
 import { TiddlyPWASyncApp } from '../../server/app.ts';
+import { postSignedRpc, registerTestDevice } from '../../server/test_device_helper.ts';
 import * as cryptoEnvelopeMod from '../../src/client/shared/crypto_envelope.ts';
 
 const bootstrapSource = Deno.readTextFileSync('./plugins/tiddlypwa/bootstrap.js');
@@ -405,8 +406,8 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	const halftoken = token.slice(0, 22);
 	db.createWiki(token, 'envelope-test');
 
-	// Verify user_version is 9 and initial bootstrap.json is fresh with null envelope
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 10);
+	// Verify user_version is 11 and initial bootstrap.json is fresh with null envelope
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 11);
 	const freshBoot = await server.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
 	assertEquals(freshBoot.status, 200);
 	const freshBootJson = await freshBoot.json();
@@ -420,61 +421,46 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	const kek1 = await mockKdf('pass-1', salt1);
 	const env1 = await envMod.createV2Envelope({ dek, kekBytes: kek1, passphraseSalt: salt1 });
 	const authcode = await deriveAuthcodeFromBasebits(dek, token);
-	const deviceId = 'dev_envelope_test_01';
-	const deviceSecret = 'secret-envelope-test-0001';
-
-	// Register device before calling device-authenticated RPCs
-	const regResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
-	assertEquals(regResp.status, 200);
+	const dev = await registerTestDevice(server, token, authcode);
 
 	// Reject malformed envelope (400)
-	const badResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'update_key_envelope',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				keyEnvelope: { version: 1 },
-				expectedVersion: 0,
-			}),
-		}),
+	const badResp = await postSignedRpc(
+		server,
+		dev,
+		{
+			op: 'update_key_envelope',
+			token,
+			authcode,
+			keyEnvelope: { version: 1 },
+			expectedVersion: 0,
+		},
+		{ includeStepUp: true },
 	);
 	assertEquals(badResp.status, 400);
 
+	// Reject update_key_envelope without server-enforced step-up proof (403 ESTEPUPREQUIRED)
+	const noStepUpResp = await postSignedRpc(server, dev, {
+		op: 'update_key_envelope',
+		token,
+		authcode,
+		keyEnvelope: env1,
+		expectedVersion: 0,
+	});
+	assertEquals(noStepUpResp.status, 403);
+	assertEquals((await noStepUpResp.json()).error, 'ESTEPUPREQUIRED');
+
 	// Push initial v2 envelope (expectedVersion: 0 -> 1)
-	const upd1 = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'update_key_envelope',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				keyEnvelope: env1,
-				expectedVersion: 0,
-			}),
-		}),
+	const upd1 = await postSignedRpc(
+		server,
+		dev,
+		{
+			op: 'update_key_envelope',
+			token,
+			authcode,
+			keyEnvelope: env1,
+			expectedVersion: 0,
+		},
+		{ includeStepUp: true },
 	);
 	assertEquals(upd1.status, 200);
 	const upd1Json = await upd1.json();
@@ -490,37 +476,19 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	assertEquals(bootAfterJson.keyEnvelope, env1);
 
 	// Wrong authcode is rejected (401)
-	const badAuthResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'get_key_envelope',
-				token,
-				authcode: 'wrong-authcode',
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const badAuthResp = await postSignedRpc(server, dev, {
+		op: 'get_key_envelope',
+		token,
+		authcode: 'wrong-authcode',
+	});
 	assertEquals(badAuthResp.status, 401);
 
 	// get_key_envelope succeeds with valid authcode
-	const getEnvResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'get_key_envelope',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const getEnvResp = await postSignedRpc(server, dev, {
+		op: 'get_key_envelope',
+		token,
+		authcode,
+	});
 	assertEquals(getEnvResp.status, 200);
 	const getEnvJson = await getEnvResp.json();
 	assertEquals(getEnvJson.keyEnvelopeVersion, 1);
@@ -535,21 +503,17 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 		newKekBytes: kek2,
 		newPassphraseSalt: salt2,
 	});
-	const conflictResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'update_key_envelope',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				keyEnvelope: env2,
-				expectedVersion: 0,
-			}),
-		}),
+	const conflictResp = await postSignedRpc(
+		server,
+		dev,
+		{
+			op: 'update_key_envelope',
+			token,
+			authcode,
+			keyEnvelope: env2,
+			expectedVersion: 0,
+		},
+		{ includeStepUp: true },
 	);
 	assertEquals(conflictResp.status, 409);
 	const conflictJson = await conflictResp.json();
@@ -558,41 +522,28 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 	assertEquals(conflictJson.keyEnvelope, env1);
 
 	// Valid OCC update (expectedVersion: 1 -> 2)
-	const upd2 = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'update_key_envelope',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				keyEnvelope: env2,
-				expectedVersion: 1,
-			}),
-		}),
+	const upd2 = await postSignedRpc(
+		server,
+		dev,
+		{
+			op: 'update_key_envelope',
+			token,
+			authcode,
+			keyEnvelope: env2,
+			expectedVersion: 1,
+		},
+		{ includeStepUp: true },
 	);
 	assertEquals(upd2.status, 200);
 	assertEquals((await upd2.json()).keyEnvelopeVersion, 2);
 
 	// handleSyncPull response includes keyEnvelope & keyEnvelopeVersion
-	const syncResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'sync_pull',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-				sinceSeq: 0,
-			}),
-		}),
-	);
+	const syncResp = await postSignedRpc(server, dev, {
+		op: 'sync_pull',
+		token,
+		authcode,
+		sinceSeq: 0,
+	});
 	assertEquals(syncResp.status, 200);
 	const syncJson = await syncResp.json();
 	assertEquals(syncJson.keyEnvelopeVersion, 2);
@@ -955,31 +906,15 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 	const halftoken = token.slice(0, 22);
 	db.createWiki(token, 'prf-envelope-test');
 
-	// Verify SQLite schema version is 9
-	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 10);
+	// Verify SQLite schema version is 11
+	assertEquals(db.query<[number]>('PRAGMA user_version')[0][0], 11);
 
 	const dek = crypto.getRandomValues(new Uint8Array(32));
 	const passSalt = crypto.getRandomValues(new Uint8Array(32));
 	const passKek = await mockKdf('pass-prf', passSalt);
 	const authcode = await deriveAuthcodeFromBasebits(dek, token);
 	const rpId = 'localhost';
-	const deviceId = 'dev_prf_envelope_01';
-	const deviceSecret = 'secret-prf-envelope-0001';
-	const regResp = await server.handle(
-		new Request('http://localhost/tid.dly', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token,
-				authcode,
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
-	assertEquals(regResp.status, 200);
+	const dev = await registerTestDevice(server, token, authcode);
 
 	let envelope = await envMod.createV2Envelope({ dek, kekBytes: passKek, passphraseSalt: passSalt });
 
@@ -1010,21 +945,17 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 	assert(serializedBytes > 16 * 1024 && serializedBytes <= 32 * 1024);
 
 	const postEnvelope = (keyEnvelope: unknown, expectedVersion = 0) =>
-		server.handle(
-			new Request('http://localhost/tid.dly', {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'update_key_envelope',
-					token,
-					authcode,
-					deviceId,
-					deviceSecret,
-					keyEnvelope,
-					expectedVersion,
-				}),
-			}),
+		postSignedRpc(
+			server,
+			dev,
+			{
+				op: 'update_key_envelope',
+				token,
+				authcode,
+				keyEnvelope,
+				expectedVersion,
+			},
+			{ includeStepUp: true },
 		);
 
 	// 1. Valid 8-slot envelope (>16 KiB, <=32 KiB) succeeds

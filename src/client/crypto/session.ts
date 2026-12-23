@@ -656,7 +656,7 @@ export async function finishPrfEnrollment(
 			slotId: slot.slotId,
 			createdAt: slot.createdAt,
 		});
-		const confirmedVersion = await pushKeyEnvelopeToServers(host, updatedEnvelope);
+		const confirmedVersion = await pushKeyEnvelopeToServers(host, updatedEnvelope, dek);
 		host.keyEnvelope = updatedEnvelope;
 		host.keyEnvelopeVersion = confirmedVersion;
 		await saveMetadata(host);
@@ -922,12 +922,12 @@ export async function handleRemovePrfSlot(
 ): Promise<void> {
 	if (!slotId) return;
 	const isSyncedSlot = Boolean(host.keyEnvelope?.prfSlots?.some((s) => s.slotId === slotId));
-	const doRemove = async (): Promise<void> => {
+	const doRemove = async (stepUpDek?: Uint8Array<ArrayBuffer> | null): Promise<void> => {
 		try {
 			let removedSynced = false;
 			if (isSyncedSlot && host.keyEnvelope) {
 				const updated = cryptoEnvelope.removePrfSlot({ envelope: host.keyEnvelope, slotId });
-				const confirmedVersion = await pushKeyEnvelopeToServers(host, updated);
+				const confirmedVersion = await pushKeyEnvelopeToServers(host, updated, stepUpDek || host.basebits);
 				host.keyEnvelope = updated;
 				host.keyEnvelopeVersion = confirmedVersion;
 				await saveMetadata(host);
@@ -963,8 +963,8 @@ export async function handleRemovePrfSlot(
 			});
 			return;
 		}
-		const ran = await withStepUpBasebits(host, getArgonWorker, 'remove a synced passkey slot', async () => {
-			await doRemove();
+		const ran = await withStepUpBasebits(host, getArgonWorker, 'remove a synced passkey slot', async (dek) => {
+			await doRemove(dek);
 		});
 		if (ran === null) {
 			host.wiki.addTiddler({
@@ -974,7 +974,7 @@ export async function handleRemovePrfSlot(
 		}
 		return;
 	}
-	await doRemove();
+	await doRemove(host.basebits);
 }
 
 export async function unlockWithBiometrics(
@@ -1367,14 +1367,10 @@ export async function updatePairUrl(
 	}
 	const primaryServer = servers[0];
 	const appUrl = new URL(location.pathname, location.origin).href;
-	const includeKey = host.wiki.getTiddlerText('$:/temp/TiddlyPWAPairIncludeKey') === 'yes';
 	const params = new URLSearchParams();
 	params.set('token', primaryServer.token);
 	if (host.salt) {
 		params.set('salt', await b64enc(host.salt));
-	}
-	if (includeKey && host.basebits) {
-		params.set('key', await b64enc(host.basebits));
 	}
 	if (
 		mintTicket &&
@@ -1466,6 +1462,7 @@ export async function verifyCurrentPassphrase(
 export async function pushKeyEnvelopeToServers(
 	host: PwaStorageHost,
 	newEnvelope: KeyEnvelopeV2,
+	stepUpDek?: Uint8Array<ArrayBuffer> | null,
 ): Promise<number> {
 	const servers = host.db ? await host.getSyncServers() : [];
 	const expectedVersion = host.keyEnvelopeVersion || 0;
@@ -1475,11 +1472,15 @@ export async function pushKeyEnvelopeToServers(
 	let confirmedVersion = expectedVersion + 1;
 	for (const server of servers) {
 		try {
-			const okJson = await host.rpcToServer(server, {
-				op: 'update_key_envelope',
-				keyEnvelope: newEnvelope,
-				expectedVersion,
-			});
+			const okJson = await host.rpcToServer(
+				server,
+				{
+					op: 'update_key_envelope',
+					keyEnvelope: newEnvelope,
+					expectedVersion,
+				},
+				{ stepUpDek: stepUpDek || host.basebits },
+			);
 			if (typeof okJson.keyEnvelopeVersion === 'number') {
 				confirmedVersion = okJson.keyEnvelopeVersion;
 			}
@@ -1581,7 +1582,7 @@ export async function handleRotatePassphrase(
 				passphraseSalt: newSalt,
 				kdfParams,
 			});
-		const newVersion = await pushKeyEnvelopeToServers(host, newEnvelope);
+		const newVersion = await pushKeyEnvelopeToServers(host, newEnvelope, dek);
 		host.keyEnvelope = newEnvelope;
 		host.keyEnvelopeVersion = newVersion;
 		host.salt = newSalt;
@@ -1657,7 +1658,7 @@ export async function handleGenerateRecoveryKey(
 				dek,
 				recoveryKeyBytes,
 			});
-			const newVersion = await pushKeyEnvelopeToServers(host, updatedEnvelope);
+			const newVersion = await pushKeyEnvelopeToServers(host, updatedEnvelope, dek);
 			host.keyEnvelope = updatedEnvelope;
 			host.keyEnvelopeVersion = newVersion;
 			if (upgradedSalt) {
@@ -1692,18 +1693,25 @@ export async function verifyAuthWithServer(
 	if (!url || !token || !host.mackey) return { ok: true };
 	try {
 		const authcode = await b64enc(await host.titlehash(token));
+		const bodyStr = JSON.stringify({
+			tiddlypwa: 1,
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		const signedHeaders = await host.buildSignedDeviceHeaders({
+			method: 'POST',
+			url,
+			op: 'verify_auth',
+			bodyStr,
+		});
 		const resp = await fetch(url, {
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
-				...host.getDeviceAuthHeaders(),
+				...signedHeaders,
 			},
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'verify_auth',
-				token,
-				authcode,
-			}),
+			body: bodyStr,
 		});
 		if (resp.status === 401) {
 			return { ok: false, reason: 'EAUTH' };

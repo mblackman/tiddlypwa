@@ -1,0 +1,456 @@
+import { encodeBase64Url } from '@std/encoding/base64url';
+import {
+	getRequestProofMeta,
+	isValidP256EcdhSpkiPublicKey,
+	isValidP256SpkiPublicKey,
+	verifyDeviceProof,
+} from '../device_proof.ts';
+import {
+	DEVICE_ID_RE,
+	parseDeviceEncryptedMeta,
+	requireVaultAdminStepUp,
+	requireWikiAndDeviceAuth,
+	type ServerContext,
+} from './context.ts';
+
+export const PAIRING_SESSION_TTL_MS = 180_000;
+export const PAIRING_APPROVED_TTL_MS = 60_000;
+export const MAX_PAIRING_ATTEMPTS = 3;
+export const MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI = 3;
+const MAX_ENC_PAYLOAD_BYTES = 65_536;
+const SHORT_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
+
+const PAIRING_IP_WINDOW_MS = 60_000;
+const PAIRING_IP_MAX_REQS = 25;
+const ipRateBuckets = new Map<string, number[]>();
+
+function checkPairingIpRateLimit(headers?: Headers): boolean {
+	const rawIp = headers?.get('x-forwarded-for')?.split(',').pop()?.trim() ||
+		headers?.get('x-real-ip')?.trim() ||
+		'local';
+	const now = Date.now();
+	const cutoff = now - PAIRING_IP_WINDOW_MS;
+	let list = ipRateBuckets.get(rawIp);
+	if (!list) {
+		if (ipRateBuckets.size > 4096) ipRateBuckets.clear();
+		list = [];
+		ipRateBuckets.set(rawIp, list);
+	}
+	const filtered = list.filter((ts) => ts > cutoff);
+	if (filtered.length >= PAIRING_IP_MAX_REQS) {
+		ipRateBuckets.set(rawIp, filtered);
+		return false;
+	}
+	filtered.push(now);
+	ipRateBuckets.set(rawIp, filtered);
+	return true;
+}
+
+export function resetPairingRateLimiterForTest(): void {
+	ipRateBuckets.clear();
+}
+
+function generateShortCode(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(8));
+	let out = '';
+	for (let i = 0; i < 8; i++) {
+		out += SHORT_CODE_ALPHABET[bytes[i] % SHORT_CODE_ALPHABET.length];
+	}
+	return out;
+}
+
+export function normalizeShortCode(raw: unknown): string | null {
+	if (typeof raw !== 'string') return null;
+	const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+	return clean.length === 8 ? clean : null;
+}
+
+export function formatShortCode(code: string): string {
+	return code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+}
+
+function lookupWikiByHalftoken(ctx: ServerContext, halftoken: unknown) {
+	if (typeof halftoken !== 'string' || !HALFTOKEN_RE.test(halftoken)) return null;
+	return ctx.db.getWikiByPrefix(halftoken) || null;
+}
+
+export async function handlePairingInit(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const { ephPubA } = data;
+	if (typeof ephPubA !== 'string' || !(await isValidP256EcdhSpkiPublicKey(ephPubA))) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const nowMs = Date.now();
+	const sessionId = encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+	const shortCode = generateShortCode();
+	const expiresAt = nowMs + PAIRING_SESSION_TTL_MS;
+
+	const created = ctx.db.createPairingSession(
+		{
+			session_id: sessionId,
+			token: auth.token,
+			short_code: shortCode,
+			flow_type: 'trusted_init',
+			eph_pub_a: ephPubA,
+			eph_pub_b: null,
+			device_id_b: null,
+			device_pub_b: null,
+			device_hint: null,
+			enc_payload: null,
+			status: 'pending',
+			created_at: nowMs,
+			expires_at: expiresAt,
+		},
+		MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI,
+	);
+	if (!created.ok) {
+		return Response.json(
+			{ error: created.reason === 'limit' ? 'ELIMIT' : 'EPROTO' },
+			{ headers: ctx.corsHeaders(), status: created.reason === 'limit' ? 429 : 400 },
+		);
+	}
+	return Response.json(
+		{
+			ok: true,
+			sessionId,
+			shortCode: formatShortCode(shortCode),
+			expiresAt,
+		},
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export async function handlePairingRequestCreate(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	if (!checkPairingIpRateLimit(headers)) {
+		return Response.json(
+			{ error: 'ERATELIMIT' },
+			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
+		);
+	}
+	const wiki = lookupWikiByHalftoken(ctx, data.halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const { deviceIdB, devicePubB, ephPubB, deviceHint } = data;
+	if (
+		typeof deviceIdB !== 'string' || !DEVICE_ID_RE.test(deviceIdB) ||
+		typeof devicePubB !== 'string' || !(await isValidP256SpkiPublicKey(devicePubB)) ||
+		typeof ephPubB !== 'string' || !(await isValidP256EcdhSpkiPublicKey(ephPubB)) ||
+		(deviceHint !== undefined && deviceHint !== null &&
+			(typeof deviceHint !== 'string' || deviceHint.length > 128))
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const nowMs = Date.now();
+	const sessionId = encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+	const shortCode = generateShortCode();
+	const expiresAt = nowMs + PAIRING_SESSION_TTL_MS;
+
+	const created = ctx.db.createPairingSession(
+		{
+			session_id: sessionId,
+			token: wiki.token,
+			short_code: shortCode,
+			flow_type: 'new_device_init',
+			eph_pub_a: null,
+			eph_pub_b: ephPubB,
+			device_id_b: deviceIdB,
+			device_pub_b: devicePubB,
+			device_hint: typeof deviceHint === 'string' ? deviceHint.trim().slice(0, 128) : null,
+			enc_payload: null,
+			status: 'claimed',
+			created_at: nowMs,
+			expires_at: expiresAt,
+		},
+		MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI,
+	);
+	if (!created.ok) {
+		return Response.json(
+			{ error: created.reason === 'limit' ? 'ELIMIT' : 'EPROTO' },
+			{ headers: ctx.corsHeaders(), status: created.reason === 'limit' ? 429 : 400 },
+		);
+	}
+	// Pull-only by design: do NOT broadcast unsolicited SSE popup to Device A.
+	return Response.json(
+		{
+			ok: true,
+			sessionId,
+			shortCode: formatShortCode(shortCode),
+			expiresAt,
+		},
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export async function handlePairingClaim(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	if (!checkPairingIpRateLimit(headers)) {
+		return Response.json(
+			{ error: 'ERATELIMIT' },
+			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
+		);
+	}
+	const wiki = lookupWikiByHalftoken(ctx, data.halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const { sessionId, shortCode, deviceIdB, devicePubB, ephPubB, deviceHint } = data;
+	if (
+		typeof deviceIdB !== 'string' || !DEVICE_ID_RE.test(deviceIdB) ||
+		typeof devicePubB !== 'string' || !(await isValidP256SpkiPublicKey(devicePubB)) ||
+		typeof ephPubB !== 'string' || !(await isValidP256EcdhSpkiPublicKey(ephPubB)) ||
+		(deviceHint !== undefined && deviceHint !== null &&
+			(typeof deviceHint !== 'string' || deviceHint.length > 128))
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const nowMs = Date.now();
+	ctx.db.deleteExpiredPairingSessions(nowMs);
+	let session = typeof sessionId === 'string' && sessionId.length >= 8
+		? ctx.db.getPairingSession(sessionId)
+		: undefined;
+	if (!session && shortCode !== undefined) {
+		const norm = normalizeShortCode(shortCode);
+		if (norm) {
+			session = ctx.db.getPairingSessionByCode(wiki.token, norm);
+		}
+	}
+	if (!session || session.token !== wiki.token || session.expires_at <= nowMs) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	if (session.attempts >= MAX_PAIRING_ATTEMPTS) {
+		return Response.json({ error: 'ERATELIMIT' }, { headers: ctx.corsHeaders(), status: 429 });
+	}
+	if (session.flow_type !== 'trusted_init' || session.status !== 'pending') {
+		ctx.db.incrementPairingAttempts(session.session_id);
+		return Response.json({ error: 'ECONFLICT' }, { headers: ctx.corsHeaders(), status: 409 });
+	}
+
+	const cleanHint = typeof deviceHint === 'string' ? deviceHint.trim().slice(0, 128) : null;
+	const claimed = ctx.db.claimPairingSession(session.session_id, {
+		eph_pub_b: ephPubB,
+		device_id_b: deviceIdB,
+		device_pub_b: devicePubB,
+		device_hint: cleanHint,
+	});
+	if (!claimed) {
+		return Response.json({ error: 'ECONFLICT' }, { headers: ctx.corsHeaders(), status: 409 });
+	}
+	ctx.sseBroker.notifyPairingRequest(wiki.token, session.session_id, cleanHint);
+	return Response.json(
+		{
+			ok: true,
+			sessionId: session.session_id,
+			ephPubA: session.eph_pub_a,
+			expiresAt: session.expires_at,
+		},
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export async function handlePairingStatus(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const nowMs = Date.now();
+	ctx.db.deleteExpiredPairingSessions(nowMs);
+	let session = typeof data.sessionId === 'string' && data.sessionId.length >= 8
+		? ctx.db.getPairingSession(data.sessionId)
+		: undefined;
+	if (!session && data.shortCode !== undefined) {
+		const norm = normalizeShortCode(data.shortCode);
+		if (norm) {
+			session = ctx.db.getPairingSessionByCode(auth.token, norm);
+		}
+	}
+	if (!session || session.token !== auth.token || session.expires_at <= nowMs) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	return Response.json(
+		{
+			ok: true,
+			sessionId: session.session_id,
+			shortCode: formatShortCode(session.short_code),
+			flowType: session.flow_type,
+			status: session.status,
+			ephPubA: session.eph_pub_a ?? null,
+			ephPubB: session.eph_pub_b ?? null,
+			deviceIdB: session.device_id_b ?? null,
+			devicePubB: session.device_pub_b ?? null,
+			deviceHint: session.device_hint ?? null,
+			expiresAt: session.expires_at,
+		},
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export async function handlePairingApprove(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
+	if (!auth.ok) return auth.response;
+
+	const { sessionId, encPayload, ephPubA, hasDekPayload, encMetaIv, encMetaCt } = data;
+	const includeDek = hasDekPayload === true;
+	if (includeDek) {
+		const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
+		if (!stepUp.ok) return stepUp.response;
+	}
+	if (
+		typeof sessionId !== 'string' || sessionId.length < 8 ||
+		typeof encPayload !== 'string' || encPayload.length === 0 || encPayload.length > MAX_ENC_PAYLOAD_BYTES ||
+		(ephPubA !== undefined && ephPubA !== null &&
+			(typeof ephPubA !== 'string' || !(await isValidP256EcdhSpkiPublicKey(ephPubA))))
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
+	if (!meta.ok) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const nowMs = Date.now();
+	let errResp: Response | null = null;
+	let approvedDeviceId = '';
+
+	ctx.db.transaction(() => {
+		const session = ctx.db.getPairingSession(sessionId);
+		if (!session || session.token !== auth.token || session.expires_at <= nowMs) {
+			errResp = Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+			return;
+		}
+		if (session.status !== 'claimed' || !session.device_id_b || !session.device_pub_b) {
+			errResp = Response.json({ error: 'ECONFLICT' }, { headers: ctx.corsHeaders(), status: 409 });
+			return;
+		}
+		if (session.flow_type === 'new_device_init' && typeof ephPubA !== 'string') {
+			errResp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+			return;
+		}
+		const upsertRes = ctx.db.upsertWikiDevice({
+			token: auth.token,
+			device_id: session.device_id_b,
+			public_key: session.device_pub_b,
+			enc_meta_iv: meta.iv,
+			enc_meta_ct: meta.ct,
+			push_endpoint: null,
+			created_at: nowMs,
+			last_seen_at: nowMs,
+		});
+		if (!upsertRes.ok) {
+			errResp = Response.json(
+				{ error: upsertRes.reason === 'revoked' ? 'EDEVICEREVOKED' : 'ELIMIT' },
+				{ headers: ctx.corsHeaders(), status: upsertRes.reason === 'revoked' ? 403 : 400 },
+			);
+			return;
+		}
+		const ok = ctx.db.approvePairingSession(sessionId, {
+			eph_pub_a: typeof ephPubA === 'string' ? ephPubA : null,
+			enc_payload: encPayload,
+			has_dek_payload: includeDek ? 1 : 0,
+			expires_at: nowMs + PAIRING_APPROVED_TTL_MS,
+		});
+		if (!ok) {
+			errResp = Response.json({ error: 'ECONFLICT' }, { headers: ctx.corsHeaders(), status: 409 });
+			return;
+		}
+		approvedDeviceId = session.device_id_b;
+	});
+
+	if (errResp) return errResp;
+	return Response.json(
+		{ ok: true, sessionId, deviceId: approvedDeviceId },
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}
+
+export async function handlePairingComplete(
+	ctx: ServerContext,
+	data: Record<string, unknown>,
+	headers?: Headers,
+): Promise<Response> {
+	if (!checkPairingIpRateLimit(headers)) {
+		return Response.json(
+			{ error: 'ERATELIMIT' },
+			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
+		);
+	}
+	const wiki = lookupWikiByHalftoken(ctx, data.halftoken);
+	if (!wiki) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const { sessionId, deviceIdB } = data;
+	if (
+		typeof sessionId !== 'string' || sessionId.length < 8 ||
+		typeof deviceIdB !== 'string' || !DEVICE_ID_RE.test(deviceIdB)
+	) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	const proofHeader = headers?.get('x-tiddlypwa-device-proof') || '';
+	const proofMeta = getRequestProofMeta(headers);
+	if (!proofHeader || !proofMeta) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	const nowMs = Date.now();
+	const current = ctx.db.getPairingSession(sessionId);
+	if (
+		!current || current.token !== wiki.token || current.expires_at <= nowMs ||
+		current.device_id_b !== deviceIdB || !current.device_pub_b
+	) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	const proofResult = await verifyDeviceProof(
+		proofHeader,
+		current.device_pub_b,
+		proofMeta,
+		ctx.jtiReplayCache,
+	);
+	if (!proofResult.ok) {
+		const status = proofResult.reason === 'EPROTO' ? 400 : 401;
+		return Response.json({ error: proofResult.reason }, { headers: ctx.corsHeaders(), status });
+	}
+	if (proofResult.claims.dev !== deviceIdB) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+	if (current.status !== 'approved') {
+		return Response.json(
+			{ ok: true, status: current.status, expiresAt: current.expires_at },
+			{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		);
+	}
+	const consumed = ctx.db.consumePairingSession(sessionId, deviceIdB, nowMs);
+	if (!consumed || !consumed.enc_payload) {
+		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+	}
+	return Response.json(
+		{
+			ok: true,
+			status: 'approved',
+			ephPubA: consumed.eph_pub_a ?? null,
+			encPayload: consumed.enc_payload,
+			hasDekPayload: Boolean(consumed.has_dek_payload),
+		},
+		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+	);
+}

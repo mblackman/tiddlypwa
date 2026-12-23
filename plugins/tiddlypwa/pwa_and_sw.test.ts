@@ -706,13 +706,13 @@ Deno.test('Phase 3 SW hardening: swMeta persists activeAppEtag across SW restart
 	const debugReplies: Array<Record<string, unknown>> = [];
 	const waits2: Promise<unknown>[] = [];
 	listeners2.get('message')![0]({
-		data: { protocolVersion: 2, op: 'debug-state' },
+		data: { protocolVersion: 3, op: 'debug-state' },
 		ports: [{ postMessage: (m: Record<string, unknown>) => debugReplies.push(m) }],
 		waitUntil: (p: Promise<unknown>) => waits2.push(p),
 	});
 	await Promise.all(waits2);
 	assertEquals(debugReplies.length, 1);
-	assertEquals(debugReplies[0].protocolVersion, 2);
+	assertEquals(debugReplies[0].protocolVersion, 3);
 	assertEquals(debugReplies[0].activeAppEtag, '"etag-v7-b"');
 
 	// Protocol mismatch guard: stale client sending protocolVersion=1 gets EPROTOCOL_MISMATCH + refresh broadcast
@@ -727,7 +727,7 @@ Deno.test('Phase 3 SW hardening: swMeta persists activeAppEtag across SW restart
 	assertEquals(mismatchReplies.length, 1);
 	assertEquals(mismatchReplies[0].ok, false);
 	assertEquals(mismatchReplies[0].error, 'EPROTOCOL_MISMATCH');
-	assertEquals(mismatchReplies[0].protocolVersion, 2);
+	assertEquals(mismatchReplies[0].protocolVersion, 3);
 	assertEquals(mismatchReplies[0].reloadRequired, true);
 	assert(
 		broadcasts2.some((b) =>

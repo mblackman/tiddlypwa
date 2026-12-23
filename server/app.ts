@@ -1,5 +1,13 @@
 import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Wiki } from './data.d.ts';
+import {
+	attachRequestProofMeta,
+	type DeviceProofClaims,
+	getRequestProofMeta,
+	JtiReplayCache,
+	parseDeviceProofHeader,
+	verifyDeviceProof,
+} from './device_proof.ts';
 import { createShareRouteHandlers, type ShareDatastore } from './share_routes.ts';
 import { SseBroker } from './sse.ts';
 import { getOrCreateVapidKeys, type VapidKeys } from './webpush.ts';
@@ -10,12 +18,8 @@ import {
 	type DefaultAppFile,
 	DEVICE_ID_RE,
 	DEVICE_LAST_SEEN_THROTTLE_MS,
-	DEVICE_SECRET_MAX_LEN,
-	DEVICE_SECRET_MIN_LEN,
-	extractDeviceCredentials,
-	hashDeviceSecret,
 	normalizeBasepath,
-	readJsonBounded,
+	readRawAndJsonBounded,
 	requireWikiAndDeviceAuth,
 	type ServerContext,
 } from './routes/context.ts';
@@ -37,6 +41,14 @@ import {
 	handleDeviceRevoke,
 	PairingTicketStore,
 } from './routes/devices.ts';
+import {
+	handlePairingApprove,
+	handlePairingClaim,
+	handlePairingComplete,
+	handlePairingInit,
+	handlePairingRequestCreate,
+	handlePairingStatus,
+} from './routes/pairing.ts';
 import {
 	handlePushInfo,
 	handlePushSubscribe,
@@ -83,6 +95,12 @@ const RPC_HANDLERS: Record<string, RpcHandler> = {
 	device_list: (ctx, data, headers) => handleDeviceList(ctx, data, headers),
 	device_rename: (ctx, data, headers) => handleDeviceRename(ctx, data, headers),
 	device_revoke: (ctx, data, headers) => handleDeviceRevoke(ctx, data, headers),
+	pairing_init: (ctx, data, headers) => handlePairingInit(ctx, data, headers),
+	pairing_request_create: (ctx, data, headers) => handlePairingRequestCreate(ctx, data, headers),
+	pairing_claim: (ctx, data, headers) => handlePairingClaim(ctx, data, headers),
+	pairing_status: (ctx, data, headers) => handlePairingStatus(ctx, data, headers),
+	pairing_approve: (ctx, data, headers) => handlePairingApprove(ctx, data, headers),
+	pairing_complete: (ctx, data, headers) => handlePairingComplete(ctx, data, headers),
 };
 
 export class TiddlyPWASyncApp implements ServerContext {
@@ -95,6 +113,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 	maxBodyBytes: number;
 	corsOrigin: string;
 	sseBroker: SseBroker;
+	get jtiReplayCache(): JtiReplayCache {
+		return this.#jtiReplayCache;
+	}
 	shareRoutes: ReturnType<typeof createShareRouteHandlers>;
 	defaultAppFiles: Map<string, DefaultAppFile> = new Map();
 	defaultAppVersion = '5.4.1';
@@ -106,6 +127,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 	#adminGuard = new AdminAuthGuard();
 	#pairingTickets = new PairingTicketStore();
+	#jtiReplayCache = new JtiReplayCache();
 	#shutdownCtrl = new AbortController();
 
 	constructor(
@@ -211,63 +233,106 @@ export class TiddlyPWASyncApp implements ServerContext {
 		return this.#pairingTickets.consume(ticket, token);
 	}
 
-	checkDeviceAuth(
+	async checkDeviceAuth(
 		wiki: Wiki,
 		data?: Record<string, unknown>,
 		headers?: Headers,
 		options: { allowUnregistered?: boolean } = {},
-	): { ok: true; deviceId?: string } | { ok: false; response: Response } {
-		const { deviceId, deviceSecret } = extractDeviceCredentials(data, headers);
+	): Promise<{ ok: true; deviceId?: string; proofClaims?: DeviceProofClaims } | { ok: false; response: Response }> {
 		const allowUnregistered = Boolean(options.allowUnregistered);
+		const proofHeader = headers?.get('x-tiddlypwa-device-proof')?.trim();
+		const hasLegacySecret = Boolean(
+			headers?.get('x-tiddlypwa-device-secret') || typeof data?.deviceSecret === 'string',
+		);
 
-		if (deviceId) {
-			if (!DEVICE_ID_RE.test(deviceId)) {
+		if (hasLegacySecret && !proofHeader) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'EUPGRADEREQUIRED' }, { headers: this.corsHeaders(), status: 426 }),
+			};
+		}
+
+		if (!proofHeader) {
+			if (allowUnregistered) return { ok: true };
+			return {
+				ok: false,
+				response: Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: this.corsHeaders(), status: 403 }),
+			};
+		}
+
+		const parsed = parseDeviceProofHeader(proofHeader);
+		if (!parsed || !DEVICE_ID_RE.test(parsed.claims.dev)) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 }),
+			};
+		}
+		const deviceId = parsed.claims.dev;
+		const device = this.db.getWikiDevice(wiki.token, deviceId);
+		if (!device) {
+			if (allowUnregistered) return { ok: true, deviceId };
+			return {
+				ok: false,
+				response: Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: this.corsHeaders(), status: 403 }),
+			};
+		}
+		if (device.revoked_at !== null && device.revoked_at !== undefined) {
+			return {
+				ok: false,
+				response: Response.json(
+					{ error: 'EDEVICEREVOKED', wipeRequested: Boolean(device.wipe_requested) },
+					{ headers: this.corsHeaders(), status: 403 },
+				),
+			};
+		}
+
+		const expectedMeta = getRequestProofMeta(headers) || {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: typeof data?.op === 'string' ? data.op : '',
+			bodyHash: '',
+		};
+		const verified = await verifyDeviceProof(proofHeader, device.public_key, expectedMeta, this.#jtiReplayCache);
+		if (!verified.ok) {
+			if (verified.reason === 'ETIMESYNC') {
+				return {
+					ok: false,
+					response: Response.json(
+						{ error: 'ETIMESYNC' },
+						{ headers: this.corsHeaders({ 'x-server-time': String(Date.now()) }), status: 401 },
+					),
+				};
+			}
+			if (verified.reason === 'EREPLAY') {
+				return {
+					ok: false,
+					response: Response.json({ error: 'EREPLAY' }, { headers: this.corsHeaders(), status: 401 }),
+				};
+			}
+			if (verified.reason === 'EPROTO') {
 				return {
 					ok: false,
 					response: Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 }),
 				};
 			}
-			const device = this.db.getWikiDevice(wiki.token, deviceId);
-			if (!device) {
-				if (allowUnregistered) return { ok: true, deviceId };
-				return {
-					ok: false,
-					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-				};
-			}
-			if (device.revoked_at !== null && device.revoked_at !== undefined) {
-				return {
-					ok: false,
-					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-				};
-			}
-			if (
-				!deviceSecret ||
-				deviceSecret.length < DEVICE_SECRET_MIN_LEN ||
-				deviceSecret.length > DEVICE_SECRET_MAX_LEN ||
-				!constantTimeEqual(hashDeviceSecret(deviceSecret), device.device_secret_hash)
-			) {
-				return {
-					ok: false,
-					response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-				};
-			}
-			this.db.touchWikiDeviceLastSeen(wiki.token, deviceId, Date.now(), DEVICE_LAST_SEEN_THROTTLE_MS);
-			return { ok: true, deviceId };
+			return {
+				ok: false,
+				response: Response.json({ error: 'EDEVICEREVOKED', wipeRequested: false }, {
+					headers: this.corsHeaders(),
+					status: 403,
+				}),
+			};
 		}
 
-		if (allowUnregistered) return { ok: true };
-		return {
-			ok: false,
-			response: Response.json({ error: 'EDEVICEREVOKED' }, { headers: this.corsHeaders(), status: 403 }),
-		};
+		this.db.touchWikiDeviceLastSeen(wiki.token, deviceId, Date.now(), DEVICE_LAST_SEEN_THROTTLE_MS);
+		return { ok: true, deviceId, proofClaims: verified.claims };
 	}
 
 	#methodNotAllowed(allow: string): Response {
 		return new Response(null, { status: 405, headers: { ...this.corsHeaders(), allow } });
 	}
 
-	#handleEvents(req: Request): Response {
+	async #handleEvents(req: Request): Promise<Response> {
 		if (req.method === 'OPTIONS') return this.preflightResp('GET, OPTIONS');
 		if (req.method !== 'GET') return this.#methodNotAllowed('GET, OPTIONS');
 
@@ -300,7 +365,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return Response.json({ error: 'EAUTH' }, { headers: this.corsHeaders(), status: 401 });
 		}
 
-		const devCheck = this.checkDeviceAuth(wiki, undefined, req.headers);
+		attachRequestProofMeta(req.headers, {
+			method: 'GET',
+			pathname: `${this.basepath}${url.pathname}`,
+			op: 'sse',
+			bodyHash: '',
+		});
+		const devCheck = await this.checkDeviceAuth(wiki, undefined, req.headers);
 		if (!devCheck.ok) return devCheck.response;
 
 		const abortSignal = AbortSignal.any([this.#shutdownCtrl.signal, req.signal]);
@@ -338,8 +409,11 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
 		let rawData: unknown;
+		let bodyHash = '';
 		try {
-			rawData = await readJsonBounded(req, this.maxBodyBytes);
+			const parsed = await readRawAndJsonBounded(req, this.maxBodyBytes);
+			rawData = parsed.data;
+			bodyHash = parsed.bodyHash;
 		} catch (e) {
 			if (e instanceof BodyTooLargeError) {
 				return Response.json({ error: 'ETOOLARGE' }, { headers: this.corsHeaders(), status: 413 });
@@ -353,11 +427,17 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (data.tiddlypwa !== 1 || typeof data.op !== 'string' || !data.op) {
 			return Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
 		}
+		attachRequestProofMeta(req.headers, {
+			method: 'POST',
+			pathname: `${this.basepath}${new URL(req.url).pathname}`,
+			op: data.op,
+			bodyHash,
+		});
 		if (ADMIN_OPS.has(data.op)) {
 			return await handleAdminRpc(this, this.#adminGuard, data.op, data, req, info);
 		}
 		if (data.op === 'share_create' || data.op === 'share_list' || data.op === 'share_revoke') {
-			const auth = requireWikiAndDeviceAuth(this, data, req.headers);
+			const auth = await requireWikiAndDeviceAuth(this, data, req.headers);
 			if (!auth.ok) return auth.response;
 			return this.shareRoutes.handleRpc(data.op, auth.token, data) ??
 				Response.json({ error: 'EPROTO' }, { headers: this.corsHeaders(), status: 400 });
@@ -397,7 +477,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			}
 
 			if (PAT_EVENTS.test(effectiveReq.url)) {
-				return this.#handleEvents(effectiveReq);
+				return await this.#handleEvents(effectiveReq);
 			}
 
 			const appMatch = PAT_APP_FILE.exec(effectiveReq.url);

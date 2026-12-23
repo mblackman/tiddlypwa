@@ -214,16 +214,11 @@ Deno.test('Milestone 0: handleUpgradeRequired and rpcToServer handle HTTP 426 EU
 	}
 });
 
-Deno.test('Milestone 0: deviceStorageKey aligns to scopePath and migrates legacy location.pathname entry', () => {
+Deno.test('Deploy 2: ensureLocalDeviceIdentity creates non-extractable ECDSA P-256 keypair in IDB and cleans legacy localStorage', async () => {
 	const wiki = makeMockWiki();
 	const storageMap = new Map<string, string>();
-	const legacyIdentity = {
-		deviceId: 'legacy-device-id-1234',
-		deviceSecret: 'legacy-device-secret-0123456789abcdef',
-		deviceName: 'Firefox on Linux',
-		platform: 'Firefox on Linux',
-	};
-	storageMap.set('tiddlypwa-device:/wiki/app.html', JSON.stringify(legacyIdentity));
+	storageMap.set('tiddlypwa-device:/wiki/app.html', JSON.stringify({ deviceId: 'old', deviceSecret: 'old-secret' }));
+	let storedDevice: Record<string, unknown> | null = null;
 
 	const origLocation = globalThis.location;
 	const origLocalStorage = globalThis.localStorage;
@@ -244,12 +239,21 @@ Deno.test('Milestone 0: deviceStorageKey aligns to scopePath and migrates legacy
 		const host = {
 			wiki,
 			getScopePath: () => '/wiki/',
+			store: {
+				getDevice: () => Promise.resolve(storedDevice),
+				putDevice: (rec: Record<string, unknown>) => {
+					storedDevice = rec;
+					return Promise.resolve();
+				},
+			},
 		} as unknown as PwaStorageHost;
 		assertEquals(deviceStorageKey(host), 'tiddlypwa-device:/wiki/');
-		const loaded = ensureLocalDeviceIdentity(host);
-		assertEquals(loaded.deviceId, legacyIdentity.deviceId);
-		assertEquals(loaded.deviceSecret, legacyIdentity.deviceSecret);
-		assert(storageMap.has('tiddlypwa-device:/wiki/'));
+		const loaded = await ensureLocalDeviceIdentity(host);
+		assert(loaded.deviceId.length >= 16);
+		assert(loaded.publicKeySpkiB64.length >= 64);
+		assertEquals(loaded.keyPair.privateKey.extractable, false);
+		assert(storedDevice !== null);
+		assertEquals(storageMap.has('tiddlypwa-device:/wiki/app.html'), false);
 	} finally {
 		Object.defineProperty(globalThis, 'location', { value: origLocation, configurable: true });
 		Object.defineProperty(globalThis, 'localStorage', { value: origLocalStorage, configurable: true });
@@ -346,7 +350,8 @@ Deno.test('Milestone 0: verifyAuthWithServer delegates HTTP 426 to handleUpgrade
 	const host = {
 		mackey: await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
 		titlehash: () => Promise.resolve(new ArrayBuffer(32)),
-		getDeviceAuthHeaders: () => ({}),
+		buildSignedDeviceHeaders: () =>
+			Promise.resolve({ 'X-TiddlyPWA-Device-Id': 'dev-1', 'X-TiddlyPWA-Device-Proof': 'p.s' }),
 		handleUpgradeRequired: () => {
 			upgradeCalled = true;
 		},

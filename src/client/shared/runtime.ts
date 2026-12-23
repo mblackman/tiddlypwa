@@ -9,12 +9,16 @@ import type { IdbStore, PrimarySyncServerRecord, TiddlerIdbRecord } from '../sto
 import type { BroadcastEvent, SseClient, TabCoordinator } from '../sync/tab-coord.ts';
 import type { Tw5Global, Tw5Tiddler, Tw5Wiki } from '../tw5/tw5-bridge.ts';
 
-export const SW_PROTOCOL_VERSION = 2;
+export const SW_PROTOCOL_VERSION = 3;
 
 export const KNOWN_ERRORS: Record<string, string> = {
 	EAUTH: 'Wrong password, salt, and/or sync token',
 	EPROTO: 'Protocol incompatibility',
 	EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
+	EDEVICEUNREGISTERED: 'This device is not registered on the sync server (EDEVICEUNREGISTERED)',
+	ESTEPUPREQUIRED: 'Vault step-up verification is required for this action (ESTEPUPREQUIRED)',
+	ETIMESYNC: 'Device clock is out of sync with the server (ETIMESYNC)',
+	EREPLAY: 'Request replay detected (EREPLAY)',
 	EUPGRADEREQUIRED: 'App update required to sync with this server (EUPGRADEREQUIRED)',
 	EPAIRINGREQUIRED: 'A pairing ticket is required to register a new device on this wiki (EPAIRINGREQUIRED)',
 	EFORBIDDEN: 'Operation forbidden on this server (EFORBIDDEN)',
@@ -248,11 +252,12 @@ export interface MergeEngineLike {
 
 export interface DeviceIdentity {
 	deviceId: string;
-	deviceSecret: string;
+	keyPair: CryptoKeyPair;
+	publicKeySpkiB64: string;
 	deviceName?: string;
 	name?: string;
 	platform: string;
-	createdAt?: string;
+	createdAt?: number | string;
 }
 
 export interface BiometricSessionRecord {
@@ -313,6 +318,7 @@ export interface BootstrapModalLike {
 	setTrustDeviceDefault?(checked: boolean): void;
 	setTrustDeviceVisible?(visible: boolean): void;
 	isTrustDeviceChecked?(): boolean;
+	enablePairWithExistingDevice?(onClick: () => void): void;
 	addTokenInput(
 		onChange: (evt: { target: { value: string } }) => void,
 		initial?: string | null,
@@ -361,6 +367,7 @@ export interface PwaStorageHost {
 	_pendingPairingTicket?: string | null;
 	_lastPairingTicket?: string | null;
 	_lastPairingTicketExpiresAt?: number;
+	_serverClockOffsetMs?: number;
 	syncAbort?: AbortController;
 
 	// Collections & caches
@@ -564,14 +571,24 @@ export interface PwaStorageHost {
 	stopRealtimeMonitor(reasonState?: string): void;
 	_startRealtimeMonitor(): Promise<void>;
 	ensureDeviceRegistered(server: PrimarySyncServerRecord): Promise<void>;
-	ensureLocalDeviceIdentity(): DeviceIdentity;
-	getDeviceAuthHeaders(): Record<string, string>;
-	handleDeviceRevoked(): void;
+	ensureLocalDeviceIdentity(): Promise<DeviceIdentity>;
+	buildSignedDeviceHeaders(opts: {
+		method: string;
+		url: string;
+		op: string;
+		bodyStr?: string;
+		stepUpDek?: Uint8Array<ArrayBuffer> | null;
+	}): Promise<Record<string, string>>;
+	handleDeviceRevoked(opts?: { wipeRequested?: boolean }): Promise<void> | void;
 	handleUpgradeRequired?(): void;
 	rpcToServer(
 		server: PrimarySyncServerRecord,
 		payload: Record<string, unknown>,
-		retriedDeviceAuth?: boolean,
+		opts?: boolean | {
+			retriedDeviceAuth?: boolean;
+			retriedTimeSync?: boolean;
+			stepUpDek?: Uint8Array<ArrayBuffer> | null;
+		},
 	): Promise<Record<string, unknown>>;
 	ensureInitialKeyEnvelopeUploaded(server: PrimarySyncServerRecord): Promise<void>;
 	sync(all?: boolean, options?: { keepalive?: boolean }): Promise<void> | undefined;

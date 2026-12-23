@@ -2,6 +2,7 @@ import { assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 import {
 	broadcastWikiPush,
 	createVapidAuthHeader,
@@ -168,19 +169,16 @@ Deno.test('App RPC: push_info, push_subscribe, push_test, push_unsubscribe, and 
 		return Promise.resolve(new Response(null, { status: 201 }));
 	};
 
-	const deviceId = 'dev_webpush_rpc_01';
-	const deviceSecret = 'secret-webpush-rpc-0001';
-	const api = (data: Record<string, unknown>) =>
-		app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({ tiddlypwa: 1, deviceId, deviceSecret, ...data }),
-			}),
-		).then((r) => r.json());
-
-	const { token } = await api({ op: 'create', atoken: 'test' });
+	const adminCreate = await app.handle(
+		new Request('http://example.com/tid.dly', {
+			method: 'POST',
+			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
+		}),
+	);
+	const { token } = await adminCreate.json();
 	const authcode = 'my-authcode';
-	await api({ op: 'device_register', token, authcode, deviceId, deviceSecret });
+	const dev = await registerTestDevice(app, token, authcode);
+	const api = (data: Record<string, unknown>) => postSignedRpc(app, dev, data).then((r) => r.json());
 
 	// 1. Subscribe device to push
 	const sub = await createMockBrowserSubscription('https://fcm.googleapis.com/fcm/send/dev1');
@@ -344,21 +342,7 @@ Deno.test('WebPush SSRF: push_subscribe and sendWebPushNotification reject http,
 	const tok = 'wiki-push-ssrf-token-1234567890123456';
 	db.createWiki(tok);
 	db.updateWikiAuthcode(tok, 'valid-auth');
-	const deviceId = 'dev_webpush_ssrf_01';
-	const deviceSecret = 'secret-webpush-ssrf-0001';
-	await app.handle(
-		new Request('http://example.com/tid.dly', {
-			method: 'POST',
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'device_register',
-				token: tok,
-				authcode: 'valid-auth',
-				deviceId,
-				deviceSecret,
-			}),
-		}),
-	);
+	const dev = await registerTestDevice(app, tok, 'valid-auth');
 	const sub = await createMockBrowserSubscription();
 
 	for (
@@ -371,20 +355,12 @@ Deno.test('WebPush SSRF: push_subscribe and sendWebPushNotification reject http,
 			'https://user:pass@fcm.googleapis.com/fcm/send/1',
 		]
 	) {
-		const res = await app.handle(
-			new Request('http://example.com/tid.dly', {
-				method: 'POST',
-				body: JSON.stringify({
-					tiddlypwa: 1,
-					op: 'push_subscribe',
-					token: tok,
-					authcode: 'valid-auth',
-					deviceId,
-					deviceSecret,
-					subscription: { endpoint: badEndpoint, keys: sub.keys },
-				}),
-			}),
-		);
+		const res = await postSignedRpc(app, dev, {
+			op: 'push_subscribe',
+			token: tok,
+			authcode: 'valid-auth',
+			subscription: { endpoint: badEndpoint, keys: sub.keys },
+		});
 		assertEquals(res.status, 400);
 		assertEquals(await res.json(), { error: 'EPROTO' });
 	}

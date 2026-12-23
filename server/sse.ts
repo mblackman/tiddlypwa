@@ -204,6 +204,19 @@ export class SseBroker {
 		return nextRev;
 	}
 
+	notifyPairingRequest(wikiId: string, sessionId: string, deviceHint?: string | null): void {
+		const subs = this.#subscribers.get(wikiId);
+		if (!subs || subs.size === 0) return;
+		const payload = JSON.stringify({
+			sessionId,
+			deviceHint: typeof deviceHint === 'string' ? deviceHint.slice(0, 128) : null,
+		});
+		const frame = utfenc.encode(`event: pairing_request\ndata: ${payload}\n\n`);
+		for (const sub of [...subs]) {
+			sub.send(frame);
+		}
+	}
+
 	disconnectClient(wikiId: string, deviceOrClientId: string): number {
 		if (!deviceOrClientId) return 0;
 		const subs = this.#subscribers.get(wikiId);
