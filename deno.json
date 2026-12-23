@@ -9,7 +9,7 @@
 		"bench:scale": "deno run -A scripts/bench_scale.ts",
 		"decrypt-backup": "deno run --allow-read --allow-write --allow-env scripts/decrypt_backup.ts",
 		"test:e2e": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts",
-		"test:e2e:smoke": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=chromium --project=firefox --grep @smoke",
+		"test:e2e:smoke": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=chromium --project=firefox --project=webkit --grep @smoke",
 		"test:e2e:chromium": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=chromium",
 		"test:e2e:firefox": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=firefox",
 		"test:e2e:webkit": "npm --prefix e2e exec -- playwright test --config=e2e/playwright.config.ts --project=webkit",

@@ -42,9 +42,9 @@ run_ops_cli() {
 				;;
 		esac
 	done
-	# SQLite VACUUM requires SQLITE_LIMIT_ATTACHED > 0, which Deno's node:sqlite only allows with unscoped fs flags
+	# SQLite VACUUM requires SQLITE_LIMIT_ATTACHED > 0, which Deno 2.9+ node:sqlite only allows with --allow-all
 	if [ -n "$NEEDS_VACUUM" ]; then
-		exec deno run --allow-env --allow-read --allow-write server/run.ts "$@"
+		exec deno run --allow-all server/run.ts "$@"
 	fi
 	exec deno run --allow-env --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
 }

@@ -1,5 +1,5 @@
 # Stage 1: Build the default TiddlyWiki app
-FROM --platform=$BUILDPLATFORM denoland/deno:2.9.7 AS builder
+FROM --platform=$BUILDPLATFORM denoland/deno:2.9.9 AS builder
 
 WORKDIR /build
 COPY deno.json deno.lock ./
@@ -15,7 +15,7 @@ COPY scripts/ ./scripts/
 RUN deno task build:all
 
 # Stage 2: Production image
-FROM denoland/deno:2.9.7
+FROM denoland/deno:2.9.9
 
 WORKDIR /app
 

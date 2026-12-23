@@ -828,7 +828,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			}
 			await new Promise((resolve) => setTimeout(resolve, 0));
 		}
-		private async _activateWaitingServiceWorker(timeoutMs = 2000): Promise<void> {
+		private async _activateWaitingServiceWorker(timeoutMs = 4000): Promise<void> {
 			if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker) {
 				return;
 			}
@@ -849,17 +849,24 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 					if (done) return;
 					done = true;
 					clearTimeout(timer);
-					sw.removeEventListener?.('controllerchange', onControllerChange);
+					sw.removeEventListener?.('controllerchange', onCheck);
+					waiting.removeEventListener?.('statechange', onCheck);
 					resolve();
 				};
-				const onControllerChange = () => finish();
+				const onCheck = () => {
+					if (waiting.state === 'activated' || waiting.state === 'redundant') {
+						finish();
+					}
+				};
 				const timer = setTimeout(finish, timeoutMs);
-				sw.addEventListener?.('controllerchange', onControllerChange);
+				sw.addEventListener?.('controllerchange', onCheck);
+				waiting.addEventListener?.('statechange', onCheck);
 				try {
 					waiting.postMessage({ op: 'skip-waiting' });
 				} catch (_e) {
 					finish();
 				}
+				onCheck();
 			});
 		}
 		private async _reloadAfterFlush(timeoutMs = 60_000): Promise<void> {

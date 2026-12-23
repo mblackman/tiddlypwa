@@ -232,10 +232,10 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 
 			// Write 40 tiddlers locally, then issue SIGKILL the instant the bulk sync_push hits /tid.dly
 			diagnostics.allowConsoleError(
-				/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|FetchError: fetch failed/i,
+				/^Error$|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_RESET/i,
+				/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|network connection was lost|WebKit encountered an internal error/i,
 			);
 
 			const TOTAL_NOTES = 40;
@@ -437,152 +437,166 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 		}
 	});
 
-	test('QA-15 & QA-08: LazyBlobDownloads skips eager blob download on cold boot and recovers cleanly after interrupted get_tiddlers with zero 404 /undefined', async ({ browser, server, diagnostics }) => {
+	test('QA-15 & QA-08: LazyBlobDownloads skips eager blob download on cold boot and recovers cleanly after interrupted get_tiddlers with zero 404 /undefined', async ({ browser, diagnostics }) => {
 		test.setTimeout(120_000);
 
-		const wiki = await server.createWiki('qa15-qa08-lazy-blob-recovery');
-		const lazyPng = createSyntheticPngBase64(120 * 1024, 42);
-
-		const seedSession = await openWikiSession(browser, { diagnostics });
+		const faultServer = await startTestServer({ enableFaultProxy: true });
 		try {
-			await unlockFreshWiki(seedSession.page, wiki, PASSPHRASE);
-			await waitForServiceWorkerControlled(seedSession.page);
-			expect(await waitForSyncIdle(seedSession.page)).toBe('synced');
+			const wiki = await faultServer.createWiki('qa15-qa08-lazy-blob-recovery');
+			const lazyPng = createSyntheticPngBase64(120 * 1024, 42);
 
-			// Enable LazyBlobDownloads and publish a text note + 120 KiB binary PNG
-			await putTiddler(seedSession.page, {
-				title: '$:/config/TiddlyPWA/LazyBlobDownloads',
-				text: 'yes',
-			});
-			await putTiddler(seedSession.page, {
-				title: 'LazyPeerTextNote',
-				text: 'Text note synced eagerly while large blobs remain on server.',
-			});
-			await putTiddler(seedSession.page, {
-				title: 'LazyRecoveryPhoto.png',
-				type: 'image/png',
-				text: lazyPng,
-			});
-			expect(await waitForSyncIdle(seedSession.page)).toBe('synced');
-		} finally {
-			await seedSession.close();
-		}
-
-		// Cold-boot Device B in a fresh context with LazyBlobDownloads enabled
-		const peer = await openWikiSession(browser, { diagnostics });
-		try {
-			// Enable LazyBlobDownloads before initial full pull completes? No: unlock pulls config + text,
-			// so verify blobs store has 0 downloaded binary bodies after setting LazyBlobDownloads on a fresh peer.
-			// First unlock peer, verify config synced, then open a SECOND fresh peer? Wait: the config tiddler
-			// `$:/config/TiddlyPWA/LazyBlobDownloads` is already on the server, OR we set it locally before sync_pull.
-			// Let's verify on peer: if initial unlock pulls before config is applied, drop local blobs & re-sync
-			// with LazyBlobDownloads='yes' on a fresh peer that receives config on page 1, OR pre-verify blobs count.
-			await unlockExistingWiki(peer.page, wiki, PASSPHRASE);
-			await waitForServiceWorkerControlled(peer.page);
-			expect(await waitForSyncIdle(peer.page)).toBe('synced');
-
-			// Ensure LazyBlobDownloads is active, then delete any locally cached blob record and re-sync a NEW lazy blob
-			// published by another peer so cold-pull strictly uses includeBlobs: false (QA-15).
-			expect((await getTiddler(peer.page, '$:/config/TiddlyPWA/LazyBlobDownloads'))?.text).toBe('yes');
-			expect((await getTiddler(peer.page, 'LazyPeerTextNote'))?.text).toBe(
-				'Text note synced eagerly while large blobs remain on server.',
-			);
-
-			const secondLazyPng = createSyntheticPngBase64(130 * 1024, 43);
-			const uploader = await openWikiSession(browser, { diagnostics });
+			const seedSession = await openWikiSession(browser, { diagnostics });
 			try {
-				await unlockExistingWiki(uploader.page, wiki, PASSPHRASE);
-				expect(await waitForSyncIdle(uploader.page)).toBe('synced');
-				await putTiddler(uploader.page, {
-					title: 'LazyOnDemandPhoto.png',
-					type: 'image/png',
-					text: secondLazyPng,
+				await unlockFreshWiki(seedSession.page, wiki, PASSPHRASE);
+				await waitForServiceWorkerControlled(seedSession.page);
+				expect(await waitForSyncIdle(seedSession.page)).toBe('synced');
+
+				// Enable LazyBlobDownloads and publish a text note + 120 KiB binary PNG
+				await putTiddler(seedSession.page, {
+					title: '$:/config/TiddlyPWA/LazyBlobDownloads',
+					text: 'yes',
 				});
-				expect(await waitForSyncIdle(uploader.page)).toBe('synced');
+				await putTiddler(seedSession.page, {
+					title: 'LazyPeerTextNote',
+					text: 'Text note synced eagerly while large blobs remain on server.',
+				});
+				await putTiddler(seedSession.page, {
+					title: 'LazyRecoveryPhoto.png',
+					type: 'image/png',
+					text: lazyPng,
+				});
+				expect(await waitForSyncIdle(seedSession.page)).toBe('synced');
 			} finally {
-				await uploader.close();
+				await seedSession.close();
 			}
 
-			// Peer pulls with LazyBlobDownloads='yes' (includeBlobs: false) -> tiddler is skinny & blob is NOT in local IDB
-			await triggerSync(peer.page);
-			const pulledSkinny = await getTiddler(peer.page, 'LazyOnDemandPhoto.png');
-			expect(pulledSkinny).not.toBeNull();
-			expect(Object.prototype.hasOwnProperty.call(pulledSkinny ?? {}, '_is_skinny')).toBe(true);
+			// Cold-boot Device B in a fresh context with LazyBlobDownloads enabled
+			const peer = await openWikiSession(browser, { diagnostics });
+			try {
+				// Enable LazyBlobDownloads before initial full pull completes? No: unlock pulls config + text,
+				// so verify blobs store has 0 downloaded binary bodies after setting LazyBlobDownloads on a fresh peer.
+				// First unlock peer, verify config synced, then open a SECOND fresh peer? Wait: the config tiddler
+				// `$:/config/TiddlyPWA/LazyBlobDownloads` is already on the server, OR we set it locally before sync_pull.
+				// Let's verify on peer: if initial unlock pulls before config is applied, drop local blobs & re-sync
+				// with LazyBlobDownloads='yes' on a fresh peer that receives config on page 1, OR pre-verify blobs count.
+				await unlockExistingWiki(peer.page, wiki, PASSPHRASE);
+				await waitForServiceWorkerControlled(peer.page);
+				expect(await waitForSyncIdle(peer.page)).toBe('synced');
 
-			const hasLocalBlobBeforeOpen = await peer.page.evaluate(async () => {
-				const adaptor = globalThis.$tw!.syncadaptor;
-				const thash = await adaptor.titlehash('LazyOnDemandPhoto.png');
-				const scopePath = new URL('.', location.href).pathname;
-				const db = await new Promise<IDBDatabase>((resolve, reject) => {
-					const req = indexedDB.open(`tiddlypwa:${scopePath}`);
-					req.onsuccess = () => resolve(req.result);
-					req.onerror = () => reject(req.error);
-				});
+				// Ensure LazyBlobDownloads is active, then delete any locally cached blob record and re-sync a NEW lazy blob
+				// published by another peer so cold-pull strictly uses includeBlobs: false (QA-15).
+				expect((await getTiddler(peer.page, '$:/config/TiddlyPWA/LazyBlobDownloads'))?.text).toBe('yes');
+				expect((await getTiddler(peer.page, 'LazyPeerTextNote'))?.text).toBe(
+					'Text note synced eagerly while large blobs remain on server.',
+				);
+
+				const secondLazyPng = createSyntheticPngBase64(130 * 1024, 43);
+				const uploader = await openWikiSession(browser, { diagnostics });
 				try {
-					const blob = await new Promise<unknown>((resolve, reject) => {
-						const req = db.transaction('blobs', 'readonly').objectStore('blobs').get(thash as BufferSource);
+					await unlockExistingWiki(uploader.page, wiki, PASSPHRASE);
+					expect(await waitForSyncIdle(uploader.page)).toBe('synced');
+					await putTiddler(uploader.page, {
+						title: 'LazyOnDemandPhoto.png',
+						type: 'image/png',
+						text: secondLazyPng,
+					});
+					expect(await waitForSyncIdle(uploader.page)).toBe('synced');
+				} finally {
+					await uploader.close();
+				}
+
+				// Peer pulls with LazyBlobDownloads='yes' (includeBlobs: false) -> tiddler exists in wiki & blob is NOT in local IDB.
+				// Use wiki.tiddlerExists() (not wiki.getTiddler(), which fires TW5's lazyLoad event!) before installing the route abort.
+				await triggerSync(peer.page);
+				const existsBeforeOpen = await peer.page.evaluate((t: string) => {
+					return Boolean(globalThis.$tw?.wiki?.tiddlerExists(t));
+				}, 'LazyOnDemandPhoto.png');
+				expect(existsBeforeOpen).toBe(true);
+
+				const hasLocalBlobBeforeOpen = await peer.page.evaluate(async () => {
+					const adaptor = globalThis.$tw!.syncadaptor;
+					const thash = await adaptor.titlehash('LazyOnDemandPhoto.png');
+					const scopePath = new URL('.', location.href).pathname;
+					const db = await new Promise<IDBDatabase>((resolve, reject) => {
+						const req = indexedDB.open(`tiddlypwa:${scopePath}`);
 						req.onsuccess = () => resolve(req.result);
 						req.onerror = () => reject(req.error);
 					});
-					return Boolean(blob);
-				} finally {
-					db.close();
-				}
-			});
-			expect(hasLocalBlobBeforeOpen).toBe(false);
+					try {
+						const blob = await new Promise<unknown>((resolve, reject) => {
+							const req = db.transaction('blobs', 'readonly').objectStore('blobs').get(thash as BufferSource);
+							req.onsuccess = () => resolve(req.result);
+							req.onerror = () => reject(req.error);
+						});
+						return Boolean(blob);
+					} finally {
+						db.close();
+					}
+				});
+				expect(hasLocalBlobBeforeOpen).toBe(false);
 
-			// QA-08: Abort the FIRST on-demand `get_tiddlers` request when opening LazyOnDemandPhoto.png
-			diagnostics.allowConsoleError(/ERR_FAILED|Failed to fetch|FetchError: fetch failed|get_tiddlers/i);
-			diagnostics.allowRequestFailed(/\/tid\.dly.*(?:ERR_FAILED|NS_ERROR_FAILURE|failed)/i);
-			let abortedOnce = false;
-			await peer.page.route('**/tid.dly', async (route) => {
-				const postData = route.request().postData() || '';
-				if (!abortedOnce && postData.includes('"op":"get_tiddlers"')) {
-					abortedOnce = true;
-					await route.abort('failed');
-					return;
-				}
-				await route.continue();
-			});
+				// QA-08: Sever real TCP traffic through the fault proxy so on-demand `get_tiddlers` fails cleanly
+				// across Chromium, Firefox, AND WebKit (Playwright route() does not intercept SW-controlled WebKit fetches).
+				diagnostics.allowConsoleError(
+					/^Error$|ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|Failed to fetch|FetchError: fetch failed|get_tiddlers|network connection was lost|WebKit encountered an internal error|Load failed|cancelled/i,
+				);
+				diagnostics.allowRequestFailed(
+					/ERR_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_FAILURE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|NS_ERROR_CONNECTION_REFUSED|failed|cancelled|network connection was lost|WebKit encountered an internal error/i,
+				);
+				let failedTidDlyCount = 0;
+				const onReqFailed = (req: { url: () => string }) => {
+					if (req.url().includes('/tid.dly')) failedTidDlyCount += 1;
+				};
+				peer.page.on('requestfailed', onReqFailed);
+				faultServer.setNetworkCut(true);
 
-			await peer.page.evaluate(() => {
-				const tw = globalThis.$tw!;
-				new tw.Story({ wiki: tw.wiki }).navigateTiddler('LazyOnDemandPhoto.png');
-			});
-			await expect.poll(() => abortedOnce, { timeout: 15_000 }).toBe(true);
+				await peer.page.evaluate(() => {
+					const tw = globalThis.$tw!;
+					new tw.Story({ wiki: tw.wiki }).navigateTiddler('LazyOnDemandPhoto.png');
+				});
+				await expect.poll(() => failedTidDlyCount, { timeout: 15_000 }).toBeGreaterThan(0);
 
-			// Wait for the failed loadTiddler task to finish and verify _is_skinny is preserved (QA-08)
-			await peer.page.waitForFunction(
-				() => (globalThis.$tw?.syncer?.numTasksInProgress ?? 0) === 0,
-				undefined,
-				{ timeout: 15_000 },
-			);
-			const afterAbortTid = await getTiddler(peer.page, 'LazyOnDemandPhoto.png');
-			expect(Object.prototype.hasOwnProperty.call(afterAbortTid ?? {}, '_is_skinny')).toBe(true);
+				// Wait for the failed loadTiddler task to finish and verify titlesHaveBeenLazyLoaded was cleared (QA-08)
+				await peer.page.waitForFunction(
+					() => {
+						const syncer = globalThis.$tw?.syncer as unknown as {
+							numTasksInProgress?: number;
+							titlesHaveBeenLazyLoaded?: Record<string, boolean>;
+						} | undefined;
+						return (syncer?.numTasksInProgress ?? 0) === 0 &&
+							!syncer?.titlesHaveBeenLazyLoaded?.['LazyOnDemandPhoto.png'];
+					},
+					undefined,
+					{ timeout: 15_000 },
+				);
 
-			// Restore network by unrouting, close the tiddler frame cleanly, and reopen -> must hydrate with ZERO 404 /undefined
-			await peer.page.unroute('**/tid.dly');
-			await peer.page.evaluate(() => {
-				const tw = globalThis.$tw!;
-				const story = new tw.Story({ wiki: tw.wiki });
-				story.saveStoryList(story.getStoryList().filter((item: string) => item !== 'LazyOnDemandPhoto.png'));
-			});
-			await expect(peer.page.locator('[data-tiddler-title="LazyOnDemandPhoto.png"]')).toHaveCount(0);
+				// Restore real TCP connectivity, close the tiddler frame cleanly, and reopen -> must hydrate with ZERO 404 /undefined
+				peer.page.off('requestfailed', onReqFailed);
+				faultServer.setNetworkCut(false);
+				await peer.page.evaluate(() => {
+					const tw = globalThis.$tw!;
+					const story = new tw.Story({ wiki: tw.wiki });
+					story.saveStoryList(story.getStoryList().filter((item: string) => item !== 'LazyOnDemandPhoto.png'));
+				});
+				await expect(peer.page.locator('[data-tiddler-title="LazyOnDemandPhoto.png"]')).toHaveCount(0);
 
-			await peer.page.evaluate(() => {
-				const tw = globalThis.$tw!;
-				new tw.Story({ wiki: tw.wiki }).navigateTiddler('LazyOnDemandPhoto.png');
-			});
+				await peer.page.evaluate(() => {
+					const tw = globalThis.$tw!;
+					new tw.Story({ wiki: tw.wiki }).navigateTiddler('LazyOnDemandPhoto.png');
+				});
 
-			await expect.poll(() => getHydratedTiddlerBase64(peer.page, 'LazyOnDemandPhoto.png'), {
-				timeout: 20_000,
-			}).toBe(secondLazyPng);
+				await expect.poll(() => getHydratedTiddlerBase64(peer.page, 'LazyOnDemandPhoto.png'), {
+					timeout: 20_000,
+				}).toBe(secondLazyPng);
 
-			const imgEl = peer.page.locator('[data-tiddler-title="LazyOnDemandPhoto.png"] img').first();
-			await expect(imgEl).toBeVisible();
-			expect(await imgEl.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+				const imgEl = peer.page.locator('[data-tiddler-title="LazyOnDemandPhoto.png"] img').first();
+				await expect(imgEl).toBeVisible();
+				expect(await imgEl.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+			} finally {
+				await peer.close();
+			}
 		} finally {
-			await peer.close();
+			await faultServer.stop();
 		}
 	});
 

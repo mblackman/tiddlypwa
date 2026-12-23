@@ -1,6 +1,9 @@
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { encodeBase64Url } from '@std/encoding/base64url';
 
+const MAX_APP_HTML_BR_BYTES = 750_000;
+const MAX_SW_JS_BR_BYTES = 13_200;
+
 function extractCoreVersion(appHtml: string): string {
 	const match = appHtml.match(/"title"\s*:\s*"\$:\/core"[^}]*"version"\s*:\s*"([^"]+)"/) ||
 		appHtml.match(/"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)"[^}]*"title"\s*:\s*"\$:\/core"/);
@@ -8,11 +11,23 @@ function extractCoreVersion(appHtml: string): string {
 }
 
 const files = [
-	{ src: 'output/app/app.html', name: 'app.html', ctype: 'text/html; charset=utf-8' },
-	{ src: 'output/app/sw.js', name: 'sw.js', ctype: 'application/javascript; charset=utf-8' },
+	{
+		src: 'output/app/app.html',
+		name: 'app.html',
+		ctype: 'text/html; charset=utf-8',
+		maxBrBytes: MAX_APP_HTML_BR_BYTES,
+	},
+	{
+		src: 'output/app/sw.js',
+		name: 'sw.js',
+		ctype: 'application/javascript; charset=utf-8',
+		maxBrBytes: MAX_SW_JS_BR_BYTES,
+	},
 ];
 
 await Deno.mkdir('server/default_app', { recursive: true });
+
+const budgetFailures: string[] = [];
 
 for (const f of files) {
 	const raw = await Deno.readFile(f.src);
@@ -32,5 +47,21 @@ for (const f of files) {
 		`server/default_app/${f.name}.meta.json`,
 		JSON.stringify(meta),
 	);
-	console.log(`${f.name}: ${raw.length} bytes -> ${compressed.length} bytes (br), etag=${etag}`);
+	const pct = ((compressed.length / f.maxBrBytes) * 100).toFixed(1);
+	console.log(
+		`${f.name}: ${raw.length} bytes -> ${compressed.length} bytes (br) (${compressed.length} / ${f.maxBrBytes} bytes, ${pct}%), etag=${etag}`,
+	);
+	if (compressed.length > f.maxBrBytes) {
+		const overBy = compressed.length - f.maxBrBytes;
+		budgetFailures.push(
+			`server/default_app/${f.name}.br exceeded brotli size budget: ${compressed.length} > ${f.maxBrBytes} bytes (+${overBy} bytes, ${pct}%)`,
+		);
+	}
+}
+
+if (budgetFailures.length > 0) {
+	for (const msg of budgetFailures) {
+		console.error(`ERROR: ${msg}`);
+	}
+	throw new Error(`Bundle size budget exceeded (${budgetFailures.length} file(s)).`);
 }

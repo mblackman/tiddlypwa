@@ -2,8 +2,23 @@ import { defineConfig, devices } from '@playwright/test';
 
 const isCI = Boolean(process.env.CI);
 
-const CORE_CROSS_BROWSER_SPECS =
-	/(harness-smoke|idb-durability|sw-offline-lifecycle|plugin-lifecycle|multitab-coordination|sync-chaos|conflict-merge|scale-and-blobs)\.spec\.ts/;
+const CORE_CROSS_BROWSER_SPEC_NAMES = [
+	'harness-smoke',
+	'idb-durability',
+	'sw-offline-lifecycle',
+	'plugin-lifecycle',
+	'multitab-coordination',
+	'sync-chaos',
+	'conflict-merge',
+	'scale-and-blobs',
+	'pwa-surfaces',
+	'os-capture',
+	'realtime-multitab',
+	'scale-recovery',
+	'upgrade-idb-v1-to-v2',
+];
+
+const CORE_CROSS_BROWSER_SPECS = new RegExp(`(${CORE_CROSS_BROWSER_SPEC_NAMES.join('|')})\\.spec\\.ts`);
 
 export default defineConfig({
 	testDir: './specs',

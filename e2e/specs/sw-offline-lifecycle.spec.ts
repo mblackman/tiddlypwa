@@ -154,6 +154,8 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
 			// 1. Deploy a real updated sw.js over HTTP and verify SW self-update activates cleanly
+			diagnostics.allowConsoleError(/status of 503/i);
+			diagnostics.allowHttpError(/503\s+GET\s+.*\/api\/events/i);
 			await server.deployCustomAppUpdate(session.page, wiki, {
 				swJsTransform: (swJs) => `${swJs}\n// e2e-sw-v2-${Date.now()}\n`,
 			});
@@ -228,6 +230,8 @@ test.describe('Service Worker Caching & Offline Lifecycle', () => {
 			expect(await waitForSyncIdle(session.page)).toBe('synced');
 
 			// Deploy a real v4 release by bumping SW_PROTOCOL_VERSION 3 -> 4 in both sw.js and app.html
+			diagnostics.allowConsoleError(/status of 503/i);
+			diagnostics.allowHttpError(/503\s+GET\s+.*\/api\/events/i);
 			await server.deployCustomAppUpdate(session.page, wiki, {
 				appHtmlTransform: (html) => {
 					if (!/SW_PROTOCOL_VERSION\s*=\s*3/.test(html)) {

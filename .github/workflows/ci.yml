@@ -6,7 +6,7 @@ on:
   push:
     branches: [ trunk ]
   schedule:
-    # Nightly full 3-browser E2E matrix at 07:00 UTC
+    # Nightly full 3-browser E2E matrix and scale benchmark at 07:00 UTC
     - cron: '0 7 * * *'
   workflow_dispatch:
 
@@ -24,7 +24,7 @@ jobs:
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: v2.9.9
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -37,19 +37,25 @@ jobs:
         run: npm --prefix e2e ci
 
       - name: Check formatting
-        run: deno fmt --check --ignore='**/*.css' plugins server scripts src tiddlers
+        run: deno task fmt --check
 
       - name: Lint code
         run: deno task lint
 
       - name: Type check Deno code
-        run: deno task check
+        run: deno check --frozen server/**/*.ts scripts/**/*.ts plugins/**/*.test.ts
 
       - name: Type check client TypeScript
         run: deno task check:client
 
       - name: Type check E2E harness and specs
         run: deno task check:e2e
+
+      - name: Type check plugins TypeScript
+        run: deno task check:plugins
+
+      - name: Audit E2E npm dependencies
+        run: npm --prefix e2e audit --audit-level=high
 
       - name: Build default app
         run: deno task build:all
@@ -64,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox]
+        browser: [chromium, firefox, webkit]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,7 +78,7 @@ jobs:
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: v2.9.9
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -115,6 +121,95 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  docker-smoke:
+    needs: [unit-and-checks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build smoke Docker image
+        run: docker build -t tiddlypwa:smoke .
+
+      - name: Verify hardened Docker container and CLI ops
+        run: |
+          set -euo pipefail
+
+          VOLUME_NAME="tiddlypwa-smoke-data-${GITHUB_RUN_ID:-local}"
+          CONTAINER_NAME="tiddlypwa-smoke-${GITHUB_RUN_ID:-local}"
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            docker volume rm -f "$VOLUME_NAME" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker volume create "$VOLUME_NAME" >/dev/null
+
+          # 1. Verify hash CLI subcommand and extract valid ADMIN_PASSWORD_HASH and ADMIN_PASSWORD_SALT
+          HASH_OUT="$(printf 'smoke-admin-password\n' | docker run --rm -i --read-only --tmpfs /tmp --cap-drop=ALL tiddlypwa:smoke hash)"
+          ADMIN_PASSWORD_HASH="$(printf '%s\n' "$HASH_OUT" | grep -Eo 'ADMIN_PASSWORD_HASH=[A-Za-z0-9_-]+' | head -n1 | cut -d= -f2)"
+          ADMIN_PASSWORD_SALT="$(printf '%s\n' "$HASH_OUT" | grep -Eo 'ADMIN_PASSWORD_SALT=[A-Za-z0-9_-]+' | head -n1 | cut -d= -f2)"
+          test -n "$ADMIN_PASSWORD_HASH"
+          test -n "$ADMIN_PASSWORD_SALT"
+
+          # 2. Start hardened container with read-only rootfs, writable /data volume, and BASE_PATH=/wiki
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop=ALL \
+            -p 127.0.0.1:18000:8000 \
+            -v "${VOLUME_NAME}:/data" \
+            -e "TMPDIR=/tmp" \
+            -e "ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}" \
+            -e "ADMIN_PASSWORD_SALT=${ADMIN_PASSWORD_SALT}" \
+            -e "BASE_PATH=/wiki" \
+            tiddlypwa:smoke
+
+          # 3. Wait for /wiki/healthz to return {"ok":true}
+          READY=0
+          for _ in $(seq 1 30); do
+            BODY="$(curl -fsS http://127.0.0.1:18000/wiki/healthz 2>/dev/null || true)"
+            if [ "$BODY" = '{"ok":true}' ]; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            docker logs "$CONTAINER_NAME" || true
+            echo 'ERROR: /wiki/healthz did not return {"ok":true}' >&2
+            exit 1
+          fi
+
+          # 4. Run the Dockerfile HEALTHCHECK command explicitly inside the container
+          docker exec "$CONTAINER_NAME" deno eval --no-lock --allow-net=127.0.0.1 --allow-env=PORT,BASE_PATH 'const port = Deno.env.get("PORT") || "8000"; const raw = (Deno.env.get("BASE_PATH") || "").trim().replace(/\/+$/, ""); const bp = raw ? (raw.startsWith("/") ? raw : "/" + raw) : ""; const resp = await fetch("http://127.0.0.1:" + port + bp + "/healthz"); if (!resp.ok) Deno.exit(1);'
+
+          # 5. Create a wiki via admin API to verify generated credentials and populate SQLite
+          CREATE_STATUS="$(curl -sS -o /tmp/create-wiki.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:18000/wiki/tid.dly \
+            -H 'content-type: application/json' \
+            -d '{"tiddlypwa":1,"op":"create","atoken":"smoke-admin-password","note":"docker-smoke"}')"
+          test "$CREATE_STATUS" -eq 201
+
+          # 6. Run live online backup and verify backup integrity while container is running
+          docker exec "$CONTAINER_NAME" /usr/local/bin/entrypoint.sh backup --db /data/pwa.db --out /data/smoke-backup.db --json
+          docker exec "$CONTAINER_NAME" /usr/local/bin/entrypoint.sh verify --db /data/smoke-backup.db --json | jq -e '.ok == true and (.wikis | length) >= 1'
+
+          # 7. Stop server cleanly before running offline gc --vacuum and restore
+          docker stop "$CONTAINER_NAME" >/dev/null
+          docker rm "$CONTAINER_NAME" >/dev/null
+
+          # 8. Verify gc --vacuum, restore, and post-restore integrity via docker-entrypoint.sh
+          docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL -e TMPDIR=/tmp -v "${VOLUME_NAME}:/data" \
+            tiddlypwa:smoke gc --db /data/pwa.db --vacuum --json | jq -e '.vacuumed == true'
+
+          docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL -e TMPDIR=/tmp -v "${VOLUME_NAME}:/data" \
+            tiddlypwa:smoke restore --from /data/smoke-backup.db --to /data/pwa.db --force --json | jq -e '.sizeBytes > 0'
+
+          docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL -e TMPDIR=/tmp -v "${VOLUME_NAME}:/data" \
+            tiddlypwa:smoke verify --db /data/pwa.db --json | jq -e '.ok == true and (.wikis | length) >= 1'
+
   e2e-full:
     needs: [unit-and-checks]
     if: >-
@@ -133,7 +228,7 @@ jobs:
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: v2.9.9
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -175,3 +270,26 @@ jobs:
             e2e/playwright-report/
           retention-days: 7
           if-no-files-found: warn
+
+  bench-scale:
+    needs: [unit-and-checks]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.9
+
+      - name: Run scale benchmark
+        run: deno task bench:scale --out bench-scale-report.json
+
+      - name: Upload scale benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-scale-report
+          path: bench-scale-report.json
+          retention-days: 14

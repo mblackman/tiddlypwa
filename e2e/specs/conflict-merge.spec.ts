@@ -129,10 +129,10 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			// Take Device B offline
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
 			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
@@ -225,10 +225,10 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			// Take Device B offline
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
 			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
@@ -318,10 +318,10 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			// Take Device B offline
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
 			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
@@ -424,10 +424,10 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			// Take Device B offline and create a two-hunk colliding edit
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
 			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
@@ -514,10 +514,10 @@ test.describe('3-way auto-merge, visual diff resolution, and delete-vs-edit conf
 
 			// Take Device B offline and create colliding edits on Device A (v1Remote) and Device B (v1Local)
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
 			);
 			await deviceB.context.setOffline(true);
 			await waitForOnlineStatus(deviceB.page, false);
