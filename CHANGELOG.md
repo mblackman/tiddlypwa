@@ -2,6 +2,26 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.10.0] - 2026-12-23
+
+### Added
+
+- **Base TiddlyWiki Template Library & E2EE Seeding (`server/template_parser.ts`, `server/sqlite.ts`, `server/routes/admin.ts`, `server/routes/sync.ts`, `src/client/plugins/template-seeder.ts`, `src/admin/views/templates.ts`):**
+  - Added SQLite schema v14 tables (`wiki_templates` and `wiki_pending_seeds`) to store admin-managed base TiddlyWiki `.html` (single-file) or `.json` (tiddler bundle) templates and immutable per-wiki pending seed snapshots.
+  - Added `BASE_TEMPLATE_PATH` / `--basetemplate` server configuration (and Docker entrypoint/compose wiring) for declarative base template provisioning.
+  - Added a Templates tab in the Admin Console to upload, replace, rename, inspect (including detected source TiddlyWiki version, plugins, themes, and starter tiddlers), delete, and set the instance default template, plus a per-wiki Base Template selector in the Create New Wiki dialog.
+  - Implemented authenticated PoP seed fetching (`get_wiki_seed` / `consume_wiki_seed`) and client-side E2EE seeding on first unlock: encrypts and saves all starter tiddlers and plugins into IndexedDB, unpacks Tier 1 themes and plugins live, mirrors Tier 2 JS plugins to `tiddlypwa-plugins:<scope>`, and purges the server-side pending seed.
+
+### Changed
+
+- **Pure Empty TiddlyWiki 5 Default App Shell (`tiddlywiki.info`, `tiddlers/conf.multids`, `src/client/shared/plugin_manager.ts`):**
+  - Removed opinionated defaults (`themes/notebook`, `plugins/notebook-mobile`, dark palette/font overrides, and custom `GettingStarted` overrides) from `server/default_app/app.html` so fresh TiddlyPWA instances start with stock TiddlyWiki 5 empty defaults (`vanilla` and `snowwhite` themes plus TiddlyPWA core plugins).
+  - Existing wikis that previously relied on the bundled Notebook theme will fall back to `$:/themes/tiddlywiki/snowwhite` unless Notebook is installed as a user theme or provided via a base template.
+
+### Fixed
+
+- **Live Tier 1 Theme & Language Unpacking (`src/client/storage/tiddler-store.ts`, `src/client/plugins/template-seeder.ts`):** Passed `null` to `registerPluginTiddlers` so Tier 1 themes and languages activate live alongside plugins without requiring a reload.
+
 ## [0.9.3] - 2026-12-23
 
 ### Added
