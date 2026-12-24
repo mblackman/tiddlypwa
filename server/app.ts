@@ -612,7 +612,16 @@ export class TiddlyPWASyncApp implements ServerContext {
 		data?: Record<string, unknown>,
 		headers?: Headers,
 		options: { allowUnregistered?: boolean } = {},
-	): Promise<{ ok: true; deviceId?: string; proofClaims?: DeviceProofClaims } | { ok: false; response: Response }> {
+	): Promise<
+		| {
+			ok: true;
+			deviceId?: string;
+			proofClaims?: DeviceProofClaims;
+			deviceRevoked?: boolean;
+			wipeRequested?: boolean;
+		}
+		| { ok: false; response: Response }
+	> {
 		return await this.#checkDeviceAuthWithCors(
 			(extra) => this.corsHeaders(extra),
 			wiki,
@@ -628,7 +637,16 @@ export class TiddlyPWASyncApp implements ServerContext {
 		data?: Record<string, unknown>,
 		headers?: Headers,
 		options: { allowUnregistered?: boolean } = {},
-	): Promise<{ ok: true; deviceId?: string; proofClaims?: DeviceProofClaims } | { ok: false; response: Response }> {
+	): Promise<
+		| {
+			ok: true;
+			deviceId?: string;
+			proofClaims?: DeviceProofClaims;
+			deviceRevoked?: boolean;
+			wipeRequested?: boolean;
+		}
+		| { ok: false; response: Response }
+	> {
 		const allowUnregistered = Boolean(options.allowUnregistered);
 		const proofHeader = headers?.get('x-tiddlypwa-device-proof')?.trim();
 		const hasLegacySecret = Boolean(
@@ -667,6 +685,14 @@ export class TiddlyPWASyncApp implements ServerContext {
 			};
 		}
 		if (device.revoked_at !== null && device.revoked_at !== undefined) {
+			if (allowUnregistered) {
+				return {
+					ok: true,
+					deviceId,
+					deviceRevoked: true,
+					wipeRequested: Boolean(device.wipe_requested),
+				};
+			}
 			return {
 				ok: false,
 				response: Response.json(
@@ -703,6 +729,20 @@ export class TiddlyPWASyncApp implements ServerContext {
 				return {
 					ok: false,
 					response: Response.json({ error: 'EPROTO' }, { headers: corsHeadersFn(), status: 400 }),
+				};
+			}
+			if (
+				allowUnregistered &&
+				parsed.claims.htm.toUpperCase() === expectedMeta.method.toUpperCase() &&
+				parsed.claims.htu === expectedMeta.pathname &&
+				parsed.claims.op === expectedMeta.op &&
+				parsed.claims.bhash === expectedMeta.bodyHash
+			) {
+				return {
+					ok: true,
+					deviceId,
+					deviceRevoked: true,
+					wipeRequested: false,
 				};
 			}
 			return {

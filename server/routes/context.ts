@@ -75,7 +75,16 @@ export interface ServerContext {
 		data?: Record<string, unknown>,
 		headers?: Headers,
 		options?: { allowUnregistered?: boolean },
-	): Promise<{ ok: true; deviceId?: string; proofClaims?: DeviceProofClaims } | { ok: false; response: Response }>;
+	): Promise<
+		| {
+			ok: true;
+			deviceId?: string;
+			proofClaims?: DeviceProofClaims;
+			deviceRevoked?: boolean;
+			wipeRequested?: boolean;
+		}
+		| { ok: false; response: Response }
+	>;
 	mintPairingTicket(token: string): { ticket: string; expiresAt: number };
 	consumePairingTicket(ticket: unknown, token: string): boolean;
 	isAdminVerifySaturated(): boolean;
@@ -420,7 +429,16 @@ export async function requireWikiAndDeviceAuth(
 	headers?: Headers,
 	options: { allowUnregistered?: boolean } = {},
 ): Promise<
-	| { ok: true; wiki: Wiki; token: string; authcode: string; deviceId?: string; proofClaims?: DeviceProofClaims }
+	| {
+		ok: true;
+		wiki: Wiki;
+		token: string;
+		authcode: string;
+		deviceId?: string;
+		proofClaims?: DeviceProofClaims;
+		deviceRevoked?: boolean;
+		wipeRequested?: boolean;
+	}
 	| { ok: false; response: Response }
 > {
 	const found = lookupWiki(ctx, data, 'EAUTH');
@@ -447,6 +465,8 @@ export async function requireWikiAndDeviceAuth(
 		authcode,
 		deviceId: devCheck.deviceId,
 		proofClaims: devCheck.proofClaims,
+		deviceRevoked: devCheck.deviceRevoked,
+		wipeRequested: devCheck.wipeRequested,
 	};
 }
 

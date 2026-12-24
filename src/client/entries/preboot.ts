@@ -1,3 +1,4 @@
+import { buildDeviceProofHeader } from '../crypto/device-proof.ts';
 import {
 	DEFAULT_KDF_PARAMS,
 	deriveTiddlerEncKeysFromBasebits,
@@ -68,6 +69,7 @@ interface PrfExtensionResults {
 
 interface PrebootWindow {
 	localStorage?: Storage;
+	sessionStorage?: Storage;
 	history?: History;
 	addEventListener?: Window['addEventListener'];
 	removeEventListener?: Window['removeEventListener'];
@@ -112,7 +114,7 @@ function runPreboot(): void {
 	if (typeof globalThis === 'undefined' || typeof document === 'undefined') return;
 	const win = globalThis as unknown as PrebootWindow;
 
-	const SCOPE_PATH = getScopePathname();
+	const SCOPE_PATH = getScopePathname(typeof location !== 'undefined' ? location : undefined);
 	const BOOT_STATE_KEY = `tiddlypwa:bootState:${SCOPE_PATH}`;
 	const PLUGINS_DB_NAME = getPluginsDbName(SCOPE_PATH);
 	const WIKI_DB_NAME = getWikiDbName(SCOPE_PATH);
@@ -920,19 +922,47 @@ function runPreboot(): void {
 					}
 
 					if (records.length > 0 || removedMeta) {
-						const wikiDb = await openExistingWikiDb();
+						const scopeKey = SCOPE_PATH || '/';
+						let isLocalRevoked = false;
+						try {
+							isLocalRevoked = win.localStorage?.getItem(`tiddlypwa:device-revoked:${scopeKey}`) === '1' ||
+								win.sessionStorage?.getItem(`tiddlypwa:locked-reason:${scopeKey}`) === 'revoked';
+						} catch (_e) {
+							isLocalRevoked = false;
+						}
+						const rawHash = typeof location !== 'undefined' && typeof location.hash === 'string' ? location.hash : '';
+						let hasPairParam = false;
+						if (rawHash.startsWith('#') && rawHash.length > 1) {
+							try {
+								hasPairParam = new URLSearchParams(rawHash.slice(1)).has('pair');
+							} catch (_e) {
+								hasPairParam = false;
+							}
+						}
+						const hasTicketParam = Boolean(win.__TIDDLYPWA_PREBOOT_URL_SECRETS__?.hashTicket);
+
+						const wikiDb = !isLocalRevoked && !hasPairParam ? await openExistingWikiDb() : null;
 						let enckeys: CryptoKey[] | null = null;
 						let wikiMeta: StoredMetadataRecord | null = null;
 						let biometricSession: BiometricPrfSessionRecord | null = null;
+						let storedDevice: { deviceId?: string; keyPair?: CryptoKeyPair } | null = null;
 						if (wikiDb) {
 							try {
-								const wTxn = wikiDb.transaction(['session', 'metadata'], 'readonly');
-								const [sessions, metas] = await Promise.all([
+								const hasDeviceStore = wikiDb.objectStoreNames.contains('device');
+								const txStores = hasDeviceStore ? ['session', 'metadata', 'device'] : ['session', 'metadata'];
+								const wTxn = wikiDb.transaction(txStores, 'readonly');
+								const [sessions, metas, devRec] = await Promise.all([
 									idbReq<StoredSessionRecord[]>(wTxn.objectStore('session').getAll()),
 									idbReq<StoredMetadataRecord[]>(wTxn.objectStore('metadata').getAll()),
+									hasDeviceStore
+										? idbReq<{ deviceId?: string; keyPair?: CryptoKeyPair } | undefined>(
+											wTxn.objectStore('device').get('current'),
+										)
+										: Promise.resolve(undefined),
 								]);
 								const sess = Array.isArray(sessions) && sessions.length > 0 ? sessions[sessions.length - 1] : null;
 								wikiMeta = Array.isArray(metas) && metas.length > 0 ? metas[metas.length - 1] : null;
+								storedDevice = devRec || null;
 								let manualLockRequired = false;
 								try {
 									const scopePath = getScopePathname();
@@ -952,7 +982,72 @@ function runPreboot(): void {
 							}
 						}
 
-						if (!enckeys && (biometricSession || wikiMeta?.keyEnvelope)) {
+						let serverReportsRevoked = false;
+						if (
+							!isLocalRevoked &&
+							!hasPairParam &&
+							!hasTicketParam &&
+							!enckeys &&
+							(biometricSession || wikiMeta?.keyEnvelope) &&
+							storedDevice?.deviceId &&
+							storedDevice?.keyPair?.privateKey &&
+							typeof fetch === 'function' &&
+							(typeof navigator === 'undefined' || navigator.onLine !== false)
+						) {
+							try {
+								const bootUrl = new URL('bootstrap.json', location.href);
+								let clockOffsetMs = 0;
+								for (let probeAttempt = 0; probeAttempt < 2; probeAttempt++) {
+									const { header } = await buildDeviceProofHeader(
+										{ deviceId: storedDevice.deviceId, keyPair: storedDevice.keyPair },
+										{
+											method: 'GET',
+											pathname: bootUrl.pathname,
+											op: 'bootstrap',
+											clockOffsetMs,
+										},
+									);
+									const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+									const timer = ctrl ? setTimeout(() => ctrl.abort(), 2000) : null;
+									try {
+										const resp = await fetch('bootstrap.json', {
+											cache: 'no-store',
+											headers: { 'X-TiddlyPWA-Device-Proof': header },
+											...(ctrl ? { signal: ctrl.signal } : {}),
+										});
+										const serverTimeRaw = resp.headers?.get?.('x-server-time');
+										if (serverTimeRaw) {
+											const serverMs = Number(serverTimeRaw);
+											if (Number.isFinite(serverMs) && serverMs > 1_000_000_000_000) {
+												clockOffsetMs = serverMs - Date.now();
+											}
+										}
+										if (!resp.ok) break;
+										const bData = (await resp.json()) as { deviceStatus?: string };
+										if (bData?.deviceStatus === 'timesync' && probeAttempt === 0) {
+											continue;
+										}
+										if (bData?.deviceStatus === 'revoked') {
+											serverReportsRevoked = true;
+										}
+										break;
+									} finally {
+										if (timer) clearTimeout(timer);
+									}
+								}
+							} catch (_e) {
+								// Offline or timeout: fail open to preboot unlock for local notes
+							}
+						}
+
+						if (
+							!isLocalRevoked &&
+							!hasPairParam &&
+							!hasTicketParam &&
+							!serverReportsRevoked &&
+							!enckeys &&
+							(biometricSession || wikiMeta?.keyEnvelope)
+						) {
 							const unlocked = await promptPrebootUnlock(wikiMeta, biometricSession);
 							if (unlocked) {
 								enckeys = unlocked.enckeys;

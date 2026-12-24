@@ -1461,7 +1461,13 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 			payload: Record<string, unknown>,
 			opts?:
 				| boolean
-				| { retriedDeviceAuth?: boolean; retriedTimeSync?: boolean; stepUpDek?: Uint8Array<ArrayBuffer> | null },
+				| {
+					retriedDeviceAuth?: boolean;
+					retriedTimeSync?: boolean;
+					retriedReplay?: boolean;
+					suppressRevokeOnDeviceRegister?: boolean;
+					stepUpDek?: Uint8Array<ArrayBuffer> | null;
+				},
 		) {
 			return devicesSharing.rpcToServer(this, server, payload, opts);
 		}

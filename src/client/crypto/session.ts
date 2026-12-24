@@ -3,6 +3,7 @@
  * Passphrase Rotation, Recovery Keys, and Vault Auto-Lock (`src/client/crypto/session.ts`).
  */
 
+import { clearLocalDeviceIdentity, updateServerClockOffset } from '../pwa/devices-sharing.ts';
 import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
 import type { KeyEnvelopeV2, PrfKeySlot } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc, b64urlEnc } from '../shared/encoding.ts';
@@ -1691,12 +1692,15 @@ export async function verifyAuthWithServer(
 	host: PwaStorageHost,
 	url: string,
 	token: string,
+	opts: { retriedTimeSync?: boolean; retriedReplay?: boolean; retriedRevokedDevice?: boolean } = {},
 ): Promise<{
 	ok: boolean;
 	reason?: string;
 	error?: unknown;
 	deviceRegistered?: boolean;
 	pairingRequired?: boolean;
+	deviceRevoked?: boolean;
+	wipeRequested?: boolean;
 }> {
 	if (!url || !token || !host.mackey) return { ok: true };
 	try {
@@ -1721,8 +1725,17 @@ export async function verifyAuthWithServer(
 			},
 			body: bodyStr,
 		});
+		updateServerClockOffset(host, resp);
 		if (resp.status === 401) {
-			return { ok: false, reason: 'EAUTH' };
+			const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+			const errCode = typeof errJson?.error === 'string' ? errJson.error : 'EAUTH';
+			if (errCode === 'ETIMESYNC' && !opts.retriedTimeSync) {
+				return await verifyAuthWithServer(host, url, token, { ...opts, retriedTimeSync: true });
+			}
+			if (errCode === 'EREPLAY' && !opts.retriedReplay) {
+				return await verifyAuthWithServer(host, url, token, { ...opts, retriedReplay: true });
+			}
+			return { ok: false, reason: errCode };
 		}
 		if (resp.status === 426) {
 			host.handleUpgradeRequired?.();
@@ -1730,7 +1743,12 @@ export async function verifyAuthWithServer(
 		}
 		if (resp.status === 403) {
 			const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-			return { ok: false, reason: errJson?.error || 'HTTP 403' };
+			const errCode = errJson?.error || 'HTTP 403';
+			if (errCode === 'EDEVICEREVOKED' && !opts.retriedRevokedDevice) {
+				await clearLocalDeviceIdentity(host);
+				return await verifyAuthWithServer(host, url, token, { ...opts, retriedRevokedDevice: true });
+			}
+			return { ok: false, reason: errCode };
 		}
 		if (!resp.ok) {
 			return { ok: false, reason: `HTTP ${resp.status}` };
@@ -1738,11 +1756,24 @@ export async function verifyAuthWithServer(
 		const okJson = (await resp.json().catch(() => ({}))) as {
 			deviceRegistered?: boolean;
 			pairingRequired?: boolean;
+			deviceRevoked?: boolean;
+			wipeRequested?: boolean;
 		};
+		if (okJson?.deviceRevoked === true) {
+			await clearLocalDeviceIdentity(host);
+			return {
+				ok: true,
+				deviceRegistered: false,
+				pairingRequired: Boolean(okJson?.pairingRequired),
+				deviceRevoked: true,
+				wipeRequested: Boolean(okJson?.wipeRequested),
+			};
+		}
 		return {
 			ok: true,
 			deviceRegistered: Boolean(okJson?.deviceRegistered),
 			pairingRequired: Boolean(okJson?.pairingRequired),
+			...(opts.retriedRevokedDevice ? { deviceRevoked: true } : {}),
 		};
 	} catch (e) {
 		return { ok: false, reason: 'NETWORK', error: e };

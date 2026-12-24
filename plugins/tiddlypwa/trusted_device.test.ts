@@ -498,3 +498,93 @@ Deno.test('Milestone 3: reflectPrfSlots separates wiki-wide BiometricConfigured 
 	assert(!devicesTid.includes('tiddlypwa-status-pill-warning'));
 	assert(devicesTid.includes('tiddlypwa-status-pill-warn'));
 });
+
+Deno.test('verifyAuthWithServer recovers from 401 ETIMESYNC/EREPLAY, 200 deviceRevoked, and 403 EDEVICEREVOKED fallback', async () => {
+	const mackey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+	const makeHost = () => {
+		let cleared = 0;
+		const host = {
+			mackey,
+			_localDeviceIdentity: { deviceId: 'revoked-dev-1' },
+			_registeredDeviceServers: new Set(['srv']),
+			_serverClockOffsetMs: 0,
+			store: {
+				clearDevice: () => {
+					cleared++;
+					return Promise.resolve();
+				},
+			},
+			titlehash: () => Promise.resolve(new ArrayBuffer(32)),
+			buildSignedDeviceHeaders: () =>
+				Promise.resolve({ 'X-TiddlyPWA-Device-Id': 'revoked-dev-1', 'X-TiddlyPWA-Device-Proof': 'p.s' }),
+		} as unknown as PwaStorageHost;
+		return { host, getCleared: () => cleared };
+	};
+
+	const origFetch = globalThis.fetch;
+	try {
+		// 1. 401 ETIMESYNC updates clock offset and retries once
+		let calls = 0;
+		const futureServerMs = Date.now() + 180_000;
+		globalThis.fetch = () => {
+			calls++;
+			if (calls === 1) {
+				return Promise.resolve(
+					new Response(JSON.stringify({ error: 'ETIMESYNC' }), {
+						status: 401,
+						headers: { 'x-server-time': String(futureServerMs) },
+					}),
+				);
+			}
+			return Promise.resolve(
+				new Response(JSON.stringify({ ok: true, deviceRegistered: true, pairingRequired: false }), { status: 200 }),
+			);
+		};
+		const { host: h1 } = makeHost();
+		const res1 = await verifyAuthWithServer(h1, 'https://sync.example/tid.dly', 'tok');
+		assertEquals(calls, 2);
+		assertEquals(res1.ok, true);
+		assert(Math.abs((h1._serverClockOffsetMs || 0) - 180_000) < 5_000);
+
+		// 2. 200 { deviceRevoked: true } clears local dead device identity
+		globalThis.fetch = () =>
+			Promise.resolve(
+				new Response(
+					JSON.stringify({
+						ok: true,
+						deviceRegistered: false,
+						pairingRequired: true,
+						deviceRevoked: true,
+						wipeRequested: false,
+					}),
+					{ status: 200 },
+				),
+			);
+		const { host: h2, getCleared: getCleared2 } = makeHost();
+		const res2 = await verifyAuthWithServer(h2, 'https://sync.example/tid.dly', 'tok');
+		assertEquals(res2.ok, true);
+		assertEquals(res2.deviceRegistered, false);
+		assertEquals((res2 as { deviceRevoked?: boolean }).deviceRevoked, true);
+		assertEquals(getCleared2(), 1);
+		assertEquals(h2._localDeviceIdentity, undefined);
+
+		// 3. Older-server 403 EDEVICEREVOKED fallback clears dead device identity and retries once
+		let fallbackCalls = 0;
+		globalThis.fetch = () => {
+			fallbackCalls++;
+			if (fallbackCalls === 1) {
+				return Promise.resolve(new Response(JSON.stringify({ error: 'EDEVICEREVOKED' }), { status: 403 }));
+			}
+			return Promise.resolve(
+				new Response(JSON.stringify({ ok: true, deviceRegistered: false, pairingRequired: true }), { status: 200 }),
+			);
+		};
+		const { host: h3, getCleared: getCleared3 } = makeHost();
+		const res3 = await verifyAuthWithServer(h3, 'https://sync.example/tid.dly', 'tok');
+		assertEquals(fallbackCalls, 2);
+		assertEquals(res3.ok, true);
+		assertEquals(getCleared3(), 1);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});

@@ -497,7 +497,10 @@ export async function handleVerifyAuth(
 	const auth = await requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
 	if (!auth.ok) return auth.response;
 	const activeDevices = ctx.db.listWikiDevices(auth.token).filter((d) => d.revoked_at === null);
-	const deviceRegistered = Boolean(auth.deviceId && activeDevices.some((d) => d.device_id === auth.deviceId));
+	const deviceRegistered = Boolean(
+		auth.proofClaims && auth.deviceId && !auth.deviceRevoked &&
+			activeDevices.some((d) => d.device_id === auth.deviceId),
+	);
 	const pairingRequired = !deviceRegistered && (activeDevices.length > 0 || auth.wiki.reauth_required === 1);
 	return Response.json(
 		{
@@ -505,9 +508,10 @@ export async function handleVerifyAuth(
 			hasAuthcode: Boolean(auth.wiki.authcode),
 			deviceRegistered,
 			pairingRequired,
+			...(auth.deviceRevoked ? { deviceRevoked: true, wipeRequested: Boolean(auth.wipeRequested) } : {}),
 		},
 		{
-			headers: ctx.corsHeaders(),
+			headers: ctx.corsHeaders({ 'x-server-time': String(Date.now()) }),
 			status: 200,
 		},
 	);

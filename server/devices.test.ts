@@ -910,3 +910,333 @@ Deno.test('shared_tiddlers SQLite CRUD: createShare, getShareMeta, atomic burn-a
 		db.close();
 	}
 });
+
+Deno.test('verify_auth reports deviceRevoked instead of 403 EDEVICEREVOKED and preserves EAUTH / htu checks', async () => {
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-verify-revoked-1234567890123456789012';
+		const authcode = 'verify-revoked-authcode';
+		db.createWiki(token);
+		db.updateWikiAuthcode(token, authcode);
+
+		const devA = await createTestDeviceIdentity('dev_verify_a_001');
+		const devB = await createTestDeviceIdentity('dev_verify_b_002');
+		for (const dev of [devA, devB]) {
+			const reg = await postSignedRpc(app, dev, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev.deviceId,
+				publicKey: dev.publicKey,
+				vaultAdminKey: dev.vaultAdminKey,
+				...(dev === devB ? { pairingTicket: app.mintPairingTicket(token).ticket } : {}),
+			});
+			assertEquals(reg.status, 200);
+		}
+
+		// Revoke devB without remote wipe
+		const revokeRes = await postSignedRpc(app, devA, {
+			op: 'device_revoke',
+			token,
+			authcode,
+			targetDeviceId: devB.deviceId,
+		});
+		assertEquals(revokeRes.status, 200);
+
+		// verify_auth from revoked devB with correct authcode must return 200 + deviceRevoked: true
+		const verifyRevoked = await postSignedRpc(app, devB, {
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		assertEquals(verifyRevoked.status, 200);
+		assertExists(verifyRevoked.headers.get('x-server-time'));
+		const verifyRevokedJson = await verifyRevoked.json();
+		assertEquals(verifyRevokedJson.ok, true);
+		assertEquals(verifyRevokedJson.deviceRegistered, false);
+		assertEquals(verifyRevokedJson.pairingRequired, true);
+		assertEquals(verifyRevokedJson.deviceRevoked, true);
+		assertEquals(verifyRevokedJson.wipeRequested, false);
+
+		// Wrong authcode from revoked devB must STILL fail with 401 EAUTH
+		const wrongAuth = await postSignedRpc(app, devB, {
+			op: 'verify_auth',
+			token,
+			authcode: 'wrong-authcode',
+		});
+		assertEquals(wrongAuth.status, 401);
+		assertEquals((await wrongAuth.json()).error, 'EAUTH');
+
+		// Revoke with wipeRequested: true propagates wipeRequested: true
+		db.revokeWikiDevice(token, devB.deviceId, Date.now(), true);
+		const verifyWiped = await postSignedRpc(app, devB, {
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		assertEquals(verifyWiped.status, 200);
+		const verifyWipedJson = await verifyWiped.json();
+		assertEquals(verifyWipedJson.deviceRevoked, true);
+		assertEquals(verifyWipedJson.wipeRequested, true);
+
+		// Active device with mismatched ECDSA keypair for same deviceId -> 200 deviceRevoked: true
+		const spoofedKeySameId = await createTestDeviceIdentity(devA.deviceId, devA.vaultAdminKey);
+		const mismatchKeyRes = await postSignedRpc(app, spoofedKeySameId, {
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		assertEquals(mismatchKeyRes.status, 200);
+		const mismatchKeyJson = await mismatchKeyRes.json();
+		assertEquals(mismatchKeyJson.deviceRevoked, true);
+		assertEquals(mismatchKeyJson.deviceRegistered, false);
+
+		// Active device with mismatched htu (proxy path misconfiguration) must NOT be conflated with deviceRevoked
+		const bodyStr = JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token, authcode });
+		const { headers: wrongHtuHeaders } = await buildTestDeviceHeaders(devA, {
+			method: 'POST',
+			pathname: '/wrong-prefix/tid.dly',
+			op: 'verify_auth',
+			bodyStr,
+		});
+		const wrongHtuRes = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...wrongHtuHeaders },
+				body: bodyStr,
+			}),
+		);
+		assertEquals(wrongHtuRes.status, 403);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('GET bootstrap.json signed device probe reports active/revoked/timesync with zero existence oracle', async () => {
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-bootstrap-probe-123456789012345678901';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		const authcode = 'bootstrap-probe-authcode';
+		db.createWiki(token);
+		db.updateWikiAuthcode(token, authcode);
+
+		const devA = await createTestDeviceIdentity('dev_probe_a_0001');
+		const devB = await createTestDeviceIdentity('dev_probe_b_0002');
+		for (const dev of [devA, devB]) {
+			const reg = await postSignedRpc(app, dev, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev.deviceId,
+				publicKey: dev.publicKey,
+				vaultAdminKey: dev.vaultAdminKey,
+				...(dev === devB ? { pairingTicket: app.mintPairingTicket(token).ticket } : {}),
+			});
+			assertEquals(reg.status, 200);
+		}
+		db.revokeWikiDevice(token, devB.deviceId, Date.now(), true);
+
+		const bootPath = `/${halftoken}/bootstrap.json`;
+		const bootUrl = `http://localhost${bootPath}`;
+
+		// 1. Active device -> deviceStatus: 'active' + x-server-time
+		const { headers: hActive } = await buildTestDeviceHeaders(devA, {
+			method: 'GET',
+			pathname: bootPath,
+			op: 'bootstrap',
+		});
+		const activeRes = await app.handle(new Request(bootUrl, { method: 'GET', headers: hActive }));
+		assertEquals(activeRes.status, 200);
+		assertExists(activeRes.headers.get('x-server-time'));
+		const activeJson = await activeRes.json();
+		assertEquals(activeJson.deviceStatus, 'active');
+
+		// 2. Revoked device -> deviceStatus: 'revoked' + deviceWipeRequested: true
+		const { headers: hRevoked } = await buildTestDeviceHeaders(devB, {
+			method: 'GET',
+			pathname: bootPath,
+			op: 'bootstrap',
+		});
+		const revokedRes = await app.handle(new Request(bootUrl, { method: 'GET', headers: hRevoked }));
+		assertEquals(revokedRes.status, 200);
+		const revokedJson = await revokedRes.json();
+		assertEquals(revokedJson.deviceStatus, 'revoked');
+		assertEquals(revokedJson.deviceWipeRequested, true);
+
+		// 3. Unknown / unregistered device -> deviceStatus omitted
+		const devUnknown = await createTestDeviceIdentity('dev_probe_unknown');
+		const { headers: hUnknown } = await buildTestDeviceHeaders(devUnknown, {
+			method: 'GET',
+			pathname: bootPath,
+			op: 'bootstrap',
+		});
+		const unknownRes = await app.handle(new Request(bootUrl, { method: 'GET', headers: hUnknown }));
+		assertEquals(unknownRes.status, 200);
+		const unknownJson = await unknownRes.json();
+		assertEquals('deviceStatus' in unknownJson, false);
+
+		// 4. Forged keypair claiming devB's deviceId -> deviceStatus omitted (zero oracle)
+		const forgedDevB = await createTestDeviceIdentity(devB.deviceId);
+		const { headers: hForged } = await buildTestDeviceHeaders(forgedDevB, {
+			method: 'GET',
+			pathname: bootPath,
+			op: 'bootstrap',
+		});
+		const forgedRes = await app.handle(new Request(bootUrl, { method: 'GET', headers: hForged }));
+		assertEquals(forgedRes.status, 200);
+		const forgedJson = await forgedRes.json();
+		assertEquals('deviceStatus' in forgedJson, false);
+
+		// 5. Clock-skewed proof returns deviceStatus: 'timesync' identically for existing AND unknown deviceId
+		for (const dev of [devB, devUnknown]) {
+			const { headers: hSkew } = await buildTestDeviceHeaders(dev, {
+				method: 'GET',
+				pathname: bootPath,
+				op: 'bootstrap',
+				iatOffsetSec: 600,
+			});
+			const skewRes = await app.handle(new Request(bootUrl, { method: 'GET', headers: hSkew }));
+			assertEquals(skewRes.status, 200);
+			assertExists(skewRes.headers.get('x-server-time'));
+			assertEquals((await skewRes.json()).deviceStatus, 'timesync');
+		}
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('Pairing rejects revoked target deviceIdB with 409 ETARGETDEVICEREVOKED without revoking approver and enforces DB public_key immutability', async () => {
+	resetPairingRateLimiterForTest();
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-pair-target-revoked-12345678901234567';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		const authcode = 'pair-target-authcode';
+		db.createWiki(token);
+		db.updateWikiAuthcode(token, authcode);
+
+		const devA = await createTestDeviceIdentity('dev_approver_a01');
+		const devB = await createTestDeviceIdentity('dev_revoked_b002');
+		for (const dev of [devA, devB]) {
+			assertEquals(
+				(await postSignedRpc(app, dev, {
+					op: 'device_register',
+					token,
+					authcode,
+					deviceId: dev.deviceId,
+					publicKey: dev.publicKey,
+					vaultAdminKey: dev.vaultAdminKey,
+					...(dev === devB ? { pairingTicket: app.mintPairingTicket(token).ticket } : {}),
+				})).status,
+				200,
+			);
+		}
+		db.revokeWikiDevice(token, devB.deviceId, Date.now(), false);
+
+		// 1. Flow B pairing_request_create with revoked devB returns 409 ETARGETDEVICEREVOKED
+		const ephB = await generateEphemeralEcdhKeyPair();
+		const reqCreate = await rpc(app, {
+			op: 'pairing_request_create',
+			halftoken,
+			deviceIdB: devB.deviceId,
+			devicePubB: devB.publicKey,
+			ephPubB: ephB.publicKeySpkiB64,
+			deviceHint: 'Revoked Browser',
+		});
+		assertEquals(reqCreate.status, 409);
+		assertEquals(reqCreate.json.error, 'ETARGETDEVICEREVOKED');
+
+		// 2. Flow A pairing_claim with revoked devB returns 409 ETARGETDEVICEREVOKED and keeps session 'pending'
+		const ephA = await generateEphemeralEcdhKeyPair();
+		const initRes = await postSignedRpc(app, devA, {
+			op: 'pairing_init',
+			token,
+			authcode,
+			ephPubA: ephA.publicKeySpkiB64,
+		});
+		assertEquals(initRes.status, 200);
+		assertExists(initRes.headers.get('x-server-time'));
+		const sessionId = (await initRes.json()).sessionId as string;
+
+		const claimRevoked = await rpc(app, {
+			op: 'pairing_claim',
+			halftoken,
+			sessionId,
+			deviceIdB: devB.deviceId,
+			devicePubB: devB.publicKey,
+			ephPubB: ephB.publicKeySpkiB64,
+			deviceHint: 'Revoked Browser',
+		});
+		assertEquals(claimRevoked.status, 409);
+		assertEquals(claimRevoked.json.error, 'ETARGETDEVICEREVOKED');
+		assertEquals(db.getPairingSession(sessionId)?.status, 'pending');
+
+		// 3. If a session was already claimed before devB was revoked, pairing_approve returns 409 ETARGETDEVICEREVOKED
+		// (NEVER 403 EDEVICEREVOKED), deletes the broken session, and leaves devA active.
+		const devC = await createTestDeviceIdentity('dev_race_c_00003');
+		const ephC = await generateEphemeralEcdhKeyPair();
+		const claimC = await rpc(app, {
+			op: 'pairing_claim',
+			halftoken,
+			sessionId,
+			deviceIdB: devC.deviceId,
+			devicePubB: devC.publicKey,
+			ephPubB: ephC.publicKeySpkiB64,
+			deviceHint: 'Race Browser',
+		});
+		assertEquals(claimC.status, 200);
+		// Insert and revoke devC before devA clicks approve
+		db.upsertWikiDevice({
+			token,
+			device_id: devC.deviceId,
+			public_key: devC.publicKey,
+			enc_meta_iv: null,
+			enc_meta_ct: null,
+			push_endpoint: null,
+			created_at: Date.now(),
+			last_seen_at: Date.now(),
+		});
+		db.revokeWikiDevice(token, devC.deviceId, Date.now(), false);
+
+		const approveResp = await postSignedRpc(app, devA, {
+			op: 'pairing_approve',
+			token,
+			authcode,
+			sessionId,
+			encPayload: 'dummy-enc-payload',
+			hasDekPayload: false,
+		});
+		assertEquals(approveResp.status, 409);
+		assertEquals((await approveResp.json()).error, 'ETARGETDEVICEREVOKED');
+		assertEquals(db.getPairingSession(sessionId), undefined);
+
+		// Device A remains active and can still sync
+		const devASync = await postSignedRpc(app, devA, {
+			op: 'sync_pull',
+			token,
+			authcode,
+			sinceSeq: 0,
+		});
+		assertEquals(devASync.status, 200);
+
+		// 4. DB-layer defense-in-depth: upsertWikiDevice rejects overwriting an active device's public_key
+		const otherKey = await createTestDeviceIdentity(devA.deviceId);
+		const overwriteRes = db.upsertWikiDevice({
+			token,
+			device_id: devA.deviceId,
+			public_key: otherKey.publicKey,
+			enc_meta_iv: null,
+			enc_meta_ct: null,
+			push_endpoint: null,
+			created_at: Date.now(),
+			last_seen_at: Date.now(),
+		});
+		assertEquals(overwriteRes, { ok: false, reason: 'revoked' });
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});

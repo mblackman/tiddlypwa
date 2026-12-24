@@ -1864,12 +1864,15 @@ export class SQLiteDatastore implements Datastore {
 	): { ok: boolean; reason?: 'limit' | 'revoked' } {
 		let result: { ok: boolean; reason?: 'limit' | 'revoked' } = { ok: true };
 		this.transaction(() => {
-			const existing = this.queryEntries<{ revoked_at: number | null }>(
-				sql`SELECT revoked_at FROM wiki_devices WHERE token = :token AND device_id = :device_id`,
+			const existing = this.queryEntries<{ revoked_at: number | null; public_key: string }>(
+				sql`SELECT revoked_at, public_key FROM wiki_devices WHERE token = :token AND device_id = :device_id`,
 				{ token: device.token, device_id: device.device_id },
 			)[0];
 			if (existing) {
-				if (existing.revoked_at !== null && existing.revoked_at !== undefined) {
+				if (
+					(existing.revoked_at !== null && existing.revoked_at !== undefined) ||
+					existing.public_key !== device.public_key
+				) {
 					result = { ok: false, reason: 'revoked' };
 					return;
 				}
@@ -2179,6 +2182,11 @@ export class SQLiteDatastore implements Datastore {
 			row = found;
 		});
 		return row;
+	}
+
+	deletePairingSession(sessionId: string): boolean {
+		this.query(sql`DELETE FROM pairing_sessions WHERE session_id = :sessionId`, { sessionId });
+		return this.#changes > 0;
 	}
 
 	deleteExpiredPairingSessions(nowMs = Date.now()): number {

@@ -806,9 +806,24 @@
 
 .tiddlypwa-stepup-actions {
 	display: flex;
+	align-items: center;
 	gap: 0.5rem;
 	justify-content: flex-end;
 	flex-wrap: wrap;
+	margin-block-start: 0.25rem;
+}
+
+.tiddlypwa-stepup-actions .tiddlypwa-btn,
+.tiddlypwa-stepup-actions .tiddlypwa-btn-primary,
+.tiddlypwa-stepup-actions .tiddlypwa-btn-secondary {
+	inline-size: auto;
+	margin-block-start: 0;
+	min-block-size: var(--suite-control-height-md, 2.4rem);
+	padding-block: 0.45rem;
+	padding-inline: 1rem;
+	font-size: 0.88rem;
+	font-weight: 600;
+	white-space: nowrap;
 }
 
 .tiddlypwa-banner-info {

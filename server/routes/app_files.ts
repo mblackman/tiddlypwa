@@ -1,6 +1,7 @@
 import { brotliDecompress } from 'node:zlib';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Wiki } from '../data.d.ts';
+import { DEVICE_PROOF_MAX_SKEW_SEC, parseDeviceProofHeader, verifyDeviceProof } from '../device_proof.ts';
 import { buildAdminPageCsp, renderHomePage } from '../pages.ts';
 import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
 
@@ -159,6 +160,50 @@ export async function handleAppFileForWiki(
 			? ctx.db.getPendingWikiSeedMeta(wiki.token)
 			: undefined;
 		const halftoken = wiki.token.slice(0, Math.floor(wiki.token.length / 2));
+		const nowMs = Date.now();
+		let deviceStatus: 'active' | 'revoked' | 'timesync' | undefined;
+		let deviceWipeRequested: boolean | undefined;
+
+		if (req.method === 'GET') {
+			const proofHeader = req.headers.get('x-tiddlypwa-device-proof')?.trim();
+			if (proofHeader) {
+				const parsed = parseDeviceProofHeader(proofHeader);
+				const expectedPathname = `${ctx.effectiveBasepath}${new URL(req.url).pathname}`;
+				if (
+					parsed &&
+					parsed.claims.htm.toUpperCase() === 'GET' &&
+					parsed.claims.htu === expectedPathname &&
+					parsed.claims.op === 'bootstrap' &&
+					parsed.claims.bhash === ''
+				) {
+					const nowSec = Math.floor(nowMs / 1000);
+					if (Math.abs(nowSec - parsed.claims.iat) > DEVICE_PROOF_MAX_SKEW_SEC) {
+						// Check clock skew before DB lookup to avoid a device existence oracle.
+						deviceStatus = 'timesync';
+					} else {
+						const device = ctx.db.getWikiDevice(wiki.token, parsed.claims.dev);
+						if (device) {
+							const verified = await verifyDeviceProof(
+								proofHeader,
+								device.public_key,
+								{ method: 'GET', pathname: expectedPathname, op: 'bootstrap', bodyHash: '' },
+								ctx.jtiReplayCache,
+								nowSec,
+							);
+							if (verified.ok) {
+								if (device.revoked_at !== null && device.revoked_at !== undefined) {
+									deviceStatus = 'revoked';
+									deviceWipeRequested = Boolean(device.wipe_requested);
+								} else {
+									deviceStatus = 'active';
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		return Response.json({
 			endpoint: ctx.effectiveBasepath + '/tid.dly',
 			halftoken,
@@ -176,7 +221,9 @@ export async function handleAppFileForWiki(
 					themeCount: seedMeta.themeCount,
 				}
 				: null,
-		}, { headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' } });
+			...(deviceStatus !== undefined ? { deviceStatus } : {}),
+			...(deviceWipeRequested !== undefined ? { deviceWipeRequested } : {}),
+		}, { headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' } });
 	}
 	if (filename === 'manifest.webmanifest') {
 		const manifestBytes = utfenc.encode(GENERIC_FALLBACK_MANIFEST_JSON);

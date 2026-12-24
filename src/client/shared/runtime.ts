@@ -15,6 +15,8 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	EAUTH: 'Wrong password, salt, and/or sync token',
 	EPROTO: 'Protocol incompatibility',
 	EDEVICEREVOKED: 'This device has been revoked (EDEVICEREVOKED)',
+	ETARGETDEVICEREVOKED:
+		'The browser requesting pairing used a previously revoked device ID. Refresh or retry pairing on that browser (ETARGETDEVICEREVOKED)',
 	EDEVICEUNREGISTERED: 'This browser needs approval from a signed-in device before it can sync (EDEVICEUNREGISTERED)',
 	ESTEPUPREQUIRED: 'Vault step-up verification is required for this action (ESTEPUPREQUIRED)',
 	ETIMESYNC: 'Device clock is out of sync with the server (ETIMESYNC)',
@@ -327,6 +329,7 @@ export interface BootstrapModalLike {
 	showPairingPanel?(opts: Record<string, unknown>): void;
 	hidePairingPanel?(opts?: { showForm?: boolean }): void;
 	updateTokenValue?(value: string, locked?: boolean): void;
+	getTokenValue?(): string;
 	addTokenInput(
 		onChange: (evt: { target: { value: string } }) => void,
 		initial?: string | null,
@@ -617,6 +620,8 @@ export interface PwaStorageHost {
 		opts?: boolean | {
 			retriedDeviceAuth?: boolean;
 			retriedTimeSync?: boolean;
+			retriedReplay?: boolean;
+			suppressRevokeOnDeviceRegister?: boolean;
 			stepUpDek?: Uint8Array<ArrayBuffer> | null;
 		},
 	): Promise<Record<string, unknown>>;
@@ -676,6 +681,8 @@ export interface PwaStorageHost {
 		error?: unknown;
 		deviceRegistered?: boolean;
 		pairingRequired?: boolean;
+		deviceRevoked?: boolean;
+		wipeRequested?: boolean;
 	}>;
 	unlockWithBiometrics(sessionRecord: BiometricSessionRecord): Promise<boolean>;
 	unlockWithSyncedPrfSlots(prfSlots: PrfKeySlot[]): Promise<boolean>;

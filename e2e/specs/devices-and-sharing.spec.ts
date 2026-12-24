@@ -241,10 +241,14 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 
 			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
 
-			// Device B locks, reloads to the pairing-first unlock modal, and wipes all local encrypted tiddlers to 0
+			// Device B locks, reloads to the pairing-first unlock modal, and wipes all local encrypted tiddlers,
+			// syncserver credentials, and metadata to 0
 			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 25_000 });
 			await expect.poll(async () => (await getIndexedDbStats(pageB)).tiddlerCount, { timeout: 15_000 }).toBe(0);
-			expect((await getIndexedDbStats(pageB)).hasSession).toBe(false);
+			const wipedStats = await getIndexedDbStats(pageB);
+			expect(wipedStats.hasSession).toBe(false);
+			expect(wipedStats.syncServerCount).toBe(0);
+			expect(wipedStats.hasSalt).toBe(false);
 
 			const lockedReason = await pageB.evaluate(() => {
 				const scopePath = new URL('.', location.href).pathname;
@@ -257,6 +261,92 @@ test.describe('Wave 4: Paired Device Revocation & Zero-Knowledge Single-Tiddler 
 			await pageB.waitForTimeout(3_000);
 			trackingRequests = false;
 			expect(postRevokeRequests).toHaveLength(0);
+		} finally {
+			await ctxA.close();
+			await ctxB.close();
+		}
+	});
+
+	test('Offline-revoked Device B with Tier 2 plugin lands on re-pair modal (no preboot prompt) and #pair= re-pair does not self-revoke Device A', async ({ browser, server }) => {
+		test.setTimeout(120_000);
+
+		const wiki = await server.createWiki('offline-revoke-repair');
+		const passphrase = 'offline-revoke-repair-passphrase-2026!';
+
+		const ctxA = await browser.newContext();
+		const ctxB = await browser.newContext();
+		const pageA = await ctxA.newPage();
+		let pageB = await ctxB.newPage();
+
+		try {
+			await unlockFreshWiki(pageA, wiki, passphrase);
+			await waitForServiceWorkerControlled(pageA);
+			expect(await waitForSyncIdle(pageA)).toBe('synced');
+
+			// Install a tiny Tier 2 JS plugin so tiddlypwa-plugins:<scope> has boot_records
+			await putTiddler(pageA, {
+				title: '$:/plugins/e2e/offline-revoke-probe',
+				type: 'application/json',
+				'plugin-type': 'plugin',
+				text: JSON.stringify({
+					tiddlers: {
+						'$:/plugins/e2e/offline-revoke-probe/mod.js': {
+							title: '$:/plugins/e2e/offline-revoke-probe/mod.js',
+							type: 'application/javascript',
+							'module-type': 'startup',
+							text: 'exports.name="e2e-offline-revoke-probe";exports.startup=function(){};',
+						},
+					},
+				}),
+			});
+			expect(await waitForSyncIdle(pageA)).toBe('synced');
+
+			// Unlock Device B (non-remembered) and sync so it has both local tiddlers and Tier 2 boot_records
+			await unlockExistingWiki(pageB, wiki, passphrase, { remember: false });
+			await waitForServiceWorkerControlled(pageB);
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+
+			const oldDeviceIdB = await pageB.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
+
+			// Close Device B BEFORE revoking it on Device A (offline/closed revocation)
+			await pageB.close();
+
+			await openControlPanelTiddlyPwaTab(pageA, 'Devices');
+			await pageA.locator('[data-testid="devices-refresh-btn"]').click();
+			const deviceBRow = pageA.locator('[data-testid="device-row"]', { hasText: oldDeviceIdB });
+			await expect(deviceBRow).toBeVisible({ timeout: 15_000 });
+			await deviceBRow.locator('[data-testid="device-revoke-open-btn"]').click();
+			await deviceBRow.locator('[data-testid="device-revoke-confirm-btn"]').click();
+			await expect(deviceBRow.locator('[data-testid="device-revoked-badge"]')).toBeVisible({ timeout: 15_000 });
+
+			// 1. Reopening the wiki URL on offline-revoked Device B must skip preboot passphrase prompt and land on pair-modal-landing
+			pageB = await ctxB.newPage();
+			await pageB.goto(wiki.url, { waitUntil: 'domcontentloaded' });
+			await expect(pageB.locator('.tiddlypwa-preboot-unlock')).toHaveCount(0);
+			await expect(pageB.getByTestId('pair-modal-landing')).toBeVisible({ timeout: 20_000 });
+
+			// 2. Also verify opening a #pair= link directly on an offline-revoked browser rotates deviceId and does NOT self-revoke Device A
+			const cpA = pageA.locator('[data-tiddler-title="$:/ControlPanel"]');
+			await cpA.getByTestId('pair-start-btn').click();
+			await expect(cpA.getByTestId('pair-copy-link-btn')).toBeVisible({ timeout: 15_000 });
+			const pairUrl = String((await getTiddler(pageA, '$:/temp/TiddlyPWAPairUrl'))?.text ?? '').trim();
+			expect(pairUrl).toContain('#pair=');
+
+			await pageB.goto('about:blank');
+			await pageB.goto(pairUrl, { waitUntil: 'domcontentloaded' });
+			await expect(cpA.getByTestId('pair-approval-card')).toBeVisible({ timeout: 20_000 });
+			await cpA.getByTestId('pair-approve-unlock-btn').click();
+
+			// Device B unlocks with a brand-new deviceId and Device A remains unlocked and synced
+			await expect(pageB.locator('.tc-page-container')).toBeVisible({ timeout: 30_000 });
+			expect(await waitForSyncIdle(pageB)).toBe('synced');
+			expect(await waitForSyncIdle(pageA)).toBe('synced');
+			const newDeviceIdB = await pageB.evaluate(
+				async () => (await globalThis.$tw!.syncadaptor.ensureLocalDeviceIdentity()).deviceId,
+			);
+			expect(newDeviceIdB).not.toBe(oldDeviceIdB);
 		} finally {
 			await ctxA.close();
 			await ctxB.close();

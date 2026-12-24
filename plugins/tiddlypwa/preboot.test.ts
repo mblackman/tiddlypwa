@@ -362,3 +362,183 @@ Deno.test('preboot.js: crash watchdog triggers after 2 silent crashes or 1 lastE
 	assert(rebuilt.includes('__TIDDLYPWA_PENDING_RECOVERY__'));
 	assert(!rebuilt.includes('__TIDDLYPWA_PREBOOT_RECOVERY__'));
 });
+
+Deno.test('preboot.js: skips passphrase prompt when device is locally marked revoked, #pair=/#ticket= is in URL, or bootstrap.json reports revoked', async () => {
+	const runScenario = async (opts: {
+		revokedFlag?: boolean;
+		hash?: string;
+		deviceRecord?: Record<string, unknown>;
+		fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+	}) => {
+		const storage = new Map<string, string>();
+		if (opts.revokedFlag) {
+			storage.set('tiddlypwa:device-revoked:/wiki/', '1');
+		}
+		let promptInserted = false;
+		let bootCalls = 0;
+
+		const makeReq = <T>(result: T) => {
+			const req: { result: T; onsuccess?: () => void; onerror?: () => void } = { result };
+			queueMicrotask(() => req.onsuccess?.());
+			return req;
+		};
+		const fakePluginsDb = {
+			objectStoreNames: { contains: (n: string) => n === 'boot_records' || n === 'meta' },
+			close: () => {},
+			transaction: () => ({
+				objectStore: (name: string) => ({
+					getAll: () =>
+						makeReq(
+							name === 'boot_records'
+								? [{ thash: new Uint8Array(32), iv: new Uint8Array(12), ct: new Uint8Array(16) }]
+								: [],
+						),
+					get: () => makeReq(undefined),
+				}),
+			}),
+		};
+		const fakeWikiDb = {
+			objectStoreNames: {
+				contains: (n: string) => n === 'session' || n === 'metadata' || (Boolean(opts.deviceRecord) && n === 'device'),
+			},
+			close: () => {},
+			transaction: () => ({
+				objectStore: (name: string) => ({
+					getAll: () =>
+						makeReq(
+							name === 'metadata'
+								? [{ keyEnvelope: { version: 2, passphraseSlot: { salt: 'AAAA', iv: 'AAAA', wrappedDek: 'AAAA' } } }]
+								: [],
+						),
+					get: () => makeReq(name === 'device' ? opts.deviceRecord : undefined),
+				}),
+			}),
+		};
+		const mockIndexedDB = {
+			open: (name: string) => {
+				const req: { result: unknown; onsuccess?: () => void } = {
+					result: name.startsWith('tiddlypwa-plugins:') ? fakePluginsDb : fakeWikiDb,
+				};
+				queueMicrotask(() => req.onsuccess?.());
+				return req;
+			},
+		};
+		const splashEl = {
+			setAttribute: () => {},
+			removeAttribute: () => {},
+			appendChild: (child: { className?: string }) => {
+				if (String(child?.className || '').includes('tiddlypwa-preboot-unlock')) {
+					promptInserted = true;
+				}
+				return child;
+			},
+		};
+		const fakeStoreEl = {
+			textContent: JSON.stringify([
+				{
+					title: '$:/plugins/mblackman/tiddlypwa',
+					text: JSON.stringify({
+						tiddlers: {
+							'$:/plugins/mblackman/tiddlypwa/argon2ian.js': {
+								text: 'module.exports.ArgonWorker = { hashOnce: async () => new Uint8Array(32) };',
+							},
+						},
+					}),
+				},
+			]),
+		};
+		const makeEl = () => ({
+			className: '',
+			style: {},
+			textContent: '',
+			setAttribute: () => {},
+			removeAttribute: () => {},
+			appendChild: () => {},
+			addEventListener: () => {},
+			remove: () => {},
+			focus: () => {},
+		});
+
+		const mockLocation = {
+			pathname: '/wiki/app.html',
+			search: '',
+			hash: opts.hash ?? '',
+			href: `https://example.com/wiki/app.html${opts.hash ?? ''}`,
+		};
+		const mockWindow: Record<string, unknown> = {
+			__TIDDLYPWA_PREBOOT_MANUAL__: true,
+			$tw: { boot: { suppressBoot: true, boot: () => bootCalls++ } },
+			localStorage: {
+				getItem: (k: string) => storage.get(k) ?? null,
+				setItem: (k: string, v: string) => storage.set(k, v),
+			},
+			sessionStorage: {
+				getItem: () => null,
+				setItem: () => {},
+			},
+			addEventListener: () => {},
+			removeEventListener: () => {},
+			...(opts.fetchImpl ? { fetch: opts.fetchImpl } : {}),
+		};
+		const mockDoc = {
+			getElementById: (id: string) => (id === 'tiddlypwa-splash' ? splashEl : null),
+			querySelector: (sel: string) => (sel === 'script.tiddlywiki-tiddler-store' ? fakeStoreEl : null),
+			createElement: () => makeEl(),
+		};
+
+		new Function('globalThis', 'document', 'location', 'indexedDB', 'fetch', prebootSource)(
+			mockWindow,
+			mockDoc,
+			mockLocation,
+			mockIndexedDB,
+			opts.fetchImpl,
+		);
+		await Promise.race([
+			(mockWindow.__tiddlypwaPreboot as () => Promise<void>)(),
+			new Promise((r) => setTimeout(r, 150)),
+		]);
+		return { promptInserted, bootCalls, storage };
+	};
+
+	const baselineRes = await runScenario({});
+	assertEquals(baselineRes.promptInserted, true, 'Baseline non-revoked launch must render preboot passphrase prompt');
+
+	const revokedRes = await runScenario({ revokedFlag: true });
+	assertEquals(revokedRes.promptInserted, false, 'preboot must NOT prompt for passphrase when device is revoked');
+	assertEquals(revokedRes.bootCalls, 1);
+
+	const pairRes = await runScenario({ hash: '#pair=session123456.secret123456' });
+	assertEquals(pairRes.promptInserted, false, 'preboot must NOT prompt for passphrase when #pair= is in URL');
+	assertEquals(pairRes.bootCalls, 1);
+
+	const ticketRes = await runScenario({ hash: '#ticket=one-time-admin-ticket-123456' });
+	assertEquals(ticketRes.promptInserted, false, 'preboot must NOT prompt for passphrase when #ticket= is in URL');
+	assertEquals(ticketRes.bootCalls, 1);
+
+	const deviceKp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+	let bootstrapCalls = 0;
+	const onlineRevokedRes = await runScenario({
+		deviceRecord: { deviceId: 'online_revoked_dev_1234', keyPair: deviceKp },
+		fetchImpl: () => {
+			bootstrapCalls++;
+			if (bootstrapCalls === 1) {
+				return Promise.resolve(
+					new Response(JSON.stringify({ deviceStatus: 'timesync', serverTime: Date.now() }), {
+						status: 200,
+						headers: { 'x-server-time': String(Date.now()) },
+					}),
+				);
+			}
+			return Promise.resolve(
+				new Response(JSON.stringify({ deviceStatus: 'revoked', deviceWipeRequested: false }), { status: 200 }),
+			);
+		},
+	});
+	assertEquals(bootstrapCalls, 2, 'preboot must retry bootstrap.json probe once after timesync');
+	assertEquals(
+		onlineRevokedRes.promptInserted,
+		false,
+		'preboot must skip passphrase prompt when bootstrap.json reports deviceStatus=revoked',
+	);
+	assertEquals(onlineRevokedRes.bootCalls, 1);
+});

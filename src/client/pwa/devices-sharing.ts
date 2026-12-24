@@ -16,6 +16,7 @@ import {
 	getDeviceRevokedStorageKey,
 	getTw,
 	KNOWN_ERRORS,
+	LOCKED_REASON_SESSION_KEY,
 	type PwaStorageHost,
 	utfenc,
 } from '../shared/runtime.ts';
@@ -244,6 +245,39 @@ function clearRevokedKeyMaterial(host: PwaStorageHost): void {
 	host.biometricSession = null;
 }
 
+export async function clearLocalDeviceIdentity(host: PwaStorageHost): Promise<void> {
+	host._localDeviceIdentity = undefined;
+	host._registeredDeviceServers?.clear();
+	try {
+		await host.store?.clearDevice?.();
+	} catch (_e) {
+		// ignore device store clear errors
+	}
+}
+
+export async function rotateLocalDeviceIdentity(host: PwaStorageHost): Promise<DeviceIdentity> {
+	await clearLocalDeviceIdentity(host);
+	return await ensureLocalDeviceIdentity(host);
+}
+
+export function clearDeviceRevokedFlags(host: PwaStorageHost): void {
+	host.deviceRevoked = false;
+	const scopePath = host.getScopePath?.() || (typeof location !== 'undefined' ? location.pathname : '/');
+	try {
+		globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
+	} catch (_e) {
+		// ignore localStorage errors
+	}
+	try {
+		const lockKey = `${LOCKED_REASON_SESSION_KEY}:${scopePath || '/'}`;
+		if (globalThis.sessionStorage?.getItem(lockKey) === 'revoked') {
+			globalThis.sessionStorage.removeItem(lockKey);
+		}
+	} catch (_e) {
+		// ignore sessionStorage errors
+	}
+}
+
 export async function handleDeviceRevoked(
 	host: PwaStorageHost,
 	opts: { wipeRequested?: boolean } = {},
@@ -254,13 +288,7 @@ export async function handleDeviceRevoked(
 	host.stopRealtimeMonitor('disabled');
 	// Permanently revoked device IDs can never be re-registered on the server; clear the dead
 	// identity so this browser generates a fresh ECDSA P-256 identity when re-pairing.
-	host._localDeviceIdentity = undefined;
-	host._registeredDeviceServers?.clear();
-	try {
-		await host.store?.clearDevice?.();
-	} catch (_e) {
-		// ignore device store clear errors
-	}
+	await clearLocalDeviceIdentity(host);
 	try {
 		const scopePath = host.getScopePath?.() || location.pathname;
 		globalThis.localStorage?.setItem(getDeviceRevokedStorageKey(scopePath), '1');
@@ -302,7 +330,9 @@ export async function handleDeviceRevoked(
 		const scopePath = host.getScopePath?.() || location.pathname;
 		try {
 			if (host.db) {
-				const stores = ['tiddlers', 'blobs'].filter((s) => host.db!.objectStoreNames.contains(s));
+				const stores = ['tiddlers', 'blobs', 'syncserver', 'metadata'].filter((s) =>
+					host.db!.objectStoreNames.contains(s)
+				);
 				if (stores.length > 0) {
 					await new Promise<void>((resolve) => {
 						const tx = host.db!.transaction(stores, 'readwrite');
@@ -314,6 +344,13 @@ export async function handleDeviceRevoked(
 			}
 		} catch (_e) {
 			// ignore local cache wipe error
+		}
+		if (host.store) {
+			host.store.dirtyCount = 0;
+			host.store.oversizedCount = 0;
+			host.store.trashCount = 0;
+			host.store.trashBytes = 0;
+			host.store.countersHydrated = false;
 		}
 		await Promise.all([
 			host.deleteDatabaseSafe?.(`tiddlypwa-plugins:${scopePath}`),
@@ -442,12 +479,7 @@ export function clearDeviceReenrollBlock(
 		if (opts.markRegistered) {
 			if (!host._registeredDeviceServers) host._registeredDeviceServers = new Set();
 			host._registeredDeviceServers.add(serverKey);
-			try {
-				const scopePath = host.getScopePath?.() || location.pathname;
-				globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
-			} catch (_e) {
-				// ignore localStorage errors
-			}
+			clearDeviceRevokedFlags(host);
 		}
 	}
 	if (host.wiki) {
@@ -480,38 +512,55 @@ export async function ensureDeviceRegistered(
 	const inFlight = host._deviceRegisterPromises.get(serverKey);
 	if (inFlight) return await inFlight;
 	const promise = (async () => {
-		const id = await ensureLocalDeviceIdentity(host);
-		const { encMetaIv, encMetaCt } = await encryptDeviceMeta(
-			host,
-			id.deviceName || id.platform || 'Web Browser',
-			id.platform || detectDefaultDevicePlatform(),
-		);
+		let id = await ensureLocalDeviceIdentity(host);
 		const pairingTicket = host._pendingPairingTicket || undefined;
 		const vaultAdminKey = host.basebits ? await deriveVaultAdminKeyB64(host.basebits) : undefined;
-		await rpcToServer(host, server, {
-			op: 'device_register',
-			deviceId: id.deviceId,
-			publicKey: id.publicKeySpkiB64,
-			...(vaultAdminKey ? { vaultAdminKey } : {}),
-			...(pairingTicket ? { pairingTicket } : {}),
-			...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
-		});
+		const registerWithIdentity = async (
+			devId: DeviceIdentity,
+			suppressRevoke: boolean,
+		): Promise<void> => {
+			const { encMetaIv, encMetaCt } = await encryptDeviceMeta(
+				host,
+				devId.deviceName || devId.platform || 'Web Browser',
+				devId.platform || detectDefaultDevicePlatform(),
+			);
+			await rpcToServer(
+				host,
+				server,
+				{
+					op: 'device_register',
+					deviceId: devId.deviceId,
+					publicKey: devId.publicKeySpkiB64,
+					...(vaultAdminKey ? { vaultAdminKey } : {}),
+					...(pairingTicket ? { pairingTicket } : {}),
+					...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
+				},
+				suppressRevoke ? { suppressRevokeOnDeviceRegister: true } : {},
+			);
+		};
+		try {
+			await registerWithIdentity(id, Boolean(pairingTicket));
+		} catch (e) {
+			const err = e as { code?: string } | null;
+			if (pairingTicket && err?.code === 'EDEVICEREVOKED') {
+				// Server rejects revoked device_id before consuming pairingTicket; rotate to a fresh identity and retry once.
+				id = await rotateLocalDeviceIdentity(host);
+				await registerWithIdentity(id, false);
+			} else {
+				throw e;
+			}
+		}
 		if (pairingTicket) {
 			host._pendingPairingTicket = null;
 		}
 		reenrollRequiredServers.get(host)?.delete(serverKey);
 		if (host.wiki) {
-			host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollRequired');
-			host.wiki.deleteTiddler('$:/status/TiddlyPWADeviceReenrollReason');
-			host.wiki.deleteTiddler('$:/status/TiddlyPWASyncError');
+			host.wiki.deleteTiddler?.('$:/status/TiddlyPWADeviceReenrollRequired');
+			host.wiki.deleteTiddler?.('$:/status/TiddlyPWADeviceReenrollReason');
+			host.wiki.deleteTiddler?.('$:/status/TiddlyPWASyncError');
 		}
 		host._registeredDeviceServers.add(serverKey);
-		try {
-			const scopePath = host.getScopePath?.() || location.pathname;
-			globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
-		} catch (_e) {
-			// ignore localStorage errors
-		}
+		clearDeviceRevokedFlags(host);
 	})();
 	host._deviceRegisterPromises.set(serverKey, promise);
 	try {
@@ -531,6 +580,7 @@ export async function rpcToServer(
 			retriedDeviceAuth?: boolean;
 			retriedTimeSync?: boolean;
 			retriedReplay?: boolean;
+			suppressRevokeOnDeviceRegister?: boolean;
 			stepUpDek?: Uint8Array<ArrayBuffer> | null;
 		} = {},
 ): Promise<Record<string, unknown>> {
@@ -594,7 +644,12 @@ export async function rpcToServer(
 		} else if (errCode === 'EDEVICEUNREGISTERED') {
 			handleDevicePairingRequired(host, server, 'EDEVICEUNREGISTERED');
 		} else if (errCode === 'EDEVICEREVOKED') {
-			await handleDeviceRevoked(host, { wipeRequested: Boolean(json?.wipeRequested) });
+			const suppressForTicketRegister = op === 'device_register' &&
+				Boolean(payload?.pairingTicket) &&
+				Boolean(opts.suppressRevokeOnDeviceRegister);
+			if (!suppressForTicketRegister) {
+				await handleDeviceRevoked(host, { wipeRequested: Boolean(json?.wipeRequested) });
+			}
 		}
 		const err = new Error(KNOWN_ERRORS[errCode] || errCode) as Error & {
 			code?: string;

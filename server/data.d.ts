@@ -446,6 +446,7 @@ export interface Datastore {
 		},
 	): boolean;
 	consumePairingSession(sessionId: string, deviceIdB: string, nowMs?: number): PairingSessionRow | undefined;
+	deletePairingSession(sessionId: string): boolean;
 	deleteExpiredPairingSessions(nowMs?: number): number;
 	createShare(
 		share: Omit<SharedTiddlerRow, 'views_used' | 'revoked_at' | 'size_bytes'> & { size_bytes?: number },

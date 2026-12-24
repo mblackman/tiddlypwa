@@ -846,6 +846,8 @@ Formatted with `deno fmt`.
 		/** @type {HTMLInputElement | null} */
 		confirmInput = null;
 		/** @type {HTMLInputElement | null} */
+		tokenInput = null;
+		/** @type {HTMLInputElement | null} */
 		saltInput = null;
 		/** @type {((value: string) => string | null | undefined) | null} */
 		saltValidator = null;
@@ -1874,7 +1876,10 @@ Formatted with `deno fmt`.
 				if (!this.formShown) {
 					this.showForm();
 				} else {
-					/** @type {HTMLElement | null} */ (this.form.querySelector('input, button'))?.focus?.();
+					/** @type {HTMLElement | null} */ (
+						this.form.querySelector('input:not([readonly]), button') ||
+						this.form.querySelector('input, button')
+					)?.focus?.();
 				}
 			}
 		}
@@ -1886,11 +1891,22 @@ Formatted with `deno fmt`.
 		 * @returns {void}
 		 */
 		updateTokenValue(value, locked = false) {
-			const input = /** @type {HTMLInputElement | null} */ (document.getElementById('tiddlypwa-sync-token'));
+			const input = this.tokenInput ||
+				/** @type {HTMLInputElement | null} */ (document.getElementById('tiddlypwa-sync-token'));
 			if (input) {
 				input.value = value || '';
 				input.readOnly = Boolean(locked);
 			}
+		}
+
+		/**
+		 * Returns the current trimmed sync token input value if mounted.
+		 * @returns {string}
+		 */
+		getTokenValue() {
+			const input = this.tokenInput ||
+				/** @type {HTMLInputElement | null} */ (document.getElementById('tiddlypwa-sync-token'));
+			return input ? String(input.value || '').trim() : '';
 		}
 
 		/**
@@ -2145,7 +2161,9 @@ Formatted with `deno fmt`.
 			} else if (this.recoveryMode && this.recoveryInput) {
 				this.recoveryInput.focus();
 			} else {
-				this.form.querySelector('input')?.focus();
+				/** @type {HTMLElement | null} */ (
+					this.form.querySelector('input:not([readonly])') || this.form.querySelector('input')
+				)?.focus?.();
 			}
 			return new Promise((resolve) => {
 				this._pendingFormResolve = resolve;
@@ -2199,13 +2217,16 @@ Formatted with `deno fmt`.
 				attributes: {
 					id: 'tiddlypwa-sync-token',
 					type: 'text',
-					name: 'username',
-					autocomplete: 'username',
+					name: 'sync-token',
+					autocomplete: 'off',
+					autocorrect: 'off',
+					autocapitalize: 'none',
 					spellcheck: 'false',
 					enterkeyhint: 'next',
 				},
 				eventListeners: [{ name: 'change', handlerFunction }, { name: 'input', handlerFunction }],
 			});
+			this.tokenInput = input;
 			if (initialValue) {
 				input.value = initialValue;
 			}

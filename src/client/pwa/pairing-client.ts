@@ -19,12 +19,19 @@ import {
 } from '../crypto/device-proof.ts';
 import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc, b64urlEnc } from '../shared/encoding.ts';
-import { getTw, type PwaStorageHost } from '../shared/runtime.ts';
+import {
+	getDeviceRevokedStorageKey,
+	getTw,
+	LOCKED_REASON_SESSION_KEY,
+	type PwaStorageHost,
+} from '../shared/runtime.ts';
 import {
 	clearDeviceReenrollBlock,
 	detectDefaultDevicePlatform,
 	encryptDeviceMeta,
 	ensureLocalDeviceIdentity,
+	rotateLocalDeviceIdentity,
+	updateServerClockOffset,
 } from './devices-sharing.ts';
 
 interface ActivePairingSession {
@@ -518,7 +525,10 @@ export async function approveActivePairing(
 		}
 		await runApprove(null);
 	} catch (e) {
-		const err = e as { message?: string } | null;
+		const err = e as { code?: string; message?: string } | null;
+		if (err?.code === 'ETARGETDEVICEREVOKED') {
+			cancelActivePairing(host);
+		}
 		host.wiki.addTiddler({
 			title: '$:/status/TiddlyPWADevicesNotice',
 			text: `Failed to approve pairing: ${err?.message || String(e)}`,
@@ -680,6 +690,10 @@ export async function submitManualPairingTicket(host: PwaStorageHost, rawInput?:
 	const server = await host.getPrimarySyncServer();
 	if (!server) return false;
 	cancelInWikiSelfPairing(host);
+	if (host.deviceRevoked || hasLocalRevokedFlag(host)) {
+		await rotateLocalDeviceIdentity(host);
+		host.deviceRevoked = false;
+	}
 	host._pendingPairingTicket = parsed.ticket;
 	try {
 		await host.ensureDeviceRegistered(server);
@@ -722,6 +736,25 @@ export function extractHalftokenFromPathname(pathname: string): string | null {
 	return null;
 }
 
+function hasLocalRevokedFlag(host: PwaStorageHost): boolean {
+	const scopePath = host.getScopePath?.() || (typeof location !== 'undefined' ? location.pathname : '/');
+	try {
+		if (globalThis.localStorage?.getItem(getDeviceRevokedStorageKey(scopePath)) === '1') {
+			return true;
+		}
+	} catch (_e) {
+		// ignore localStorage errors
+	}
+	try {
+		if (globalThis.sessionStorage?.getItem(`${LOCKED_REASON_SESSION_KEY}:${scopePath || '/'}`) === 'revoked') {
+			return true;
+		}
+	} catch (_e) {
+		// ignore sessionStorage errors
+	}
+	return false;
+}
+
 export async function runNewDevicePairingFlow(
 	host: PwaStorageHost,
 	params: {
@@ -735,79 +768,101 @@ export async function runNewDevicePairingFlow(
 		signal?: AbortSignal;
 	},
 ): Promise<CompletedPairingResult | null> {
-	const id = await ensureLocalDeviceIdentity(host);
+	let id = (host.deviceRevoked || hasLocalRevokedFlag(host))
+		? await rotateLocalDeviceIdentity(host)
+		: await ensureLocalDeviceIdentity(host);
 	const { keyPair: ephKeyPair, publicKeySpkiB64: ephPubB } = await generateEphemeralEcdhKeyPair();
-	const deviceHint = id.deviceName || detectDefaultDevicePlatform();
+	let deviceHint = id.deviceName || detectDefaultDevicePlatform();
 
 	let sessionId = params.sessionId || '';
 	let ephPubA: string | null = null;
-	let expiresAt = Date.now() + 180_000;
+	let expiresAt = Date.now() + (host._serverClockOffsetMs || 0) + 180_000;
 
 	params.onStateChange?.({ phase: 'claiming' });
 
-	if (params.mode === 'qr_claim') {
-		const claimResp = await fetch(params.serverUrl, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'pairing_claim',
-				halftoken: params.halftoken,
+	for (let attempt = 0; attempt < 2; attempt++) {
+		if (params.mode === 'qr_claim') {
+			const claimResp = await fetch(params.serverUrl, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'pairing_claim',
+					halftoken: params.halftoken,
+					sessionId,
+					deviceIdB: id.deviceId,
+					devicePubB: id.publicKeySpkiB64,
+					ephPubB,
+					deviceHint,
+				}),
+			});
+			updateServerClockOffset(host, claimResp);
+			const claimJson = (await claimResp.json().catch(() => ({}))) as Record<string, unknown>;
+			if (!claimResp.ok || typeof claimJson.ephPubA !== 'string') {
+				const errCode = String(claimJson.error || `HTTP_${claimResp.status}`);
+				if (attempt === 0 && (errCode === 'ETARGETDEVICEREVOKED' || errCode === 'EDEVICEREVOKED')) {
+					id = await rotateLocalDeviceIdentity(host);
+					deviceHint = id.deviceName || detectDefaultDevicePlatform();
+					continue;
+				}
+				throw new Error(errCode);
+			}
+			sessionId = String(claimJson.sessionId || sessionId);
+			ephPubA = claimJson.ephPubA;
+			if (typeof claimJson.expiresAt === 'number') expiresAt = claimJson.expiresAt;
+			const localExpiresAt = expiresAt - (host._serverClockOffsetMs || 0);
+			const { sasCode } = await derivePairingKeyAndSas({
+				myPrivateKey: ephKeyPair.privateKey,
+				peerPublicKeySpkiB64: ephPubA,
 				sessionId,
-				deviceIdB: id.deviceId,
-				devicePubB: id.publicKeySpkiB64,
-				ephPubB,
-				deviceHint,
-			}),
-		});
-		const claimJson = (await claimResp.json().catch(() => ({}))) as Record<string, unknown>;
-		if (!claimResp.ok || typeof claimJson.ephPubA !== 'string') {
-			throw new Error(String(claimJson.error || `HTTP_${claimResp.status}`));
+				qrSecretB64: params.qrSec,
+			});
+			params.onStateChange?.({ phase: 'waiting_sas', sasCode, expiresAt: localExpiresAt });
+			params.onStatus(
+				`<p><strong>Waiting for approval on your signed-in browser…</strong></p><p>Verification code: <code style="font-size:1.25rem;font-weight:bold;">${sasCode}</code></p>`,
+			);
+			break;
+		} else {
+			const reqResp = await fetch(params.serverUrl, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'pairing_request_create',
+					halftoken: params.halftoken,
+					deviceIdB: id.deviceId,
+					devicePubB: id.publicKeySpkiB64,
+					ephPubB,
+					deviceHint,
+				}),
+			});
+			updateServerClockOffset(host, reqResp);
+			const reqJson = (await reqResp.json().catch(() => ({}))) as Record<string, unknown>;
+			if (!reqResp.ok || typeof reqJson.sessionId !== 'string' || typeof reqJson.shortCode !== 'string') {
+				const errCode = String(reqJson.error || `HTTP_${reqResp.status}`);
+				if (attempt === 0 && (errCode === 'ETARGETDEVICEREVOKED' || errCode === 'EDEVICEREVOKED')) {
+					id = await rotateLocalDeviceIdentity(host);
+					deviceHint = id.deviceName || detectDefaultDevicePlatform();
+					continue;
+				}
+				throw new Error(errCode);
+			}
+			sessionId = reqJson.sessionId;
+			if (typeof reqJson.expiresAt === 'number') expiresAt = reqJson.expiresAt;
+			const localExpiresAt = expiresAt - (host._serverClockOffsetMs || 0);
+			params.onStateChange?.({ phase: 'waiting_code', shortCode: reqJson.shortCode, expiresAt: localExpiresAt });
+			params.onStatus(
+				`<p><strong>Pair with an existing browser</strong></p><p>On your signed-in browser, open <strong>Control Panel &rarr; Storage and Sync &rarr; Devices</strong> and enter:</p><p style="text-align:center;"><code style="font-size:1.4rem;font-weight:bold;letter-spacing:0.08em;">${reqJson.shortCode}</code></p><p style="font-size:0.85rem;opacity:0.8;">Waiting for approval…</p>`,
+			);
+			break;
 		}
-		sessionId = String(claimJson.sessionId || sessionId);
-		ephPubA = claimJson.ephPubA;
-		if (typeof claimJson.expiresAt === 'number') expiresAt = claimJson.expiresAt;
-		const { sasCode } = await derivePairingKeyAndSas({
-			myPrivateKey: ephKeyPair.privateKey,
-			peerPublicKeySpkiB64: ephPubA,
-			sessionId,
-			qrSecretB64: params.qrSec,
-		});
-		params.onStateChange?.({ phase: 'waiting_sas', sasCode, expiresAt });
-		params.onStatus(
-			`<p><strong>Waiting for approval on your signed-in browser…</strong></p><p>Verification code: <code style="font-size:1.25rem;font-weight:bold;">${sasCode}</code></p>`,
-		);
-	} else {
-		const reqResp = await fetch(params.serverUrl, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				tiddlypwa: 1,
-				op: 'pairing_request_create',
-				halftoken: params.halftoken,
-				deviceIdB: id.deviceId,
-				devicePubB: id.publicKeySpkiB64,
-				ephPubB,
-				deviceHint,
-			}),
-		});
-		const reqJson = (await reqResp.json().catch(() => ({}))) as Record<string, unknown>;
-		if (!reqResp.ok || typeof reqJson.sessionId !== 'string' || typeof reqJson.shortCode !== 'string') {
-			throw new Error(String(reqJson.error || `HTTP_${reqResp.status}`));
-		}
-		sessionId = reqJson.sessionId;
-		if (typeof reqJson.expiresAt === 'number') expiresAt = reqJson.expiresAt;
-		params.onStateChange?.({ phase: 'waiting_code', shortCode: reqJson.shortCode, expiresAt });
-		params.onStatus(
-			`<p><strong>Pair with an existing browser</strong></p><p>On your signed-in browser, open <strong>Control Panel &rarr; Storage and Sync &rarr; Devices</strong> and enter:</p><p style="text-align:center;"><code style="font-size:1.4rem;font-weight:bold;letter-spacing:0.08em;">${reqJson.shortCode}</code></p><p style="font-size:0.85rem;opacity:0.8;">Waiting for approval…</p>`,
-		);
 	}
 
 	const completePathname = new URL(
 		params.serverUrl,
 		typeof location !== 'undefined' ? location.href : 'https://localhost',
 	).pathname;
-	while (Date.now() < expiresAt) {
+	while ((Date.now() + (host._serverClockOffsetMs || 0)) < expiresAt) {
 		if (params.signal?.aborted) {
 			params.onStateChange?.({ phase: 'cancelled' });
 			return null;
@@ -840,6 +895,7 @@ export async function runNewDevicePairingFlow(
 			},
 			body: bodyStr,
 		});
+		updateServerClockOffset(host, pollResp);
 		const pollJson = (await pollResp.json().catch(() => ({}))) as Record<string, unknown>;
 		if (!pollResp.ok) {
 			if (pollResp.status === 404) {

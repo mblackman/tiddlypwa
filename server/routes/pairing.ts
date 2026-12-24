@@ -6,6 +6,7 @@ import {
 	verifyDeviceProof,
 } from '../device_proof.ts';
 import {
+	constantTimeEqual,
 	DEVICE_ID_RE,
 	getClientIp,
 	parseDeviceEncryptedMeta,
@@ -80,6 +81,20 @@ function lookupWikiByHalftoken(ctx: ServerContext, halftoken: unknown) {
 	return ctx.db.getWikiByPrefix(halftoken) || null;
 }
 
+function isTargetDeviceConflict(
+	ctx: ServerContext,
+	token: string,
+	deviceIdB: string,
+	devicePubB: string,
+): boolean {
+	const existing = ctx.db.getWikiDevice(token, deviceIdB);
+	if (!existing) return false;
+	return (
+		(existing.revoked_at !== null && existing.revoked_at !== undefined) ||
+		!constantTimeEqual(devicePubB, existing.public_key)
+	);
+}
+
 export async function handlePairingInit(
 	ctx: ServerContext,
 	data: Record<string, unknown>,
@@ -128,7 +143,7 @@ export async function handlePairingInit(
 			shortCode: formatShortCode(shortCode),
 			expiresAt,
 		},
-		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 200 },
 	);
 }
 
@@ -159,6 +174,12 @@ export async function handlePairingRequestCreate(
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
 	const nowMs = Date.now();
+	if (isTargetDeviceConflict(ctx, wiki.token, deviceIdB, devicePubB)) {
+		return Response.json(
+			{ error: 'ETARGETDEVICEREVOKED' },
+			{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 409 },
+		);
+	}
 	const sessionId = encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 	const shortCode = generateShortCode();
 	const expiresAt = nowMs + PAIRING_SESSION_TTL_MS;
@@ -195,7 +216,7 @@ export async function handlePairingRequestCreate(
 			shortCode: formatShortCode(shortCode),
 			expiresAt,
 		},
-		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 200 },
 	);
 }
 
@@ -247,6 +268,12 @@ export async function handlePairingClaim(
 		ctx.db.incrementPairingAttempts(session.session_id);
 		return Response.json({ error: 'ECONFLICT' }, { headers: ctx.corsHeaders(), status: 409 });
 	}
+	if (isTargetDeviceConflict(ctx, wiki.token, deviceIdB, devicePubB)) {
+		return Response.json(
+			{ error: 'ETARGETDEVICEREVOKED' },
+			{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 409 },
+		);
+	}
 
 	const cleanHint = typeof deviceHint === 'string' ? deviceHint.trim().slice(0, 128) : null;
 	const claimed = ctx.db.claimPairingSession(session.session_id, {
@@ -266,7 +293,7 @@ export async function handlePairingClaim(
 			ephPubA: session.eph_pub_a,
 			expiresAt: session.expires_at,
 		},
-		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 200 },
 	);
 }
 
@@ -355,6 +382,14 @@ export async function handlePairingApprove(
 			errResp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 			return;
 		}
+		if (isTargetDeviceConflict(ctx, auth.token, session.device_id_b, session.device_pub_b)) {
+			ctx.db.deletePairingSession(sessionId);
+			errResp = Response.json(
+				{ error: 'ETARGETDEVICEREVOKED' },
+				{ headers: ctx.corsHeaders(), status: 409 },
+			);
+			return;
+		}
 		const upsertRes = ctx.db.upsertWikiDevice({
 			token: auth.token,
 			device_id: session.device_id_b,
@@ -366,9 +401,12 @@ export async function handlePairingApprove(
 			last_seen_at: nowMs,
 		});
 		if (!upsertRes.ok) {
+			if (upsertRes.reason === 'revoked') {
+				ctx.db.deletePairingSession(sessionId);
+			}
 			errResp = Response.json(
-				{ error: upsertRes.reason === 'revoked' ? 'EDEVICEREVOKED' : 'ELIMIT' },
-				{ headers: ctx.corsHeaders(), status: upsertRes.reason === 'revoked' ? 403 : 400 },
+				{ error: upsertRes.reason === 'revoked' ? 'ETARGETDEVICEREVOKED' : 'ELIMIT' },
+				{ headers: ctx.corsHeaders(), status: upsertRes.reason === 'revoked' ? 409 : 400 },
 			);
 			return;
 		}
@@ -436,7 +474,8 @@ export async function handlePairingComplete(
 	);
 	if (!proofResult.ok) {
 		const status = proofResult.reason === 'EPROTO' ? 400 : 401;
-		return Response.json({ error: proofResult.reason }, { headers: ctx.corsHeaders(), status });
+		const extra = proofResult.reason === 'ETIMESYNC' ? { 'x-server-time': String(nowMs) } : undefined;
+		return Response.json({ error: proofResult.reason }, { headers: ctx.corsHeaders(extra), status });
 	}
 	if (proofResult.claims.dev !== deviceIdB) {
 		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
@@ -444,7 +483,7 @@ export async function handlePairingComplete(
 	if (current.status !== 'approved') {
 		return Response.json(
 			{ ok: true, status: current.status, expiresAt: current.expires_at },
-			{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+			{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 200 },
 		);
 	}
 	const consumed = ctx.db.consumePairingSession(sessionId, deviceIdB, nowMs);
@@ -459,6 +498,6 @@ export async function handlePairingComplete(
 			encPayload: consumed.enc_payload,
 			hasDekPayload: Boolean(consumed.has_dek_payload),
 		},
-		{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store' }, status: 200 },
+		{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 200 },
 	);
 }

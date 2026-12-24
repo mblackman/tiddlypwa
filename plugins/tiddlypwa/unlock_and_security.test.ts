@@ -252,3 +252,31 @@ Deno.test('Legacy supporter-key Control Panel tab and widget are removed', () =>
 	const styleCss = Deno.readTextFileSync('./plugins/tiddlypwa/style.css');
 	assertEquals(styleCss.includes('.tiddlypwa-supporter'), false);
 });
+
+Deno.test('BootstrapModal token input disables username autofill and exposes getTokenValue()', () => {
+	const { doc, makeEl } = createDomMock();
+	const $tw: any = {
+		browser: true,
+		utils: {
+			domMaker: (tag: string, opts: any) => makeEl(tag, opts),
+			addClass() {},
+			removeClass() {},
+			htmlEncode: (s: string) => String(s),
+		},
+		wiki: { renderTiddler: () => '' },
+	};
+	const bootMod: any = { exports: {} };
+	new Function('$tw', 'module', 'document', 'location', bootstrapSource)($tw, bootMod, doc, {
+		pathname: '/w/app.html',
+		origin: 'https://wiki.example.com',
+	});
+
+	const modal = new bootMod.exports.BootstrapModal();
+	modal.addTokenInput(() => {}, 'initial-token-123', false);
+	const tokenEl = modal.form.querySelector('#tiddlypwa-sync-token');
+	assert(tokenEl, 'Expected #tiddlypwa-sync-token input');
+	assertEquals(tokenEl.getAttribute('name'), 'sync-token');
+	assertEquals(tokenEl.getAttribute('autocomplete'), 'off');
+	assertEquals(typeof modal.getTokenValue, 'function');
+	assertEquals(modal.getTokenValue(), 'initial-token-123');
+});

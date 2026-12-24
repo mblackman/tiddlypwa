@@ -7,6 +7,7 @@
 
 import { migrateLegacyServerPlugins } from '../plugins/plugin-lifecycle.ts';
 import { applyPendingWikiSeed } from '../plugins/template-seeder.ts';
+import { clearDeviceRevokedFlags, clearLocalDeviceIdentity, updateServerClockOffset } from '../pwa/devices-sharing.ts';
 import {
 	type CompletedPairingResult,
 	extractHalftokenFromPathname,
@@ -29,6 +30,7 @@ import {
 } from '../shared/runtime.ts';
 import { IdbStore } from '../storage/idb-store.ts';
 import { clearTwLocationHash, isSafariNonStandalone, suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
+import { buildDeviceProofHeader } from './device-proof.ts';
 import { pushKeyEnvelopeToServers } from './session.ts';
 
 const V1_ARGON2_PARAMS = { m: 1 << 17, t: 2, p: 1 } as const;
@@ -89,13 +91,177 @@ function isDeviceMarkedRevoked(host: PwaStorageHost): boolean {
 	return false;
 }
 
-function clearDeviceRevokedFlag(host: PwaStorageHost): void {
-	const scopePath = host.getScopePath();
+interface BootstrapJsonResponse {
+	state?: string;
+	endpoint?: string;
+	halftoken?: string;
+	salt?: string;
+	keyEnvelope?: KeyEnvelopeV2;
+	keyEnvelopeVersion?: number;
+	pairingRequired?: boolean;
+	hasPendingSeed?: boolean;
+	pendingSeedMeta?: {
+		templateName?: string;
+		tiddlerCount?: number;
+		pluginCount?: number;
+		themeCount?: number;
+	} | null;
+	deviceStatus?: 'active' | 'revoked' | 'timesync';
+	deviceWipeRequested?: boolean;
+}
+
+async function fetchBootstrapWithDeviceStatus(
+	host: PwaStorageHost,
+	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<BootstrapJsonResponse | null> {
+	let storedDevice: { deviceId: string; keyPair: CryptoKeyPair } | null = null;
 	try {
-		globalThis.localStorage?.removeItem(getDeviceRevokedStorageKey(scopePath));
+		const rec = await host.store?.getDevice?.();
+		if (rec && typeof rec.deviceId === 'string' && rec.deviceId.length >= 16 && rec.keyPair?.privateKey) {
+			storedDevice = { deviceId: rec.deviceId, keyPair: rec.keyPair };
+		}
+	} catch (_e) {
+		storedDevice = null;
+	}
+
+	const doOnce = async (): Promise<BootstrapJsonResponse | null> => {
+		const headers: Record<string, string> = {};
+		if (storedDevice) {
+			try {
+				const bootUrl = new URL('bootstrap.json', document.location.href);
+				const { header } = await buildDeviceProofHeader(storedDevice, {
+					method: 'GET',
+					pathname: bootUrl.pathname,
+					op: 'bootstrap',
+					clockOffsetMs: host._serverClockOffsetMs || 0,
+				});
+				headers['X-TiddlyPWA-Device-Proof'] = header;
+			} catch (_e) {
+				// Proceed without proof header if WebCrypto fails
+			}
+		}
+		const ctrl = !opts.signal && opts.timeoutMs ? new AbortController() : null;
+		const timer = ctrl && opts.timeoutMs ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null;
+		try {
+			const resp = await fetch('bootstrap.json', {
+				cache: 'no-store',
+				headers,
+				...(opts.signal ? { signal: opts.signal } : ctrl ? { signal: ctrl.signal } : {}),
+			});
+			updateServerClockOffset(host, resp);
+			if (!resp.ok) return null;
+			return (await resp.json()) as BootstrapJsonResponse;
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	};
+
+	const first = await doOnce();
+	if (first?.deviceStatus === 'timesync' && storedDevice) {
+		return await doOnce();
+	}
+	return first;
+}
+
+async function applyOfflineRevocationFromBootstrap(
+	host: PwaStorageHost,
+	opts: { wipeRequested?: boolean } = {},
+): Promise<{ wiped: boolean }> {
+	const wipeRequested = Boolean(opts.wipeRequested);
+	const scopePath = host.getScopePath();
+	await clearLocalDeviceIdentity(host);
+	try {
+		await host.clearSessionRecord?.();
+	} catch (_e) {
+		// ignore session clear errors
+	}
+	if (host.basebits instanceof Uint8Array) {
+		host.basebits.fill(0);
+	}
+	host.basebits = undefined;
+	host.enckeys = undefined;
+	host.mackey = undefined;
+	host.pushKey = null;
+	host.deviceMetaKey = null;
+	host.shareMetaKey = null;
+	host.watcherSignKey = null;
+	host.watcherPubKeyB64 = null;
+	host.biometricSession = null;
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWARemembered', text: 'no' });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWATrustedDevice', text: 'no' });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWABiometricConfigured', text: 'no' });
+	host.wiki.addTiddler({ title: '$:/status/TiddlyPWALocalBiometric', text: 'no' });
+	try {
+		globalThis.localStorage?.setItem(getDeviceRevokedStorageKey(scopePath), '1');
 	} catch (_e) {
 		// ignore localStorage errors
 	}
+	try {
+		globalThis.sessionStorage?.setItem(`${LOCKED_REASON_SESSION_KEY}:${scopePath || '/'}`, 'revoked');
+	} catch (_e) {
+		// ignore sessionStorage errors
+	}
+	try {
+		const pushDb = await host.openPushDb?.();
+		if (pushDb) {
+			try {
+				await new Promise<void>((resolve) => {
+					const tx = pushDb.transaction('state', 'readwrite');
+					tx.objectStore('state').delete('pushKey');
+					tx.oncomplete = () => resolve();
+					tx.onerror = () => resolve();
+				});
+			} finally {
+				pushDb.close();
+			}
+		}
+	} catch (_e) {
+		// ignore push DB clear errors
+	}
+	try {
+		if (typeof navigator !== 'undefined' && navigator.serviceWorker?.getRegistration) {
+			const reg = await navigator.serviceWorker.getRegistration();
+			const sub = await reg?.pushManager?.getSubscription?.();
+			if (sub) await sub.unsubscribe().catch(() => {});
+		}
+	} catch (_e) {
+		// ignore PushManager unsubscribe errors
+	}
+	if (wipeRequested) {
+		try {
+			if (host.db) {
+				const stores = ['tiddlers', 'blobs', 'syncserver', 'metadata'].filter((s) =>
+					host.db!.objectStoreNames.contains(s)
+				);
+				if (stores.length > 0) {
+					await new Promise<void>((resolve) => {
+						const tx = host.db!.transaction(stores, 'readwrite');
+						for (const s of stores) tx.objectStore(s).clear();
+						tx.oncomplete = () => resolve();
+						tx.onerror = () => resolve();
+					});
+				}
+			}
+		} catch (_e) {
+			// ignore local cache wipe error
+		}
+		if (host.store) {
+			host.store.dirtyCount = 0;
+			host.store.oversizedCount = 0;
+			host.store.trashCount = 0;
+			host.store.trashBytes = 0;
+			host.store.countersHydrated = false;
+		}
+		await Promise.all([
+			host.deleteDatabaseSafe?.(`tiddlypwa-plugins:${scopePath}`),
+			host.deleteDatabaseSafe?.(`tiddlypwa-capture:${scopePath}`),
+		]).catch(() => {});
+		host.salt = undefined;
+		host.keyEnvelope = null;
+		host.keyEnvelopeVersion = 0;
+		return { wiped: true };
+	}
+	return { wiped: false };
 }
 
 export async function runGetStatus(
@@ -216,7 +382,7 @@ export async function runGetStatus(
 			console.error(e);
 		}
 	}
-	const freshDb = !host.db || (
+	let freshDb = !host.db || (
 		host.store && host.store.db === host.db
 			? !(await host.store.hasAnyTiddlers())
 			: await new Promise<boolean>((resolve) => {
@@ -336,7 +502,7 @@ export async function runGetStatus(
 			const ok = await host.initialRead();
 			if (ok) {
 				clearManualLockFlag(host);
-				clearDeviceRevokedFlag(host);
+				clearDeviceRevokedFlags(host);
 				host.modal?.close();
 				delete host.modal;
 				if ((freshDb || Boolean(completed.keyEnvelope)) && host.salt) await host.saveMetadata();
@@ -418,13 +584,43 @@ export async function runGetStatus(
 		}
 	};
 
+	let prefetchedBootstrap: BootstrapJsonResponse | null = null;
+	if (
+		(!host.enckeys || Boolean(pairSessionParam)) &&
+		(typeof navigator === 'undefined' || navigator.onLine !== false)
+	) {
+		let hasStoredDevice = false;
+		try {
+			const rec = await host.store?.getDevice?.();
+			hasStoredDevice = Boolean(rec?.deviceId && rec?.keyPair?.privateKey);
+		} catch (_e) {
+			hasStoredDevice = false;
+		}
+		if (hasStoredDevice) {
+			try {
+				prefetchedBootstrap = await fetchBootstrapWithDeviceStatus(host, { timeoutMs: 2500 });
+				if (prefetchedBootstrap?.deviceStatus === 'revoked') {
+					const { wiped } = await applyOfflineRevocationFromBootstrap(host, {
+						wipeRequested: Boolean(prefetchedBootstrap.deviceWipeRequested),
+					});
+					hasTrustedSession = false;
+					if (wiped) {
+						freshDb = true;
+					}
+				}
+			} catch (_e) {
+				prefetchedBootstrap = null;
+			}
+		}
+	}
+
 	if (pairSessionParam && !host.enckeys) {
 		let pairServerUrl = new URL('/tid.dly', document.location.href).href;
 		let bootstrapHalftokenForPair: string | null = null;
 		try {
-			const bResp = await fetch('bootstrap.json', { cache: 'no-store' });
-			if (bResp.ok) {
-				const bData = (await bResp.json()) as { endpoint?: string; halftoken?: string };
+			const bData = prefetchedBootstrap || (await fetchBootstrapWithDeviceStatus(host, { timeoutMs: 2500 }));
+			if (bData) {
+				prefetchedBootstrap = bData;
 				if (typeof bData.endpoint === 'string' && bData.endpoint) {
 					pairServerUrl = new URL(bData.endpoint, document.location.href).href;
 				}
@@ -449,6 +645,7 @@ export async function runGetStatus(
 			if (outcome.status === 'completed') {
 				const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 				if (unlocked) return;
+				clearDeviceRevokedFlags(host);
 				pairToken = outcome.result.wikiToken;
 				isPaired = true;
 				deviceApprovedViaPairing = true;
@@ -544,10 +741,11 @@ export async function runGetStatus(
 				host.modal?.showModalDelayed(6900);
 			}
 			try {
-				const resp = await fetch('bootstrap.json', {
-					signal: giveUp.signal,
-					cache: 'no-store',
-				});
+				const bootData = prefetchedBootstrap || (await fetchBootstrapWithDeviceStatus(host, { signal: giveUp.signal }));
+				if (!bootData) {
+					throw new Error('Failed to load bootstrap.json');
+				}
+				prefetchedBootstrap = bootData;
 				const {
 					state,
 					endpoint,
@@ -558,22 +756,7 @@ export async function runGetStatus(
 					pairingRequired,
 					hasPendingSeed: serverHasPendingSeed,
 					pendingSeedMeta,
-				} = (await resp.json()) as {
-					state?: string;
-					endpoint?: string;
-					halftoken?: string;
-					salt?: string;
-					keyEnvelope?: KeyEnvelopeV2;
-					keyEnvelopeVersion?: number;
-					pairingRequired?: boolean;
-					hasPendingSeed?: boolean;
-					pendingSeedMeta?: {
-						templateName?: string;
-						tiddlerCount?: number;
-						pluginCount?: number;
-						themeCount?: number;
-					} | null;
-				};
+				} = bootData;
 				if (typeof rawBootstrapHalftoken === 'string' && rawBootstrapHalftoken) {
 					bootstrapHalftoken = rawBootstrapHalftoken;
 				}
@@ -675,6 +858,7 @@ export async function runGetStatus(
 							halftoken: ht,
 						});
 						if (outcome.status === 'completed') {
+							clearDeviceRevokedFlags(host);
 							const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 							if (unlocked) return true;
 							if (!bootstrapEndpoint) bootstrapEndpoint = {};
@@ -722,6 +906,7 @@ export async function runGetStatus(
 					}
 
 					// Pairing-first screen on fresh browsers when active devices already exist and no #ticket=/#pair= was supplied
+					const wasRevokedFresh = isDeviceMarkedRevoked(host);
 					if (
 						pairingRequired &&
 						ht &&
@@ -740,6 +925,7 @@ export async function runGetStatus(
 										halftoken: ht,
 									});
 									if (outcome.status === 'completed') {
+										clearDeviceRevokedFlags(host);
 										const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 										if (unlocked) {
 											resolve(true);
@@ -775,10 +961,11 @@ export async function runGetStatus(
 							const showLanding = (errorMessage?: string) => {
 								host.modal?.showPairingPanel?.({
 									view: 'landing',
-									title: 'Pair this browser',
-									description:
-										'For security, new browsers must be approved by an already signed-in browser or opened with a one-time Pair Link.',
-									primaryLabel: 'Get 8-Character Pairing Code',
+									title: wasRevokedFresh ? 'This browser was revoked' : 'Pair this browser',
+									description: wasRevokedFresh
+										? 'Access for this browser was revoked and its local cached notes were wiped. Re-pair from a signed-in browser or open a one-time Pair Link to reconnect.'
+										: 'For security, new browsers must be approved by an already signed-in browser or opened with a one-time Pair Link.',
+									primaryLabel: wasRevokedFresh ? 'Re-Pair with 8-Character Code' : 'Get 8-Character Pairing Code',
 									errorMessage,
 									onStartCode: () => startLandingCode(),
 									onSubmitPaste: (raw: string, showErr: (msg: string) => void) => {
@@ -797,6 +984,7 @@ export async function runGetStatus(
 													halftoken: ht,
 												});
 												if (outcome.status === 'completed') {
+													clearDeviceRevokedFlags(host);
 													const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 													if (unlocked) {
 														resolve(true);
@@ -849,6 +1037,10 @@ export async function runGetStatus(
 							showLanding();
 						});
 						if (unlockedViaPairingFirst) return;
+					} else if (wasRevokedFresh && !pairingRequired && !isPaired) {
+						host.modal?.setPairedNotice(
+							'<strong>This browser was revoked and wiped.</strong> No other active devices remain on the server. Enter your sync token and master password below, or open a one-time <strong>Pair</strong> link from your Server Admin Panel.',
+						);
 					}
 					host.afterSyncOnceHook = async () => {
 						await host.firstChange();
@@ -949,39 +1141,32 @@ export async function runGetStatus(
 			}
 		} else {
 			let returningEndpoint: string | undefined;
+			let returningPairingRequired: boolean | undefined;
 			try {
-				const ctrl = new AbortController();
-				const timer = setTimeout(() => ctrl.abort(), 2500);
-				try {
-					const resp = await fetch('bootstrap.json', { signal: ctrl.signal, cache: 'no-store' });
-					if (resp.ok) {
-						const bData = (await resp.json()) as {
-							endpoint?: string;
-							halftoken?: string;
-							keyEnvelope?: KeyEnvelopeV2;
-							keyEnvelopeVersion?: number;
-						};
-						if (typeof bData.endpoint === 'string' && bData.endpoint) {
-							returningEndpoint = bData.endpoint;
-						}
-						if (typeof bData.halftoken === 'string' && bData.halftoken) {
-							bootstrapHalftoken = bData.halftoken;
-						}
-						if (
-							bData.keyEnvelope &&
-							cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid &&
-							(!host.keyEnvelope ||
-								(typeof bData.keyEnvelopeVersion === 'number' &&
-									bData.keyEnvelopeVersion >= (host.keyEnvelopeVersion || 0)))
-						) {
-							host.keyEnvelope = bData.keyEnvelope;
-							host.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
-							host.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
-							envelopeUpdatedFromBootstrap = true;
-						}
+				const bData = prefetchedBootstrap || (await fetchBootstrapWithDeviceStatus(host, { timeoutMs: 2500 }));
+				if (bData) {
+					prefetchedBootstrap = bData;
+					if (typeof bData.endpoint === 'string' && bData.endpoint) {
+						returningEndpoint = bData.endpoint;
 					}
-				} finally {
-					clearTimeout(timer);
+					if (typeof bData.halftoken === 'string' && bData.halftoken) {
+						bootstrapHalftoken = bData.halftoken;
+					}
+					if (typeof bData.pairingRequired === 'boolean') {
+						returningPairingRequired = bData.pairingRequired;
+					}
+					if (
+						bData.keyEnvelope &&
+						cryptoEnvelope.validateEnvelopeStructure(bData.keyEnvelope).valid &&
+						(!host.keyEnvelope ||
+							(typeof bData.keyEnvelopeVersion === 'number' &&
+								bData.keyEnvelopeVersion >= (host.keyEnvelopeVersion || 0)))
+					) {
+						host.keyEnvelope = bData.keyEnvelope;
+						host.keyEnvelopeVersion = typeof bData.keyEnvelopeVersion === 'number' ? bData.keyEnvelopeVersion : 0;
+						host.salt = b64dec(bData.keyEnvelope.passphraseSlot.salt);
+						envelopeUpdatedFromBootstrap = true;
+					}
 				}
 			} catch (_e) {
 				// Offline or local-only wiki: fall back cleanly to local IndexedDB metadata
@@ -997,8 +1182,53 @@ export async function runGetStatus(
 				const repairEndpoint = returningEndpoint
 					? new URL(returningEndpoint, document.location.href).href
 					: (primaryServer?.url || new URL('/tid.dly', document.location.href).href);
-				if (ht && repairEndpoint) {
+				if (returningPairingRequired === false) {
+					host.modal?.setPairedNotice(
+						'<strong>This browser was revoked.</strong> No other active devices remain on the server. Enter your master password or passkey below to unlock and re-enroll this browser.',
+					);
+				} else if (ht && repairEndpoint) {
 					host.releaseBoot();
+					const startReturningFlowB = async (): Promise<boolean> => {
+						const outcome = await runModalPairingFlow({
+							mode: 'new_device_init',
+							serverUrl: repairEndpoint,
+							halftoken: ht,
+						});
+						if (outcome.status === 'completed') {
+							clearDeviceRevokedFlags(host);
+							const unlocked = await completeInstantUnlockFromPairing(outcome.result);
+							if (unlocked) return true;
+							deviceApprovedViaPairing = true;
+							host.modal?.hidePairingPanel?.({ showForm: true });
+							host.modal?.setPairedNotice(
+								'<strong>Browser Re-Paired</strong>: Enter your master password or passkey below to unlock.',
+							);
+							return false;
+						}
+						if (outcome.status === 'expired' && host.modal?.showPairingPanel) {
+							return await new Promise<boolean>((resolve) => {
+								host.modal?.showPairingPanel?.({
+									view: 'expired',
+									title: 'Pairing code expired',
+									description: 'Codes expire after 3 minutes for security.',
+									onRetry: () => {
+										void startReturningFlowB().then(resolve);
+									},
+									onCancel: () => {
+										host.modal?.hidePairingPanel?.({ showForm: true });
+										resolve(false);
+									},
+								});
+							});
+						}
+						host.modal?.hidePairingPanel?.({ showForm: true });
+						if (outcome.status === 'error') {
+							host.modal?.setFeedback(
+								`<p class="tiddlypwa-form-error">Pairing failed: ${$tw.utils.htmlEncode(outcome.message)}</p>`,
+							);
+						}
+						return false;
+					};
 					const unlockedViaRepair = await new Promise<boolean>((resolve) => {
 						const startRevokedCode = () => {
 							void (async () => {
@@ -1008,7 +1238,7 @@ export async function runGetStatus(
 									halftoken: ht,
 								});
 								if (outcome.status === 'completed') {
-									clearDeviceRevokedFlag(host);
+									clearDeviceRevokedFlags(host);
 									const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 									if (unlocked) {
 										resolve(true);
@@ -1065,7 +1295,7 @@ export async function runGetStatus(
 												halftoken: ht,
 											});
 											if (outcome.status === 'completed') {
-												clearDeviceRevokedFlag(host);
+												clearDeviceRevokedFlags(host);
 												const unlocked = await completeInstantUnlockFromPairing(outcome.result);
 												if (unlocked) {
 													resolve(true);
@@ -1093,7 +1323,6 @@ export async function runGetStatus(
 									}
 									if (parsed.kind === 'ticket') {
 										host._pendingPairingTicket = parsed.ticket;
-										clearDeviceRevokedFlag(host);
 										host.modal?.hidePairingPanel?.({ showForm: false });
 										host.modal?.setPairedNotice(
 											'<strong>One-Time Pairing Ticket Applied</strong>: Enter your master password or passkey below to unlock.',
@@ -1114,7 +1343,16 @@ export async function runGetStatus(
 						showRevokedLanding();
 					});
 					if (unlockedViaRepair) return;
+					if (!deviceApprovedViaPairing && !host._pendingPairingTicket && host.modal?.enablePairWithExistingDevice) {
+						host.modal.enablePairWithExistingDevice(() => {
+							void startReturningFlowB();
+						});
+					}
 				}
+			} else if (deviceApprovedViaPairing) {
+				host.modal?.setPairedNotice(
+					'<strong>Browser Re-Paired</strong>: Enter your master password or passkey below to unlock.',
+				);
 			}
 			if (host.keyEnvelope?.recoverySlot) {
 				host.modal?.enableRecoveryKeyOption();
@@ -1158,6 +1396,7 @@ export async function runGetStatus(
 									halftoken: ht,
 								});
 								if (outcome.status === 'completed') {
+									clearDeviceRevokedFlags(host);
 									if (outcome.result.approvedDeviceName) {
 										await persistApprovedDeviceName(host, outcome.result.approvedDeviceName);
 									}
@@ -1195,6 +1434,7 @@ export async function runGetStatus(
 										halftoken: ht,
 									});
 									if (outcome.status === 'completed') {
+										clearDeviceRevokedFlags(host);
 										if (outcome.result.approvedDeviceName) {
 											await persistApprovedDeviceName(host, outcome.result.approvedDeviceName);
 										}
@@ -1243,6 +1483,10 @@ export async function runGetStatus(
 			if (syncedBioUnlocked) {
 				let authOk = true;
 				let authFailureReason: string | undefined;
+				const liveTokenPrf = host.modal?.getTokenValue?.();
+				if (liveTokenPrf && bootstrapEndpoint) {
+					bootstrapEndpoint.token = liveTokenPrf;
+				}
 				if (freshDb && bootstrapEndpoint?.url && bootstrapEndpoint?.token && serverState === 'existing') {
 					host.modal?.setProgress(null, 'Verifying credentials with sync server…');
 					const authRes = await host.verifyAuthWithServer(bootstrapEndpoint.url, bootstrapEndpoint.token);
@@ -1276,6 +1520,14 @@ export async function runGetStatus(
 				}
 				if (authOk) {
 					clearManualLockFlag(host);
+					if (
+						deviceApprovedViaPairing ||
+						host._pendingPairingTicket ||
+						(freshDb && bootstrapEndpoint?.token) ||
+						prefetchedBootstrap?.pairingRequired === false
+					) {
+						clearDeviceRevokedFlags(host);
+					}
 					host.modal?.close();
 					delete host.modal;
 					if (freshDb || envelopeUpdatedFromBootstrap) {
@@ -1317,6 +1569,10 @@ export async function runGetStatus(
 			while (!checked && host.modal) {
 				const secret = await host.modal.formSubmitted();
 				if (!host.modal) break;
+				const liveTokenVal = host.modal.getTokenValue?.();
+				if (liveTokenVal && bootstrapEndpoint) {
+					bootstrapEndpoint.token = liveTokenVal;
+				}
 				unlockedFromLegacyV1 = false;
 				legacyV1Secret = null;
 				const usingRecovery = typeof host.modal.isRecoveryMode === 'function' && host.modal.isRecoveryMode();
@@ -1508,6 +1764,14 @@ export async function runGetStatus(
 		}
 		if (!checked) return;
 		clearManualLockFlag(host);
+		if (
+			deviceApprovedViaPairing ||
+			host._pendingPairingTicket ||
+			(freshDb && bootstrapEndpoint?.token) ||
+			prefetchedBootstrap?.pairingRequired === false
+		) {
+			clearDeviceRevokedFlags(host);
+		}
 		const wantTrustDevice = Boolean(host.modal?.isTrustDeviceChecked?.());
 		if (freshDb || envelopeUpdatedFromBootstrap || upgradedLegacyV1) {
 			await host.saveMetadata();
