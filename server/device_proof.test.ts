@@ -392,3 +392,52 @@ Deno.test('device_proof: request proof meta WeakMap and vault admin HMAC step-up
 	assertEquals(verifyVaultAdminProof(validProof, vaultAdminKeyB64, { ...claims, op: 'other_op' }), false);
 	assertEquals(verifyVaultAdminProof(validProof, vaultAdminKeyB64, { ...claims, jti: 'different_jti_123456' }), false);
 });
+
+Deno.test('H6: JTI skew-window replay stays rejected at +66s and expires to ETIMESYNC after +116s', async () => {
+	const { keyPair, spkiB64 } = await generateP256KeyPair();
+	const cache = new JtiReplayCache();
+	const nowSec = 1_700_000_000;
+
+	const claims = makeClaims({ iat: nowSec + 55 });
+	const proof = await signClaims(keyPair.privateKey, claims);
+	const expected = makeExpectedMeta(claims);
+
+	// Initial verification at nowSec succeeds (skew is +55s <= 60s)
+	const initial = await verifyDeviceProof(proof, spkiB64, expected, cache, nowSec);
+	assertEquals(initial.ok, true);
+
+	// Replay at nowSec + 66 must be rejected with EREPLAY (previously bypassed fixed 65s TTL)
+	const replayAt66 = await verifyDeviceProof(proof, spkiB64, expected, cache, nowSec + 66);
+	assertEquals(replayAt66, { ok: false, reason: 'EREPLAY' });
+
+	// Replay at the exact upper boundary nowSec + 115 (|nowSec - iat| === 60) is still EREPLAY
+	const replayAt115 = await verifyDeviceProof(proof, spkiB64, expected, cache, nowSec + 115);
+	assertEquals(replayAt115, { ok: false, reason: 'EREPLAY' });
+
+	// After nowSec + 116 (|nowSec - iat| === 61 > 60), proof is rejected as ETIMESYNC
+	const afterSkew = await verifyDeviceProof(proof, spkiB64, expected, cache, nowSec + 116);
+	assertEquals(afterSkew, { ok: false, reason: 'ETIMESYNC' });
+});
+
+Deno.test('H6: JTI replay cache enforces per-scope isolation against noisy-device flooding', () => {
+	const nowSec = 1_700_000_000;
+
+	// Default cache: flooding >300 JTIs for devNoisy cannot evict devVictim
+	const cache = new JtiReplayCache();
+	assertEquals(cache.checkAndRecord('devVictim:jti-victim-0001', nowSec, 125, 'devVictim'), true);
+	for (let i = 0; i < 320; i++) {
+		assertEquals(cache.checkAndRecord(`devNoisy:jti-noisy-${i}`, nowSec, 125, 'devNoisy'), true);
+	}
+	assertEquals(cache.checkAndRecord('devVictim:jti-victim-0001', nowSec + 1, 125, 'devVictim'), false);
+	// Per-scope cap evicted devNoisy's oldest entries while retaining its newest
+	assertEquals(cache.checkAndRecord('devNoisy:jti-noisy-0', nowSec + 1, 125, 'devNoisy'), true);
+	assertEquals(cache.checkAndRecord('devNoisy:jti-noisy-319', nowSec + 1, 125, 'devNoisy'), false);
+
+	// Tight global cap (300 < 320 flood): devNoisy is capped at 256 per scope so devVictim is never globally evicted
+	const tightCache = new JtiReplayCache(300, 256);
+	assertEquals(tightCache.checkAndRecord('devVictim:jti-victim-0002', nowSec, 125, 'devVictim'), true);
+	for (let i = 0; i < 320; i++) {
+		assertEquals(tightCache.checkAndRecord(`devNoisy:jti-tight-${i}`, nowSec, 125, 'devNoisy'), true);
+	}
+	assertEquals(tightCache.checkAndRecord('devVictim:jti-victim-0002', nowSec + 1, 125, 'devVictim'), false);
+});

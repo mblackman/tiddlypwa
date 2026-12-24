@@ -895,3 +895,96 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 		db.close();
 	}
 });
+
+Deno.test('H5: direct reauth_required = 1 rejects stale active device on all authenticated RPCs and SSE while verify_auth reports pairingRequired', async () => {
+	const { db, app } = makeApp();
+	try {
+		const token = 'h5-direct-reauth-token-0123456789abcdefghijk';
+		const authcode = 'h5-direct-reauth-authcode';
+		db.createWiki(token, 'DirectReauthEnforcement');
+		const dev = await registerTestDevice(app, token, authcode);
+
+		// Confirm registered device works normally before setting reauth_required = 1
+		const preCheck = await postSignedRpc(app, dev, {
+			op: 'device_list',
+			token,
+			authcode,
+		});
+		assertEquals(preCheck.status, 200);
+
+		// Set reauth_required = 1 directly in SQLite while leaving the stale device row intact
+		db.query('UPDATE wikis SET reauth_required = 1 WHERE token = :token', { token });
+		assertEquals(db.getWiki(token)?.reauth_required, 1);
+		assertEquals(db.getWikiDevice(token, dev.deviceId)?.revoked_at, null);
+
+		const ephPubA = await createEcdhPubB64Url();
+		const sampleThash = encodeBase64(new Uint8Array(32).fill(0x41));
+		const authenticatedRpcs: Array<Record<string, unknown>> = [
+			{ op: 'sync_push', token, authcode, changes: [] },
+			{ op: 'sync_pull', token, authcode, sinceSeq: 0 },
+			{ op: 'get_tiddlers', token, authcode, thashes: [sampleThash] },
+			{ op: 'get_key_envelope', token, authcode },
+			{ op: 'device_list', token, authcode },
+			{ op: 'pairing_init', token, authcode, ephPubA },
+			{ op: 'share_list', token, authcode },
+			{ op: 'push_info', token, authcode },
+			{ op: 'list_watchers', token, authcode },
+		];
+
+		for (const payload of authenticatedRpcs) {
+			const resp = await postSignedRpc(app, dev, payload);
+			assertEquals(
+				resp.status,
+				403,
+				`Expected 403 for op=${String(payload.op)} under reauth_required=1, got ${resp.status}`,
+			);
+			assertEquals((await resp.json()).error, 'EDEVICEUNREGISTERED');
+		}
+
+		// GET /api/events must also reject the stale device
+		const { headers: sseHeaders } = await buildTestDeviceHeaders(dev, {
+			method: 'GET',
+			pathname: '/api/events',
+			op: 'sse',
+		});
+		const sseResp = await app.handle(
+			new Request('http://localhost/api/events', {
+				method: 'GET',
+				headers: {
+					'x-tiddlypwa-token': token,
+					'x-tiddlypwa-authcode': authcode,
+					...sseHeaders,
+				},
+			}),
+		);
+		assertEquals(sseResp.status, 403);
+		assertEquals((await sseResp.json()).error, 'EDEVICEUNREGISTERED');
+
+		// verify_auth (allowUnregistered: true) reports pairingRequired: true for both unregistered and stale devices
+		const unregDev = await createTestDeviceIdentity('h5-unreg-dev-0001');
+		const verifyUnreg = await postSignedRpc(app, unregDev, {
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		assertEquals(verifyUnreg.status, 200);
+		const verifyUnregJson = await verifyUnreg.json();
+		assertEquals(verifyUnregJson.ok, true);
+		assertEquals(verifyUnregJson.deviceRegistered, false);
+		assertEquals(verifyUnregJson.pairingRequired, true);
+
+		const verifyStale = await postSignedRpc(app, dev, {
+			op: 'verify_auth',
+			token,
+			authcode,
+		});
+		assertEquals(verifyStale.status, 200);
+		const verifyStaleJson = await verifyStale.json();
+		assertEquals(verifyStaleJson.ok, true);
+		assertEquals(verifyStaleJson.deviceRegistered, false);
+		assertEquals(verifyStaleJson.pairingRequired, true);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});

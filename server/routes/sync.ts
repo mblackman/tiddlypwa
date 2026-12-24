@@ -85,9 +85,6 @@ export async function handleSyncPush(
 	data: Record<string, unknown>,
 	headers: Headers,
 ): Promise<Response> {
-	const found = lookupWiki(ctx, data, 'EAUTH');
-	if (!found.ok) return found.response;
-	const { wiki, token } = found;
 	const { browserToken, authcode, salt, changes, ackPatches } = data;
 	if (
 		!isValidAuthcode(authcode) ||
@@ -97,6 +94,9 @@ export async function handleSyncPush(
 	) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
 	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
 		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 	}
@@ -288,9 +288,6 @@ export async function handleSyncPull(
 	data: Record<string, unknown>,
 	headers: Headers,
 ): Promise<Response> {
-	const found = lookupWiki(ctx, data, 'EAUTH');
-	if (!found.ok) return found.response;
-	const { wiki, token } = found;
 	const {
 		authcode,
 		salt,
@@ -316,6 +313,9 @@ export async function handleSyncPull(
 	) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
 	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
 		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 	}
@@ -498,7 +498,8 @@ export async function handleVerifyAuth(
 	if (!auth.ok) return auth.response;
 	const allDevices = ctx.db.listWikiDevices(auth.token);
 	const deviceRegistered = Boolean(
-		auth.proofClaims && auth.deviceId && !auth.deviceRevoked &&
+		auth.wiki.reauth_required !== 1 &&
+			auth.proofClaims && auth.deviceId && !auth.deviceRevoked &&
 			allDevices.some((d) => d.revoked_at == null && d.device_id === auth.deviceId),
 	);
 	const pairingRequired = !deviceRegistered &&

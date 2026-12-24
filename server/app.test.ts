@@ -4,6 +4,9 @@ import { assert, assertEquals } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from './sqlite.ts';
 import { PREAUTH_MAX_BODY_BYTES, TiddlyPWASyncApp } from './app.ts';
+import { AdminAuthGuard } from './routes/admin.ts';
+import { IpWindowRateLimiter, type ServerContext } from './routes/context.ts';
+import { PairingIpRateLimiter } from './routes/pairing.ts';
 import {
 	buildTestDeviceHeaders,
 	createTestDeviceIdentity,
@@ -1621,6 +1624,389 @@ Deno.test('Phase 2 M2: unauth rate limits for wiki auth failures, halftoken miss
 		assertEquals(blockedSse.status, 429);
 		assertEquals((await blockedSse.json()).error, 'ERATELIMIT');
 		assert(Number(blockedSse.headers.get('retry-after')) >= 1);
+	} finally {
+		rlApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H2: pre-auth 256 KiB cap blocks unauth and forged-proof POST /tid.dly while signed active sync_push succeeds', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const h2App = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	try {
+		const tok = 'wiki-p3-h2-preauth-12345678901234567890123';
+		db.createWiki(tok);
+		const activeDev = await createTestDeviceIdentity('dev_p3_h2_active_01');
+		const forgedDev = await createTestDeviceIdentity('dev_p3_h2_forged_99');
+		await registerTestDevice(h2App, tok, 'p3-h2-auth', activeDev);
+
+		const bigCt = encodeBase64(new Uint8Array(210 * 1024).fill(5)); // ~280 KiB base64 (> 256 KiB)
+		const pushPayload = {
+			tiddlypwa: 1,
+			op: 'sync_push',
+			token: tok,
+			authcode: 'p3-h2-auth',
+			changes: [{
+				thash: encodeBase64(new Uint8Array(32).fill(3)),
+				iv: encodeBase64(new Uint8Array(12).fill(4)),
+				ct: bigCt,
+				mtime: new Date().toISOString(),
+				deleted: false,
+			}],
+		};
+		const pushBodyStr = JSON.stringify(pushPayload);
+		assert(pushBodyStr.length > PREAUTH_MAX_BODY_BYTES);
+
+		// 1. Unauthenticated POST > 256 KiB -> 413 ETOOLARGE
+		const unauthResp = await h2App.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: pushBodyStr,
+			}),
+		);
+		assertEquals(unauthResp.status, 413);
+		assertEquals((await unauthResp.json()).error, 'ETOOLARGE');
+
+		// 2. Forged/unregistered device proof claiming op=sync_push > 256 KiB -> 413 ETOOLARGE
+		const { headers: forgedHeaders } = await buildTestDeviceHeaders(forgedDev, {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: 'sync_push',
+			bodyStr: pushBodyStr,
+		});
+		const forgedResp = await h2App.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...forgedHeaders },
+				body: pushBodyStr,
+			}),
+		);
+		assertEquals(forgedResp.status, 413);
+		assertEquals((await forgedResp.json()).error, 'ETOOLARGE');
+
+		// 3. Malformed garbage proof header > 256 KiB -> 413 ETOOLARGE
+		const garbageProofResp = await h2App.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'x-tiddlypwa-device-proof': 'not-a-valid-proof.header',
+				},
+				body: pushBodyStr,
+			}),
+		);
+		assertEquals(garbageProofResp.status, 413);
+		assertEquals((await garbageProofResp.json()).error, 'ETOOLARGE');
+
+		// 4. Validly signed active-device sync_push > 256 KiB -> 200
+		const validResp = await postSignedRpc(h2App, activeDev, {
+			op: 'sync_push',
+			token: tok,
+			authcode: 'p3-h2-auth',
+			changes: pushPayload.changes,
+		});
+		assertEquals(validResp.status, 200);
+		const validJson = await validResp.json();
+		assertEquals(validJson.committed.length, 1);
+	} finally {
+		h2App.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H2: chunked POST /api/admin/templates rejects unauth streams before reading chunks and caps oversized streams', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const tplApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ maxBodyBytes: 32 * 1024 },
+	);
+	try {
+		// 1. Missing X-Admin-Token with chunked ReadableStream (no Content-Length) -> 401 BEFORE pulling any chunk
+		let unauthPulls = 0;
+		let unauthCancelled = false;
+		const unauthStream = new ReadableStream<Uint8Array>(
+			{
+				pull(ctrl) {
+					unauthPulls++;
+					ctrl.enqueue(new Uint8Array(4096).fill(65));
+					ctrl.close();
+				},
+				cancel() {
+					unauthCancelled = true;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const unauthResp = await tplApp.handle(
+			new Request('http://example.com/api/admin/templates', {
+				method: 'POST',
+				headers: { 'content-type': 'multipart/form-data; boundary=----tiddlypwa' },
+				body: unauthStream,
+			}),
+		);
+		assertEquals(unauthResp.status, 401);
+		assertEquals((await unauthResp.json()).error, 'EAUTH');
+		assertEquals(unauthPulls, 0);
+		assertEquals(unauthCancelled, true);
+
+		// 2. Wrong X-Admin-Token with chunked ReadableStream (no Content-Length) -> 401 BEFORE pulling any chunk
+		let wrongAuthPulls = 0;
+		let wrongAuthCancelled = false;
+		const wrongAuthStream = new ReadableStream<Uint8Array>(
+			{
+				pull(ctrl) {
+					wrongAuthPulls++;
+					ctrl.enqueue(new Uint8Array(4096).fill(66));
+					ctrl.close();
+				},
+				cancel() {
+					wrongAuthCancelled = true;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const wrongAuthResp = await tplApp.handle(
+			new Request('http://example.com/api/admin/templates', {
+				method: 'POST',
+				headers: {
+					'content-type': 'multipart/form-data; boundary=----tiddlypwa',
+					'x-admin-token': 'wrong-admin-token',
+				},
+				body: wrongAuthStream,
+			}),
+		);
+		assertEquals(wrongAuthResp.status, 401);
+		assertEquals((await wrongAuthResp.json()).error, 'EAUTH');
+		assertEquals(wrongAuthPulls, 0);
+		assertEquals(wrongAuthCancelled, true);
+
+		// 3. Authenticated oversized chunked ReadableStream (no Content-Length) -> 413 ETEMPLATETOOLARGE
+		let chunksSent = 0;
+		const oversizedStream = new ReadableStream<Uint8Array>({
+			pull(ctrl) {
+				if (chunksSent >= 12) {
+					ctrl.close();
+					return;
+				}
+				chunksSent++;
+				ctrl.enqueue(new Uint8Array(8 * 1024).fill(67)); // 96 KiB > 32 KiB cap
+			},
+		});
+		const oversizedResp = await tplApp.handle(
+			new Request('http://example.com/api/admin/templates', {
+				method: 'POST',
+				headers: {
+					'content-type': 'multipart/form-data; boundary=----tiddlypwa',
+					'x-admin-token': 'test',
+				},
+				body: oversizedStream,
+			}),
+		);
+		assertEquals(oversizedResp.status, 413);
+		assertEquals((await oversizedResp.json()).error, 'ETEMPLATETOOLARGE');
+		assert(chunksSent < 12, 'Stream should be aborted once size cap is exceeded');
+	} finally {
+		tplApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H3: non-br GET /:halftoken/app.html caches and reuses defaultAppFiles rawBody Uint8Array', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const cacheApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	try {
+		await cacheApp.loadDefaultApp();
+		assertEquals(cacheApp.defaultAppFiles.get('app.html')?.rawBody, undefined);
+
+		const tok = 'wiki-p3-h3-cached-raw-12345678901234567890';
+		db.createWiki(tok);
+		const halftoken = tok.slice(0, Math.floor(tok.length / 2));
+
+		const resp1 = await cacheApp.handle(
+			new Request(`http://example.com/${halftoken}/app.html`, {
+				headers: { 'accept-encoding': 'gzip, deflate' },
+			}),
+		);
+		assertEquals(resp1.status, 200);
+		assertEquals(resp1.headers.get('content-encoding'), null);
+		const bytes1 = new Uint8Array(await resp1.arrayBuffer());
+		const cachedRef1 = cacheApp.defaultAppFiles.get('app.html')?.rawBody;
+		assert(cachedRef1 instanceof Uint8Array);
+		assertEquals(cachedRef1.byteLength, bytes1.byteLength);
+
+		const resp2 = await cacheApp.handle(
+			new Request(`http://example.com/${halftoken}/app.html`, {
+				headers: { 'accept-encoding': 'identity' },
+			}),
+		);
+		assertEquals(resp2.status, 200);
+		assertEquals(resp2.headers.get('content-encoding'), null);
+		const bytes2 = new Uint8Array(await resp2.arrayBuffer());
+		const cachedRef2 = cacheApp.defaultAppFiles.get('app.html')?.rawBody;
+		assert(cachedRef1 === cachedRef2, 'Expected second non-br call to reuse exact cached Uint8Array reference');
+		assertEquals(bytes2, bytes1);
+	} finally {
+		cacheApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H1: 4,097-IP eviction resistance keeps blocked victim IP blocked across PairingIpRateLimiter, IpWindowRateLimiter, and AdminAuthGuard', () => {
+	const victimIp = '198.51.100.42';
+	const nowMs = 1_700_000_000_000;
+	const makeFloodIp = (i: number) => `10.${(i >> 8) & 255}.${i & 255}.1`;
+
+	// 1. PairingIpRateLimiter (default maxKeys = 4096, maxReqs = 25)
+	const pairingLimiter = new PairingIpRateLimiter();
+	for (let i = 0; i < 25; i++) {
+		assertEquals(pairingLimiter.allow(victimIp, nowMs), true);
+	}
+	assertEquals(pairingLimiter.allow(victimIp, nowMs), false);
+	for (let i = 1; i <= 4100; i++) {
+		pairingLimiter.allow(makeFloodIp(i), nowMs);
+	}
+	assertEquals(
+		pairingLimiter.allow(victimIp, nowMs),
+		false,
+		'PairingIpRateLimiter must keep blocked victim IP blocked after 4,100 distinct IPs',
+	);
+
+	// 2. IpWindowRateLimiter (default maxKeys = 4096)
+	const windowLimiter = new IpWindowRateLimiter(5, 60_000, 4096);
+	for (let i = 0; i < 5; i++) {
+		windowLimiter.record(victimIp, nowMs);
+	}
+	assertEquals(windowLimiter.isLimited(victimIp, nowMs).limited, true);
+	for (let i = 1; i <= 4100; i++) {
+		windowLimiter.record(makeFloodIp(i), nowMs);
+	}
+	assertEquals(
+		windowLimiter.isLimited(victimIp, nowMs).limited,
+		true,
+		'IpWindowRateLimiter must keep blocked victim IP blocked after 4,100 distinct IPs',
+	);
+	assertEquals(windowLimiter.check(victimIp, nowMs).allowed, false);
+
+	// 3. AdminAuthGuard (ADMIN_FAILURES_MAX_KEYS = 4096)
+	const guard = new AdminAuthGuard();
+	const mockCtx = { corsHeaders: () => ({}) } as unknown as ServerContext;
+	for (let i = 0; i < 5; i++) {
+		guard.recordAttempt(victimIp, true);
+	}
+	assertEquals(guard.checkRateLimit(mockCtx, victimIp)?.status, 429);
+	for (let i = 1; i <= 4100; i++) {
+		guard.recordAttempt(makeFloodIp(i), true);
+	}
+	assertEquals(guard.checkRateLimit(mockCtx, victimIp)?.status, 429);
+
+	// Also verify AdminAuthGuard passkey options limiter resists 4,100-IP flood
+	for (let i = 0; i < 15; i++) {
+		assertEquals(guard.checkPasskeyOptionsRateLimit(mockCtx, victimIp), null);
+	}
+	assertEquals(guard.checkPasskeyOptionsRateLimit(mockCtx, victimIp)?.status, 429);
+	for (let i = 1; i <= 4100; i++) {
+		guard.checkPasskeyOptionsRateLimit(mockCtx, makeFloodIp(i));
+	}
+	assertEquals(
+		guard.checkPasskeyOptionsRateLimit(mockCtx, victimIp)?.status,
+		429,
+		'AdminAuthGuard passkey options limiter must keep blocked victim IP blocked after 4,100 distinct IPs',
+	);
+});
+
+Deno.test('Phase 3 M2: repeated verify_auth 401s, bootstrap.json 404 misses, and /api/events 401s return 429 ERATELIMIT with retry-after', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const rlApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ trustProxy: true, allowUnrestrictedAdminProxy: true },
+	);
+	try {
+		const tok = 'wiki-p3-m2-ratelimit-123456789012345678901';
+		db.createWiki(tok);
+		db.updateWikiAuthcode(tok, 'secret-authcode');
+
+		// 1. verify_auth 401s -> 429 ERATELIMIT on 31st attempt
+		for (let i = 0; i < 30; i++) {
+			const res = await rlApp.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.11' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'bad' }),
+				}),
+			);
+			assertEquals(res.status, 401);
+		}
+		const verify429 = await rlApp.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.11' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'bad' }),
+			}),
+		);
+		assertEquals(verify429.status, 429);
+		assertEquals((await verify429.json()).error, 'ERATELIMIT');
+		assert(Number(verify429.headers.get('retry-after')) >= 1);
+
+		// 2. /:halftoken/bootstrap.json 404 misses -> 429 ERATELIMIT on 61st attempt
+		for (let i = 0; i < 60; i++) {
+			const res = await rlApp.handle(
+				new Request(`http://example.com/missing_boot_half_${String(i).padStart(4, '0')}/bootstrap.json`, {
+					headers: { 'x-forwarded-for': '198.51.100.12' },
+				}),
+			);
+			assertEquals(res.status, 404);
+		}
+		const boot429 = await rlApp.handle(
+			new Request('http://example.com/missing_boot_half_9999/bootstrap.json', {
+				headers: { 'x-forwarded-for': '198.51.100.12' },
+			}),
+		);
+		assertEquals(boot429.status, 429);
+		assertEquals((await boot429.json()).error, 'ERATELIMIT');
+		assert(Number(boot429.headers.get('retry-after')) >= 1);
+
+		// 3. /api/events 401s -> 429 ERATELIMIT on 31st attempt
+		for (let i = 0; i < 30; i++) {
+			const res = await rlApp.handle(
+				new Request('http://example.com/api/events', {
+					headers: {
+						'x-tiddlypwa-token': tok,
+						'x-tiddlypwa-authcode': 'wrong',
+						'x-forwarded-for': '198.51.100.13',
+					},
+				}),
+			);
+			assertEquals(res.status, 401);
+		}
+		const events429 = await rlApp.handle(
+			new Request('http://example.com/api/events', {
+				headers: {
+					'x-tiddlypwa-token': tok,
+					'x-tiddlypwa-authcode': 'wrong',
+					'x-forwarded-for': '198.51.100.13',
+				},
+			}),
+		);
+		assertEquals(events429.status, 429);
+		assertEquals((await events429.json()).error, 'ERATELIMIT');
+		assert(Number(events429.headers.get('retry-after')) >= 1);
 	} finally {
 		rlApp.shutdown();
 		db.checkpointAndClose();

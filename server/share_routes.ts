@@ -133,11 +133,24 @@ export class ShareRateLimiter {
 		const normKey = normalizeRateLimitIp(trimmed) || trimmed || 'unknown';
 		const existing = this.#buckets.get(normKey);
 		if (!existing || existing.resetAt <= nowMs) {
+			if (existing) {
+				this.#buckets.delete(normKey);
+			}
 			if (this.#buckets.size >= this.maxKeys) {
 				this.#pruneExpired(nowMs);
-				if (this.#buckets.size >= this.maxKeys) {
-					const oldestKey = this.#buckets.keys().next().value;
-					if (oldestKey !== undefined) this.#buckets.delete(oldestKey);
+				while (this.#buckets.size >= this.maxKeys) {
+					let evictKey: string | undefined;
+					for (const [k, bucket] of this.#buckets) {
+						if (bucket.count < this.maxRequests) {
+							evictKey = k;
+							break;
+						}
+					}
+					if (evictKey === undefined) {
+						evictKey = this.#buckets.keys().next().value;
+					}
+					if (evictKey === undefined) break;
+					this.#buckets.delete(evictKey);
 				}
 			}
 			this.#buckets.set(normKey, { count: 1, resetAt: nowMs + this.windowMs });

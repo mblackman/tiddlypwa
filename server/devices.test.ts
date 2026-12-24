@@ -1233,3 +1233,288 @@ Deno.test('Pairing rejects revoked target deviceIdB with 409 ETARGETDEVICEREVOKE
 		db.close();
 	}
 });
+
+const TEST_ADMIN_SALT = 'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o';
+const TEST_ADMIN_HASH = 'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ';
+const TEST_ADMIN_PASSWORD = 'test';
+
+function makeAppWithAdmin() {
+	const db = new SQLiteDatastore(':memory:');
+	const app = new TiddlyPWASyncApp(
+		db,
+		TEST_ADMIN_SALT,
+		TEST_ADMIN_HASH,
+		'',
+		'mailto:noreply@example.com',
+		{ sseHeartbeatMs: 0 },
+	);
+	app.resolveDnsFn = (host, type) =>
+		Promise.resolve(type === 'A' && host === 'push.example.com' ? ['93.184.216.34'] : []);
+	return { db, sseBroker: app.sseBroker, app };
+}
+
+async function adminRpc(
+	app: TiddlyPWASyncApp,
+	body: Record<string, unknown>,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+	const res = await app.handle(
+		new Request('http://localhost/api/admin/rpc', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ tiddlypwa: 1, atoken: TEST_ADMIN_PASSWORD, ...body }),
+		}),
+	);
+	const json = (await res.json()) as Record<string, unknown>;
+	return { status: res.status, json };
+}
+
+Deno.test('H5: sole/last-device revocation lockout via device_revoke and admin_device_revoke', async () => {
+	for (const mode of ['device_revoke', 'admin_device_revoke'] as const) {
+		const { db, app } = makeAppWithAdmin();
+		try {
+			const token = mode === 'device_revoke'
+				? 'wiki-sole-revoke-self-0123456789abcdefghijkl'
+				: 'wiki-sole-revoke-admin-0123456789abcdefghijk';
+			const halftoken = token.slice(0, Math.floor(token.length / 2));
+			const authcode = `sole-revoke-authcode-${mode}`;
+			db.createWiki(token);
+
+			const dev1 = await createTestDeviceIdentity(`dev_sole_1_${mode.slice(0, 6)}`);
+			const reg1 = await postSignedRpc(app, dev1, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev1.deviceId,
+				publicKey: dev1.publicKey,
+				vaultAdminKey: dev1.vaultAdminKey,
+			});
+			assertEquals(reg1.status, 200);
+
+			if (mode === 'device_revoke') {
+				const revokeResp = await postSignedRpc(app, dev1, {
+					op: 'device_revoke',
+					token,
+					authcode,
+					targetDeviceId: dev1.deviceId,
+				});
+				assertEquals(revokeResp.status, 200);
+			} else {
+				const revokeResp = await adminRpc(app, {
+					op: 'admin_device_revoke',
+					token,
+					deviceId: dev1.deviceId,
+				});
+				assertEquals(revokeResp.status, 200);
+			}
+
+			// (a) Brand-new deviceId + P-256 keypair CANNOT self-enroll without a pairing ticket
+			const dev2 = await createTestDeviceIdentity(`dev_sole_2_${mode.slice(0, 6)}`);
+			const blockedReg = await postSignedRpc(app, dev2, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev2.deviceId,
+				publicKey: dev2.publicKey,
+			});
+			assertEquals(blockedReg.status, 403, `Expected 403 for mode=${mode}`);
+			assertEquals((await blockedReg.json()).error, 'EPAIRINGREQUIRED');
+
+			// (b) GET /:halftoken/bootstrap.json reports pairingRequired: true
+			const bootResp = await app.handle(new Request(`http://localhost/${halftoken}/bootstrap.json`));
+			assertEquals(bootResp.status, 200);
+			const bootJson = (await bootResp.json()) as Record<string, unknown>;
+			assertEquals(bootJson.pairingRequired, true);
+
+			// (c) verify_auth for the unregistered device reports pairingRequired: true
+			const verifyResp = await postSignedRpc(app, dev2, {
+				op: 'verify_auth',
+				token,
+				authcode,
+			});
+			assertEquals(verifyResp.status, 200);
+			const verifyJson = (await verifyResp.json()) as Record<string, unknown>;
+			assertEquals(verifyJson.ok, true);
+			assertEquals(verifyJson.deviceRegistered, false);
+			assertEquals(verifyJson.pairingRequired, true);
+
+			// (d) Enrolling WITH a valid admin-minted pairingTicket succeeds (200)
+			const ticketResp = await adminRpc(app, {
+				op: 'admin_pairing_ticket',
+				token,
+			});
+			assertEquals(ticketResp.status, 200);
+			const pairingTicket = ticketResp.json.ticket as string;
+			assertExists(pairingTicket);
+
+			const allowedReg = await postSignedRpc(app, dev2, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev2.deviceId,
+				publicKey: dev2.publicKey,
+				pairingTicket,
+			});
+			assertEquals(allowedReg.status, 200);
+			assertEquals((await allowedReg.json()).ok, true);
+
+			const syncOk = await postSignedRpc(app, dev2, {
+				op: 'sync_pull',
+				token,
+				authcode,
+				sinceSeq: 0,
+			});
+			assertEquals(syncOk.status, 200);
+		} finally {
+			app.shutdown();
+			db.close();
+		}
+	}
+});
+
+Deno.test('M2: device_register enforces wiki auth before DNS lookup and pubKeyCache import', async () => {
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-auth-before-dns-0123456789abcdefghijklm';
+		const authcode = 'correct-authcode-m2';
+		db.createWiki(token);
+
+		const dev1 = await createTestDeviceIdentity('dev_dns_owner_01');
+		assertEquals(
+			(await postSignedRpc(app, dev1, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: dev1.deviceId,
+				publicKey: dev1.publicKey,
+				vaultAdminKey: dev1.vaultAdminKey,
+			})).status,
+			200,
+		);
+
+		let dnsCalls = 0;
+		app.resolveDnsFn = (_host, type) => {
+			dnsCalls++;
+			return Promise.resolve(type === 'A' ? ['93.184.216.34'] : []);
+		};
+
+		// Wrong authcode + attacker pushEndpoint + valid publicKey -> 401 EAUTH with zero DNS calls
+		const devAttacker = await createTestDeviceIdentity('dev_dns_attacker1');
+		const wrongAuthResp = await postSignedRpc(app, devAttacker, {
+			op: 'device_register',
+			token,
+			authcode: 'wrong-authcode-m2',
+			deviceId: devAttacker.deviceId,
+			publicKey: devAttacker.publicKey,
+			pushEndpoint: 'https://push.attacker.example/sub',
+		});
+		assertEquals(wrongAuthResp.status, 401);
+		assertEquals((await wrongAuthResp.json()).error, 'EAUTH');
+		assertEquals(dnsCalls, 0);
+
+		// Wrong authcode + malformed SPKI publicKey -> 401 EAUTH (not 400 EPROTO), proving key import/cache did not run
+		const badKeyWrongAuth = await rpc(app, {
+			op: 'device_register',
+			token,
+			authcode: 'wrong-authcode-m2',
+			deviceId: 'dev_bad_key_0001',
+			publicKey: 'not-a-valid-p256-spki-key-' + 'A'.repeat(64),
+			pushEndpoint: 'https://push.attacker.example/sub',
+		});
+		assertEquals(badKeyWrongAuth.status, 401);
+		assertEquals(badKeyWrongAuth.json.error, 'EAUTH');
+		assertEquals(dnsCalls, 0);
+
+		// Non-existent token + attacker pushEndpoint + valid publicKey -> 401 EAUTH with zero DNS calls
+		const missingTokenResp = await postSignedRpc(app, devAttacker, {
+			op: 'device_register',
+			token: 'nonexistent-token-m2-0123456789abcdefghijkl',
+			authcode: 'any-authcode',
+			deviceId: devAttacker.deviceId,
+			publicKey: devAttacker.publicKey,
+			pushEndpoint: 'https://push.attacker.example/sub',
+		});
+		assertEquals(missingTokenResp.status, 401);
+		assertEquals((await missingTokenResp.json()).error, 'EAUTH');
+		assertEquals(dnsCalls, 0);
+
+		// Positive control: authenticated registration with ticket triggers DNS validation
+		const ticket = app.mintPairingTicket(token).ticket;
+		const validRegResp = await postSignedRpc(app, devAttacker, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: devAttacker.deviceId,
+			publicKey: devAttacker.publicKey,
+			pairingTicket: ticket,
+			pushEndpoint: 'https://push.attacker.example/sub',
+		});
+		assertEquals(validRegResp.status, 200);
+		assertEquals(dnsCalls > 0, true);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M2: authenticated RPCs eliminate token-existence oracle on missing or invalid authcode', async () => {
+	const { db, app } = makeApp();
+	try {
+		const existingToken = 'wiki-oracle-exists-0123456789abcdefghijklmno';
+		const missingToken = 'wiki-oracle-missing-0123456789abcdefghijklmn';
+		const authcode = 'oracle-real-authcode';
+		db.createWiki(existingToken);
+
+		const dev = await createTestDeviceIdentity('dev_oracle_00001');
+		assertEquals(
+			(await postSignedRpc(app, dev, {
+				op: 'device_register',
+				token: existingToken,
+				authcode,
+				deviceId: dev.deviceId,
+				publicKey: dev.publicKey,
+				vaultAdminKey: dev.vaultAdminKey,
+			})).status,
+			200,
+		);
+
+		const rpcPayloads: Array<Record<string, unknown>> = [
+			{ op: 'sync_pull', sinceSeq: 0 },
+			{ op: 'sync_push', changes: [] },
+			{ op: 'device_list' },
+			{ op: 'get_key_envelope' },
+			{ op: 'verify_auth' },
+			{ op: 'push_info' },
+			{ op: 'list_watchers' },
+			{ op: 'share_list' },
+		];
+		const badAuthcodes: Array<unknown> = [undefined, '', 12345, 'a'.repeat(513)];
+
+		for (const base of rpcPayloads) {
+			for (const badAuth of badAuthcodes) {
+				const existingBody: Record<string, unknown> = { ...base, token: existingToken };
+				const missingBody: Record<string, unknown> = { ...base, token: missingToken };
+				if (badAuth !== undefined) {
+					existingBody.authcode = badAuth;
+					missingBody.authcode = badAuth;
+				}
+				const resExisting = await rpc(app, existingBody);
+				const resMissing = await rpc(app, missingBody);
+				assertEquals(
+					resExisting.status,
+					400,
+					`Expected 400 for existing token on op=${String(base.op)} authcode=${String(badAuth)}`,
+				);
+				assertEquals(resExisting.json.error, 'EPROTO');
+				assertEquals(
+					resMissing.status,
+					400,
+					`Expected 400 for missing token on op=${String(base.op)} authcode=${String(badAuth)}`,
+				);
+				assertEquals(resMissing.json.error, 'EPROTO');
+			}
+		}
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});

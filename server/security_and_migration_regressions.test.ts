@@ -1,4 +1,4 @@
-import { assertEquals, assertExists } from '@std/assert';
+import { assert, assertEquals, assertExists, assertStringIncludes } from '@std/assert';
 import { DatabaseSync } from 'node:sqlite';
 import { brotliCompressSync } from 'node:zlib';
 import { encodeBase64Url } from '@std/encoding/base64url';
@@ -6,7 +6,12 @@ import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { renderShareViewerPage } from './pages.ts';
 import { resetPairingRateLimiterForTest } from './routes/pairing.ts';
-import { createTestDeviceIdentity, postSignedRpc, registerTestDevice } from './test_device_helper.ts';
+import {
+	buildTestDeviceHeaders,
+	createTestDeviceIdentity,
+	postSignedRpc,
+	registerTestDevice,
+} from './test_device_helper.ts';
 
 function makeApp(opts?: { trustProxy?: boolean }) {
 	const db = new SQLiteDatastore();
@@ -369,4 +374,456 @@ Deno.test('Bug #12: renderShareViewerPage includes inline data:, favicon link in
 	const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
 	assertExists(headMatch);
 	assertEquals(headMatch[1].includes('<link rel="icon" href="data:,">'), true);
+});
+
+Deno.test('Phase 3 H8: strict CORS isolation matrix across unset CORS_ORIGIN, admin routes, custom domains, and OPTIONS preflight', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const sameOriginApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		'mailto:noreply@example.com',
+		{ adminHost: 'admin.example.com' },
+	);
+	const wildcardApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		'mailto:noreply@example.com',
+		{ corsOrigin: '*', adminHost: 'admin.example.com' },
+	);
+	const allowlistApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		'mailto:noreply@example.com',
+		{ corsOrigin: 'https://allowed.example.com', adminHost: 'admin.example.com' },
+	);
+
+	try {
+		const tokenA = 'cors-wiki-a-token-123456789012345678901234';
+		const tokenB = 'cors-wiki-b-token-123456789012345678901234';
+		const halfA = tokenA.slice(0, Math.floor(tokenA.length / 2));
+		db.createWiki(tokenA, 'Wiki A', 'wiki-a.example.com');
+		db.createWiki(tokenB, 'Wiki B', 'wiki-b.example.com');
+		const devA = await registerTestDevice(sameOriginApp, tokenA, 'cors-auth-a');
+		const { headers: sseDevHeaders } = await buildTestDeviceHeaders(devA, {
+			method: 'GET',
+			pathname: '/api/events',
+			op: 'sse',
+		});
+
+		// 1. Unset CORS_ORIGIN emits NO Access-Control-Allow-Origin on /tid.dly, /bootstrap.json, /healthz, /api/events, /api/admin/rpc
+		const unsetRequests = [
+			new Request('http://admin.example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', origin: 'https://evil.example.com' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tokenA, authcode: 'cors-auth-a' }),
+			}),
+			new Request('http://admin.example.com/tid.dly', {
+				method: 'OPTIONS',
+				headers: { origin: 'https://evil.example.com' },
+			}),
+			new Request(`http://admin.example.com/${halfA}/bootstrap.json`, {
+				headers: { origin: 'https://evil.example.com' },
+			}),
+			new Request('http://admin.example.com/healthz', {
+				headers: { origin: 'https://evil.example.com' },
+			}),
+			new Request('http://admin.example.com/api/events', {
+				headers: {
+					origin: 'https://evil.example.com',
+					'x-tiddlypwa-token': tokenA,
+					'x-tiddlypwa-authcode': 'cors-auth-a',
+					...sseDevHeaders,
+				},
+			}),
+			new Request('http://admin.example.com/api/admin/rpc', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', origin: 'https://evil.example.com' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'admin_passkey_status' }),
+			}),
+		];
+		for (const req of unsetRequests) {
+			const resp = await sameOriginApp.handle(req);
+			assertEquals(
+				resp.headers.get('access-control-allow-origin'),
+				null,
+				`Unset CORS_ORIGIN must omit ACAO on ${req.method} ${req.url}`,
+			);
+			await resp.body?.cancel();
+		}
+
+		// 2. Admin endpoints NEVER emit Access-Control-Allow-Origin even when CORS_ORIGIN=* or allowlisted
+		for (
+			const [label, targetApp, testOrigin] of [
+				['wildcard', wildcardApp, 'https://evil.example.com'],
+				['allowlist', allowlistApp, 'https://allowed.example.com'],
+			] as const
+		) {
+			const adminReqs = [
+				new Request('http://admin.example.com/', { headers: { origin: testOrigin } }),
+				new Request('http://admin.example.com/admin/app.js', { headers: { origin: testOrigin } }),
+				new Request('http://admin.example.com/api/admin/rpc', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json', origin: testOrigin },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'admin_passkey_status' }),
+				}),
+				new Request('http://admin.example.com/api/admin/rpc', {
+					method: 'OPTIONS',
+					headers: { origin: testOrigin },
+				}),
+				new Request('http://admin.example.com/api/admin/backup', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json', origin: testOrigin },
+					body: JSON.stringify({ atoken: 'wrong' }),
+				}),
+				new Request('http://admin.example.com/api/admin/backup', {
+					method: 'OPTIONS',
+					headers: { origin: testOrigin },
+				}),
+				new Request('http://admin.example.com/api/admin/templates', {
+					method: 'POST',
+					headers: { origin: testOrigin },
+				}),
+				new Request('http://admin.example.com/api/admin/templates', {
+					method: 'OPTIONS',
+					headers: { origin: testOrigin },
+				}),
+			];
+			for (const req of adminReqs) {
+				const resp = await targetApp.handle(req);
+				assertEquals(
+					resp.headers.get('access-control-allow-origin'),
+					null,
+					`Admin endpoint (${label}) must NEVER emit ACAO on ${req.method} ${req.url}`,
+				);
+				await resp.body?.cancel();
+			}
+		}
+
+		// 3. Custom domain Origin: https://wiki-a.example.com allowed ONLY on wiki-a.example.com
+		const wikiAOk = await allowlistApp.handle(
+			new Request('http://wiki-a.example.com/bootstrap.json', {
+				headers: { origin: 'https://wiki-a.example.com' },
+			}),
+		);
+		assertEquals(wikiAOk.status, 200);
+		assertEquals(wikiAOk.headers.get('access-control-allow-origin'), 'https://wiki-a.example.com');
+		await wikiAOk.body?.cancel();
+
+		// NOT echoed on /healthz (unmapped or admin host)
+		for (const hzUrl of ['http://example.com/healthz', 'http://admin.example.com/healthz']) {
+			const hzResp = await allowlistApp.handle(
+				new Request(hzUrl, { headers: { origin: 'https://wiki-a.example.com' } }),
+			);
+			assertEquals(hzResp.status, 200);
+			assertEquals(hzResp.headers.get('access-control-allow-origin'), null);
+			await hzResp.body?.cancel();
+		}
+
+		// NOT echoed on wiki-b.example.com
+		const wikiBResp = await allowlistApp.handle(
+			new Request('http://wiki-b.example.com/bootstrap.json', {
+				headers: { origin: 'https://wiki-a.example.com' },
+			}),
+		);
+		assertEquals(wikiBResp.status, 200);
+		assertEquals(wikiBResp.headers.get('access-control-allow-origin'), null);
+		await wikiBResp.body?.cancel();
+
+		// NOT echoed on ADMIN_HOST
+		const adminHostResp = await allowlistApp.handle(
+			new Request('http://admin.example.com/api/admin/rpc', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', origin: 'https://wiki-a.example.com' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'admin_passkey_status' }),
+			}),
+		);
+		assertEquals(adminHostResp.headers.get('access-control-allow-origin'), null);
+		await adminHostResp.body?.cancel();
+
+		// Non-standard port https://wiki-a.example.com:8443 is NOT auto-allowed on wiki-a.example.com
+		const nonStdPortResp = await allowlistApp.handle(
+			new Request('http://wiki-a.example.com/bootstrap.json', {
+				headers: { origin: 'https://wiki-a.example.com:8443' },
+			}),
+		);
+		assertEquals(nonStdPortResp.status, 200);
+		assertEquals(nonStdPortResp.headers.get('access-control-allow-origin'), null);
+		await nonStdPortResp.body?.cancel();
+
+		// 4. OPTIONS preflight returns explicit Access-Control-Allow-Headers (never '*')
+		for (
+			const preflightReq of [
+				new Request('http://wiki-a.example.com/tid.dly', {
+					method: 'OPTIONS',
+					headers: { origin: 'https://wiki-a.example.com' },
+				}),
+				new Request('http://admin.example.com/api/events', {
+					method: 'OPTIONS',
+					headers: { origin: 'https://allowed.example.com' },
+				}),
+			]
+		) {
+			const preResp = await allowlistApp.handle(preflightReq);
+			assertEquals(preResp.status, 204);
+			const allowHeaders = preResp.headers.get('access-control-allow-headers') || '';
+			assert(allowHeaders.length > 0, 'Expected explicit Access-Control-Allow-Headers');
+			assertEquals(allowHeaders.includes('*'), false, 'Access-Control-Allow-Headers must not contain *');
+			assertStringIncludes(allowHeaders, 'content-type');
+			assertStringIncludes(allowHeaders, 'x-tiddlypwa-device-proof');
+			assertStringIncludes(allowHeaders, 'x-tiddlypwa-token');
+		}
+	} finally {
+		sameOriginApp.shutdown();
+		wildcardApp.shutdown();
+		allowlistApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H4/H8: full security headers, CSP, HSTS, and bootstrap.json pendingSeedMeta redaction matrix', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const app = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		'mailto:noreply@example.com',
+		{ trustProxy: true, allowUnrestrictedAdminProxy: true },
+	);
+	try {
+		await app.loadDefaultApp();
+		const token = 'sec-headers-matrix-token-12345678901234567';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		db.createWiki(token, 'Security Headers Matrix');
+		// Attach a pending wiki seed to verify unauthenticated bootstrap.json redacts pendingSeedMeta to null
+		db.setPendingWikiSeed({
+			token,
+			template_id: 'tpl_secret_name',
+			template_name: 'Confidential Corporate Template',
+			sha256: 'a'.repeat(64),
+			seed_br: new Uint8Array([1, 2, 3, 4]),
+			raw_size: 4096,
+			tiddler_count: 12,
+			plugin_count: 3,
+			theme_count: 1,
+			created_at: Date.now(),
+		});
+
+		// 1. app.html under HTTP
+		const appHtmlHttp = await app.handle(new Request(`http://example.com/${halftoken}/app.html`));
+		assertEquals(appHtmlHttp.status, 200);
+		const httpCsp = appHtmlHttp.headers.get('content-security-policy') || '';
+		assertStringIncludes(httpCsp, "object-src 'none'");
+		assertStringIncludes(httpCsp, "frame-ancestors 'none'");
+		assertStringIncludes(httpCsp, "base-uri 'self'");
+		assertStringIncludes(httpCsp, "form-action 'self'");
+		assertEquals(httpCsp.includes('upgrade-insecure-requests'), false);
+		assertEquals(appHtmlHttp.headers.get('x-frame-options'), 'DENY');
+		assertEquals(appHtmlHttp.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(appHtmlHttp.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(appHtmlHttp.headers.get('x-robots-tag'), 'noindex, nofollow');
+		assertEquals(appHtmlHttp.headers.get('cross-origin-resource-policy'), 'same-origin');
+		assertEquals(appHtmlHttp.headers.get('strict-transport-security'), null);
+		await appHtmlHttp.body?.cancel();
+
+		// 2. app.html under HTTPS
+		const appHtmlHttps = await app.handle(
+			new Request(`http://example.com/${halftoken}/app.html`, {
+				headers: { 'x-forwarded-proto': 'https' },
+			}),
+		);
+		assertEquals(appHtmlHttps.status, 200);
+		const httpsCsp = appHtmlHttps.headers.get('content-security-policy') || '';
+		assertStringIncludes(httpsCsp, "object-src 'none'");
+		assertStringIncludes(httpsCsp, "frame-ancestors 'none'");
+		assertStringIncludes(httpsCsp, "base-uri 'self'");
+		assertStringIncludes(httpsCsp, "form-action 'self'");
+		assertStringIncludes(httpsCsp, 'upgrade-insecure-requests');
+		assertEquals(appHtmlHttps.headers.get('x-frame-options'), 'DENY');
+		assertEquals(appHtmlHttps.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(appHtmlHttps.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(appHtmlHttps.headers.get('x-robots-tag'), 'noindex, nofollow');
+		assertEquals(appHtmlHttps.headers.get('cross-origin-resource-policy'), 'same-origin');
+		assertEquals(appHtmlHttps.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+		await appHtmlHttps.body?.cancel();
+
+		// 3. sw.js has strict CSP (default-src 'self', object-src 'none')
+		const swResp = await app.handle(new Request(`http://example.com/${halftoken}/sw.js`));
+		assertEquals(swResp.status, 200);
+		const swCsp = swResp.headers.get('content-security-policy') || '';
+		assertStringIncludes(swCsp, "default-src 'self'");
+		assertStringIncludes(swCsp, "object-src 'none'");
+		assertEquals(swResp.headers.get('strict-transport-security'), null);
+		await swResp.body?.cancel();
+
+		// 4. bootstrap.json headers + pendingSeedMeta === null
+		const bootResp = await app.handle(new Request(`http://example.com/${halftoken}/bootstrap.json`));
+		assertEquals(bootResp.status, 200);
+		assertEquals(bootResp.headers.get('cache-control'), 'no-store');
+		assertEquals(bootResp.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(bootResp.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(bootResp.headers.get('x-robots-tag'), 'noindex, nofollow');
+		assertEquals(bootResp.headers.get('strict-transport-security'), null);
+		const bootJson = await bootResp.json();
+		assertEquals(bootJson.hasPendingSeed, true);
+		assertEquals(bootJson.pendingSeedMeta, null);
+
+		// 5. Admin / has X-Frame-Options: DENY, CSP frame-ancestors 'none', and HTTPS-only HSTS
+		const adminHttp = await app.handle(new Request('http://example.com/'));
+		assertEquals(adminHttp.status, 200);
+		assertEquals(adminHttp.headers.get('x-frame-options'), 'DENY');
+		assertStringIncludes(adminHttp.headers.get('content-security-policy') || '', "frame-ancestors 'none'");
+		assertEquals(adminHttp.headers.get('strict-transport-security'), null);
+		await adminHttp.body?.cancel();
+
+		const adminHttps = await app.handle(
+			new Request('http://example.com/', { headers: { 'x-forwarded-proto': 'https' } }),
+		);
+		assertEquals(adminHttps.status, 200);
+		assertEquals(adminHttps.headers.get('x-frame-options'), 'DENY');
+		assertStringIncludes(adminHttps.headers.get('content-security-policy') || '', "frame-ancestors 'none'");
+		assertEquals(adminHttps.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+		await adminHttps.body?.cancel();
+
+		// 6. /tid.dly responses have Cache-Control: no-store, nosniff, no-referrer (and HTTPS-only HSTS)
+		const apiHttp = await app.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token, authcode: 'first-auth' }),
+			}),
+		);
+		assertEquals(apiHttp.status, 200);
+		assertEquals(apiHttp.headers.get('cache-control'), 'no-store');
+		assertEquals(apiHttp.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(apiHttp.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(apiHttp.headers.get('strict-transport-security'), null);
+		await apiHttp.body?.cancel();
+
+		const apiHttps = await app.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token, authcode: 'first-auth' }),
+			}),
+		);
+		assertEquals(apiHttps.status, 200);
+		assertEquals(apiHttps.headers.get('cache-control'), 'no-store');
+		assertEquals(apiHttps.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(apiHttps.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(apiHttps.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+		await apiHttps.body?.cancel();
+	} finally {
+		app.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 3 H9-backup: POST /api/admin/backup succeeds in restricted-permission subprocess without /tmp write access', async () => {
+	const rawTmpDir = Deno.makeTempDirSync({ prefix: 'tiddlypwa-h9-backup-' });
+	const tmpDataDir = Deno.realPathSync(rawTmpDir);
+	const cwd = Deno.realPathSync(Deno.cwd());
+	const dbPath = `${tmpDataDir}/pwa.db`;
+	const runnerPath = `${tmpDataDir}/run_backup_check.ts`;
+
+	try {
+		// Seed a real file-backed SQLite database inside tmpDataDir
+		const seedDb = new SQLiteDatastore(dbPath);
+		const wikiToken = 'h9-backup-restricted-token-123456789012345';
+		seedDb.createWiki(wikiToken, 'Restricted Backup Wiki');
+		seedDb.upsertTiddler(wikiToken, {
+			thash: new Uint8Array([1, 2, 3, 4]),
+			iv: new Uint8Array(12).fill(7),
+			ct: new Uint8Array([9, 8, 7, 6, 5, 4]),
+			mtime: new Date(1_700_000_000_000),
+			deleted: false,
+		});
+		seedDb.checkpointAndClose();
+
+		const sqliteUrl = new URL('./sqlite.ts', import.meta.url).href;
+		const appUrl = new URL('./app.ts', import.meta.url).href;
+		const runnerSrc = `
+import { createHash } from 'node:crypto';
+import { SQLiteDatastore } from ${JSON.stringify(sqliteUrl)};
+import { TiddlyPWASyncApp } from ${JSON.stringify(appUrl)};
+
+const dbPath = ${JSON.stringify(dbPath)};
+const db = new SQLiteDatastore(dbPath);
+const app = new TiddlyPWASyncApp(
+	db,
+	'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+	'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+);
+try {
+	const resp = await app.handle(
+		new Request('http://localhost/api/admin/backup', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ atoken: 'test' }),
+		}),
+	);
+	if (resp.status !== 200) {
+		throw new Error('Expected HTTP 200, got ' + resp.status + ': ' + await resp.text());
+	}
+	const expectedSha = resp.headers.get('x-backup-sha256') || '';
+	const contentLength = Number(resp.headers.get('content-length') || '0');
+	const bytes = new Uint8Array(await resp.arrayBuffer());
+	if (bytes.byteLength !== contentLength || bytes.byteLength < 100) {
+		throw new Error('Unexpected backup byteLength: ' + bytes.byteLength + ' vs content-length ' + contentLength);
+	}
+	const header = new TextDecoder().decode(bytes.subarray(0, 15));
+	if (header !== 'SQLite format 3') {
+		throw new Error('Invalid SQLite header: ' + header);
+	}
+	const actualSha = createHash('sha256').update(bytes).digest('hex');
+	if (actualSha !== expectedSha) {
+		throw new Error('SHA-256 mismatch: expected ' + expectedSha + ', got ' + actualSha);
+	}
+} finally {
+	app.shutdown();
+	db.checkpointAndClose();
+}
+`;
+		Deno.writeTextFileSync(runnerPath, runnerSrc);
+
+		// Match docker-entrypoint.sh permissions: read cwd + tmpDataDir, write ONLY tmpDataDir (NO /tmp write!)
+		const cmd = new Deno.Command(Deno.execPath(), {
+			cwd,
+			args: [
+				'run',
+				'--unstable-worker-options',
+				`--config=${cwd}/deno.json`,
+				`--allow-read=${cwd},${tmpDataDir}`,
+				`--allow-write=${tmpDataDir}`,
+				runnerPath,
+			],
+			stdout: 'piped',
+			stderr: 'piped',
+		});
+		const out = await cmd.output();
+		const stdout = new TextDecoder().decode(out.stdout);
+		const stderr = new TextDecoder().decode(out.stderr);
+		assertEquals(
+			out.success,
+			true,
+			`Restricted backup subprocess failed (code ${out.code}):\nstdout: ${stdout}\nstderr: ${stderr}`,
+		);
+
+		// Verify zero leftover tiddlypwa-admin-backup-* temp files remain in tmpDataDir
+		const leftovers: string[] = [];
+		for (const entry of Deno.readDirSync(tmpDataDir)) {
+			if (entry.name.startsWith('tiddlypwa-admin-backup-')) {
+				leftovers.push(entry.name);
+			}
+		}
+		assertEquals(leftovers, []);
+	} finally {
+		Deno.removeSync(tmpDataDir, { recursive: true });
+	}
 });

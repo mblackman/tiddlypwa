@@ -2,6 +2,7 @@ import { assert, assertEquals, assertExists, assertThrows } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import { TiddlyPWASyncApp } from './app.ts';
+import { ADMIN_OPS } from './routes/admin.ts';
 import { SQLiteDatastore } from './sqlite.ts';
 import { buildTestDeviceHeaders, postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 import { buildProxySnippets, endpointUrl, wikiLaunchUrl, wikiOriginForCustomDomain } from '../src/admin/pure.ts';
@@ -626,4 +627,578 @@ Deno.test('Admin pure helpers: wikiOriginForCustomDomain, wikiLaunchUrl, endpoin
 			!snippets.traefik.includes('Host(`notes.example.com:8443`)') &&
 			snippets.traefik.includes('flushInterval: "-1"'),
 	);
+});
+
+Deno.test('Admin isolation: all 31 ADMIN_OPS and admin routes return 404 across custom domains, spoofed headers, invalid hosts, dot-segments, fail-closed proxy, and disableAdmin vs adminListener', async () => {
+	assertEquals(ADMIN_OPS.size, 31, 'expected 31 ADMIN_OPS to be covered');
+
+	const loopbackInfo: Deno.ServeHandlerInfo = {
+		remoteAddr: { transport: 'tcp', hostname: '127.0.0.1', port: 44321 },
+		completed: Promise.resolve(),
+	};
+
+	const assertAllAdminBlocked = async (
+		app: TiddlyPWASyncApp,
+		opts: {
+			label: string;
+			baseUrl: string;
+			headers?: Record<string, string>;
+			expectRootRedirectTo?: string;
+			info?: Deno.ServeHandlerInfo;
+		},
+	) => {
+		const hdrs = opts.headers ?? {};
+		const info = opts.info ?? loopbackInfo;
+
+		// GET / and HEAD /
+		for (const method of ['GET', 'HEAD'] as const) {
+			const rootRes = await app.handle(new Request(`${opts.baseUrl}/`, { method, headers: hdrs }), info);
+			if (opts.expectRootRedirectTo) {
+				assertEquals(rootRes.status, 302, `${opts.label}: ${method} / should redirect to notebook app`);
+				assertEquals(
+					rootRes.headers.get('location'),
+					opts.expectRootRedirectTo,
+					`${opts.label}: ${method} / redirect location`,
+				);
+			} else {
+				assertEquals(rootRes.status, 404, `${opts.label}: ${method} / should be 404`);
+			}
+			await rootRes.body?.cancel();
+		}
+
+		// GET/HEAD /admin/app.js and /admin/app.css
+		for (const assetPath of ['/admin/app.js', '/admin/app.css']) {
+			for (const method of ['GET', 'HEAD'] as const) {
+				const assetRes = await app.handle(
+					new Request(`${opts.baseUrl}${assetPath}`, { method, headers: hdrs }),
+					info,
+				);
+				assertEquals(assetRes.status, 404, `${opts.label}: ${method} ${assetPath}`);
+				await assetRes.body?.cancel();
+			}
+		}
+
+		// POST /api/admin/backup and POST /api/admin/templates
+		const backupRes = await app.handle(
+			new Request(`${opts.baseUrl}/api/admin/backup`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...hdrs },
+				body: JSON.stringify({ atoken: TEST_ADMIN_TOKEN }),
+			}),
+			info,
+		);
+		assertEquals(backupRes.status, 404, `${opts.label}: POST /api/admin/backup`);
+
+		const templatesRes = await app.handle(
+			new Request(`${opts.baseUrl}/api/admin/templates`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'x-admin-token': TEST_ADMIN_TOKEN, ...hdrs },
+				body: JSON.stringify({ atoken: TEST_ADMIN_TOKEN }),
+			}),
+			info,
+		);
+		assertEquals(templatesRes.status, 404, `${opts.label}: POST /api/admin/templates`);
+
+		// All 31 ADMIN_OPS across POST /tid.dly, POST /anything/tid.dly, and POST /api/admin/rpc
+		for (const rpcPath of ['/tid.dly', '/anything/tid.dly', '/api/admin/rpc']) {
+			for (const op of ADMIN_OPS) {
+				const res = await app.handle(
+					new Request(`${opts.baseUrl}${rpcPath}`, {
+						method: 'POST',
+						headers: { 'content-type': 'application/json', ...hdrs },
+						body: JSON.stringify({ tiddlypwa: 1, op, atoken: TEST_ADMIN_TOKEN }),
+					}),
+					info,
+				);
+				assertEquals(res.status, 404, `${opts.label}: POST ${rpcPath} op=${op}`);
+			}
+		}
+	};
+
+	// Scenarios (a)-(e): standard app with ADMIN_HOST + cloudflare proxy mode + custom wiki domain
+	{
+		const { db, app } = await makeApp({
+			trustProxy: true,
+			proxyMode: 'cloudflare',
+			adminHost: 'admin.example.com',
+		});
+		try {
+			const created = await adminRpc(app, 'create', { note: 'Isolated', customDomain: 'notes.example.com' });
+			assertEquals(created.status, 201);
+
+			// (a) Custom wiki domain
+			await assertAllAdminBlocked(app, {
+				label: '(a) custom domain',
+				baseUrl: 'http://notes.example.com',
+				expectRootRedirectTo: '/app.html',
+			});
+
+			// (b) Custom wiki domain under TRUST_PROXY=true + PROXY_MODE=cloudflare with spoofed headers
+			await assertAllAdminBlocked(app, {
+				label: '(b) cloudflare spoofed headers',
+				baseUrl: 'http://127.0.0.1:8000',
+				headers: {
+					host: 'notes.example.com',
+					'x-forwarded-host': 'admin.example.com',
+					forwarded: 'host=admin.example.com;proto=https',
+					'x-forwarded-prefix': '/secret',
+					'x-forwarded-proto': 'https',
+					'cf-connecting-ip': '198.51.100.20',
+				},
+				expectRootRedirectTo: '/app.html',
+			});
+
+			// (c) Unmapped host with ADMIN_HOST=admin.example.com set
+			await assertAllAdminBlocked(app, {
+				label: '(c) unmapped host',
+				baseUrl: 'http://unmapped.example.com',
+			});
+
+			// (d) Trailing-dot custom domain, trailing-dot admin host, and comma-joined Host
+			for (
+				const badHost of [
+					'notes.example.com.',
+					'admin.example.com.',
+					'notes.example.com,admin.example.com',
+				]
+			) {
+				await assertAllAdminBlocked(app, {
+					label: `(d) invalid host (${badHost})`,
+					baseUrl: 'http://127.0.0.1:8000',
+					headers: { host: badHost },
+				});
+			}
+
+			// (e) Dot-segment paths (/./admin/app.js, /a/../admin/app.js, /./api/admin/rpc, plus percent-encoded)
+			for (const hostBase of ['http://notes.example.com', 'http://unmapped.example.com']) {
+				for (
+					const dotAsset of [
+						'/./admin/app.js',
+						'/a/../admin/app.js',
+						'/./admin/app.css',
+						'/a/../admin/app.css',
+						'/%2e/admin/app.js',
+					]
+				) {
+					const rGet = await app.handle(new Request(`${hostBase}${dotAsset}`), loopbackInfo);
+					assertEquals(rGet.status, 404, `(e) GET ${hostBase}${dotAsset}`);
+					const rHead = await app.handle(
+						new Request(`${hostBase}${dotAsset}`, { method: 'HEAD' }),
+						loopbackInfo,
+					);
+					assertEquals(rHead.status, 404, `(e) HEAD ${hostBase}${dotAsset}`);
+				}
+				for (const dotRpc of ['/./api/admin/rpc', '/a/../api/admin/rpc', '/%2e/api/admin/rpc']) {
+					for (const op of ADMIN_OPS) {
+						const rRpc = await app.handle(
+							new Request(`${hostBase}${dotRpc}`, {
+								method: 'POST',
+								headers: { 'content-type': 'application/json' },
+								body: JSON.stringify({ tiddlypwa: 1, op, atoken: TEST_ADMIN_TOKEN }),
+							}),
+							loopbackInfo,
+						);
+						assertEquals(rRpc.status, 404, `(e) POST ${hostBase}${dotRpc} op=${op}`);
+					}
+				}
+			}
+		} finally {
+			app.shutdown();
+			db.close();
+		}
+	}
+
+	// (f) TRUST_PROXY=true with ADMIN_HOST unset must fail closed
+	{
+		const { db, app } = await makeApp({ trustProxy: true });
+		try {
+			await assertAllAdminBlocked(app, {
+				label: '(f) trustProxy without ADMIN_HOST (admin.example.com)',
+				baseUrl: 'http://admin.example.com',
+			});
+			await assertAllAdminBlocked(app, {
+				label: '(f) trustProxy without ADMIN_HOST (localhost)',
+				baseUrl: 'http://localhost:8000',
+			});
+		} finally {
+			app.shutdown();
+			db.close();
+		}
+	}
+
+	// (g) disableAdmin: true (public listener) vs handle(req, info, { adminListener: true })
+	{
+		const { db, app } = await makeApp({
+			disableAdmin: true,
+			adminHost: 'admin.example.com',
+		});
+		try {
+			// Public listener blocks all admin even on ADMIN_HOST
+			await assertAllAdminBlocked(app, {
+				label: '(g) public listener (disableAdmin=true)',
+				baseUrl: 'http://admin.example.com',
+			});
+
+			// Dedicated admin listener allows admin routes & RPC on ADMIN_HOST
+			const adminHome = await app.handle(
+				new Request('http://admin.example.com/'),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminHome.status, 200);
+			await adminHome.body?.cancel();
+
+			const adminHead = await app.handle(
+				new Request('http://admin.example.com/', { method: 'HEAD' }),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminHead.status, 200);
+
+			const adminJs = await app.handle(
+				new Request('http://admin.example.com/admin/app.js'),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminJs.status, 200);
+			await adminJs.body?.cancel();
+
+			const adminCss = await app.handle(
+				new Request('http://admin.example.com/admin/app.css'),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminCss.status, 200);
+			await adminCss.body?.cancel();
+
+			const adminList = await app.handle(
+				new Request('http://admin.example.com/api/admin/rpc', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: TEST_ADMIN_TOKEN }),
+				}),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminList.status, 200);
+			assertEquals(Array.isArray((await adminList.json()).wikis), true);
+
+			// Even on the dedicated admin listener, /tid.dly still rejects ADMIN_OPS with 404
+			const adminViaTidDly = await app.handle(
+				new Request('http://admin.example.com/tid.dly', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: TEST_ADMIN_TOKEN }),
+				}),
+				loopbackInfo,
+				{ adminListener: true },
+			);
+			assertEquals(adminViaTidDly.status, 404);
+		} finally {
+			app.shutdown();
+			db.close();
+		}
+	}
+});
+
+Deno.test('STRICT_HOST_ROUTING=true returns 404 on unmapped hosts for bootstrap, SSE, shares, and tid.dly while /healthz returns 200', async () => {
+	const { db, app } = await makeApp({
+		strictHostRouting: true,
+		adminHost: 'admin.example.com',
+	});
+	try {
+		const created = await adminRpc(app, 'create', { note: 'StrictWiki', customDomain: 'notes.example.com' });
+		assertEquals(created.status, 201);
+		const { token } = await created.json();
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+
+		const dev = await registerTestDevice(app, token, 'auth-strict', undefined, {
+			url: 'http://notes.example.com/tid.dly',
+		});
+
+		const shareId = 'share_strict_host_test_1';
+		const createShare = await postSignedRpc(app, dev, {
+			op: 'share_create',
+			token,
+			authcode: 'auth-strict',
+			shareId,
+			iv: encodeBase64(new Uint8Array(12).fill(5)),
+			ct: encodeBase64(new Uint8Array(16).fill(6)),
+		}, { url: 'http://notes.example.com/tid.dly' });
+		assertEquals(createShare.status, 201);
+
+		// Unmapped host returns 404 for /:halftoken/bootstrap.json
+		assertEquals(
+			(await app.handle(new Request(`http://unmapped.example.com/${halftoken}/bootstrap.json`))).status,
+			404,
+		);
+
+		// Unmapped host returns 404 for /api/events (even with valid wiki + device proof headers)
+		const sseHeaders = await buildTestDeviceHeaders(dev, {
+			method: 'GET',
+			pathname: '/api/events',
+			op: 'sse',
+		});
+		assertEquals(
+			(await app.handle(
+				new Request('http://unmapped.example.com/api/events', {
+					headers: {
+						'x-tiddlypwa-token': token,
+						'x-tiddlypwa-authcode': 'auth-strict',
+						...sseHeaders.headers,
+					},
+				}),
+			)).status,
+			404,
+		);
+
+		// Unmapped host returns 404 for /s/:shareId and /api/shares/:shareId
+		assertEquals((await app.handle(new Request(`http://unmapped.example.com/s/${shareId}`))).status, 404);
+		assertEquals((await app.handle(new Request(`http://unmapped.example.com/api/shares/${shareId}`))).status, 404);
+
+		// Unmapped host returns 404 for /tid.dly and /:halftoken/tid.dly
+		const unmappedRpc = await postSignedRpc(app, dev, {
+			op: 'sync_pull',
+			token,
+			authcode: 'auth-strict',
+			sinceSeq: 0,
+		}, { url: 'http://unmapped.example.com/tid.dly' });
+		assertEquals(unmappedRpc.status, 404);
+
+		const unmappedHalfRpc = await postSignedRpc(app, dev, {
+			op: 'sync_pull',
+			token,
+			authcode: 'auth-strict',
+			sinceSeq: 0,
+		}, { url: `http://unmapped.example.com/${halftoken}/tid.dly` });
+		assertEquals(unmappedHalfRpc.status, 404);
+
+		// /healthz STILL returns 200 on unmapped host
+		const hzGet = await app.handle(new Request('http://unmapped.example.com/healthz'));
+		assertEquals(hzGet.status, 200);
+		assertEquals((await hzGet.json()).ok, true);
+		const hzHead = await app.handle(new Request('http://unmapped.example.com/healthz', { method: 'HEAD' }));
+		assertEquals(hzHead.status, 200);
+
+		// Mapped custom domain and ADMIN_HOST still work
+		const mappedBoot = await app.handle(new Request('http://notes.example.com/bootstrap.json'));
+		assertEquals(mappedBoot.status, 200);
+		const adminBoot = await app.handle(new Request(`http://admin.example.com/${halftoken}/bootstrap.json`));
+		assertEquals(adminBoot.status, 200);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('POST /:halftoken/tid.dly rejects all ADMIN_OPS even on ADMIN_HOST and rejects mismatched halftoken vs payload', async () => {
+	const { db, app } = await makeApp({ adminHost: 'admin.example.com' });
+	try {
+		const r1 = await adminRpc(app, 'create', { note: 'Wiki1' });
+		assertEquals(r1.status, 201);
+		const w1 = await r1.json();
+		const w1Half = w1.token.slice(0, Math.floor(w1.token.length / 2));
+
+		const r2 = await adminRpc(app, 'create', { note: 'Wiki2' });
+		assertEquals(r2.status, 201);
+		const w2 = await r2.json();
+		const w2Half = w2.token.slice(0, Math.floor(w2.token.length / 2));
+
+		const dev1 = await registerTestDevice(app, w1.token, 'auth-w1', undefined, {
+			url: 'http://admin.example.com/tid.dly',
+		});
+		const dev2 = await registerTestDevice(app, w2.token, 'auth-w2', undefined, {
+			url: 'http://admin.example.com/tid.dly',
+		});
+
+		// Rejects ALL 31 ADMIN_OPS with 404 even on ADMIN_HOST
+		for (const op of ADMIN_OPS) {
+			const res = await app.handle(
+				new Request(`http://admin.example.com/${w1Half}/tid.dly`, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op, atoken: TEST_ADMIN_TOKEN }),
+				}),
+			);
+			assertEquals(res.status, 404, `POST /:halftoken/tid.dly must reject ADMIN_OP=${op} with 404`);
+		}
+
+		// Mismatched :halftoken vs payload token returns 401 EAUTH
+		const mismatchToken = await postSignedRpc(app, dev2, {
+			op: 'sync_pull',
+			token: w2.token,
+			authcode: 'auth-w2',
+			sinceSeq: 0,
+		}, { url: `http://admin.example.com/${w1Half}/tid.dly` });
+		assertEquals(mismatchToken.status, 401);
+		assertEquals((await mismatchToken.json()).error, 'EAUTH');
+
+		// Missing payload token on /:halftoken/tid.dly returns 400 EPROTO
+		const missingToken = await app.handle(
+			new Request(`http://admin.example.com/${w1Half}/tid.dly`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'sync_pull', sinceSeq: 0 }),
+			}),
+		);
+		assertEquals(missingToken.status, 400);
+		assertEquals((await missingToken.json()).error, 'EPROTO');
+
+		// Extended (22-char) or full (43-char) path segment vs payload token returns 401 EAUTH
+		for (const badSegment of [w1.token.slice(0, 22), w1.token]) {
+			const extendedSeg = await postSignedRpc(app, dev1, {
+				op: 'sync_pull',
+				token: w1.token,
+				authcode: 'auth-w1',
+				sinceSeq: 0,
+			}, { url: `http://admin.example.com/${badSegment}/tid.dly` });
+			assertEquals(extendedSeg.status, 401, `expected 401 for non-exact halftoken path length ${badSegment.length}`);
+			assertEquals((await extendedSeg.json()).error, 'EAUTH');
+		}
+
+		// Mismatched :halftoken vs payload halftoken on pairing ops returns 404 EEXIST
+		for (const pairingOp of ['pairing_request_create', 'pairing_claim', 'pairing_complete']) {
+			const mismatchPairing = await app.handle(
+				new Request(`http://admin.example.com/${w1Half}/tid.dly`, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: pairingOp, halftoken: w2Half }),
+				}),
+			);
+			assertEquals(mismatchPairing.status, 404, `expected 404 for mismatched ${pairingOp}`);
+			assertEquals((await mismatchPairing.json()).error, 'EEXIST');
+		}
+
+		// Control: matching :halftoken and payload token succeeds
+		const matchingPull = await postSignedRpc(app, dev1, {
+			op: 'sync_pull',
+			token: w1.token,
+			authcode: 'auth-w1',
+			sinceSeq: 0,
+		}, { url: `http://admin.example.com/${w1Half}/tid.dly` });
+		assertEquals(matchingPull.status, 200);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('Anti-prefix-extension halftoken invariants (B2) and custom-domain pairing IP rate limiting', async () => {
+	const { db, app } = await makeApp({ adminHost: 'admin.example.com' });
+	try {
+		const created = await adminRpc(app, 'create', { note: 'HalfTokenWiki', customDomain: 'notes.example.com' });
+		assertEquals(created.status, 201);
+		const { token } = await created.json();
+
+		const half21 = token.slice(0, Math.floor(token.length / 2));
+		const prefix22 = token.slice(0, 22);
+		const full43 = token;
+		assertEquals(half21.length, 21);
+		assertEquals(prefix22.length, 22);
+		assertEquals(full43.length, 43);
+
+		// Base domain control: exact 21-char halftoken works
+		const baseBootOk = await app.handle(new Request(`http://admin.example.com/${half21}/bootstrap.json`));
+		assertEquals(baseBootOk.status, 200);
+		const baseScopeOk = await app.handle(new Request(`http://admin.example.com/${half21}/`));
+		assertEquals(baseScopeOk.status, 302);
+
+		// Both base domain and custom domain reject 22-char and 43-char halftokens on bootstrap, scope, and pairing RPCs
+		for (const origin of ['http://admin.example.com', 'http://notes.example.com']) {
+			for (const extended of [prefix22, full43]) {
+				const bootRes = await app.handle(new Request(`${origin}/${extended}/bootstrap.json`));
+				assertEquals(bootRes.status, 404, `GET ${origin}/<len=${extended.length}>/bootstrap.json must be 404`);
+
+				const scopeRes = await app.handle(new Request(`${origin}/${extended}/`));
+				assertEquals(scopeRes.status, 404, `GET ${origin}/<len=${extended.length}>/ must be 404`);
+
+				for (const pairingOp of ['pairing_request_create', 'pairing_claim', 'pairing_complete']) {
+					const rpcRes = await app.handle(
+						new Request(`${origin}/tid.dly`, {
+							method: 'POST',
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({ tiddlypwa: 1, op: pairingOp, halftoken: extended }),
+						}),
+					);
+					assertEquals(
+						rpcRes.status,
+						404,
+						`POST ${origin}/tid.dly op=${pairingOp} halftoken len=${extended.length} must be 404`,
+					);
+					assertEquals((await rpcRes.json()).error, 'EEXIST');
+				}
+			}
+
+			// Control: exact 21-char halftoken passes halftoken lookup (returns 400 EPROTO for missing device fields, not 404)
+			const exactControl = await app.handle(
+				new Request(`${origin}/tid.dly`, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'pairing_request_create', halftoken: half21 }),
+				}),
+			);
+			assertEquals(exactControl.status, 400, `exact 21-char halftoken on ${origin} should pass lookup`);
+			assertEquals((await exactControl.json()).error, 'EPROTO');
+		}
+
+		// Pairing IP rate limit increments on invalid halftoken guesses on custom domains (hits 429 ERATELIMIT after 25 misses)
+		const attackerInfo: Deno.ServeHandlerInfo = {
+			remoteAddr: { transport: 'tcp', hostname: '198.51.100.77', port: 51234 },
+			completed: Promise.resolve(),
+		};
+		for (let i = 0; i < 25; i++) {
+			const res = await app.handle(
+				new Request('http://notes.example.com/tid.dly', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'pairing_request_create',
+						halftoken: prefix22,
+					}),
+				}),
+				attackerInfo,
+			);
+			assertEquals(res.status, 404, `miss #${i + 1} should return 404 before rate limit triggers`);
+			assertEquals((await res.json()).error, 'EEXIST');
+		}
+
+		const rateLimited = await app.handle(
+			new Request('http://notes.example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'pairing_request_create',
+					halftoken: prefix22,
+				}),
+			}),
+			attackerInfo,
+		);
+		assertEquals(rateLimited.status, 429);
+		assertEquals((await rateLimited.json()).error, 'ERATELIMIT');
+		assertExists(rateLimited.headers.get('retry-after'));
+
+		// A separate IP is unaffected by the attacker's rate limit bucket
+		const otherInfo: Deno.ServeHandlerInfo = {
+			remoteAddr: { transport: 'tcp', hostname: '198.51.100.78', port: 51235 },
+			completed: Promise.resolve(),
+		};
+		const otherRes = await app.handle(
+			new Request('http://notes.example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'pairing_request_create',
+					halftoken: prefix22,
+				}),
+			}),
+			otherInfo,
+		);
+		assertEquals(otherRes.status, 404);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
 });

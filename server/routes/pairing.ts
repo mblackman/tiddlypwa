@@ -89,11 +89,20 @@ export class PairingIpRateLimiter {
 					timestamps.push(...active);
 				}
 			}
-			// True LRU eviction: oldest entry in Map iteration order
+			// Evict oldest unblocked entry first so throwaway IP floods cannot evict actively blocked IPs
 			while (this.#buckets.size >= this.#maxKeys) {
-				const lruKey = this.#buckets.keys().next().value;
-				if (lruKey === undefined) break;
-				this.#buckets.delete(lruKey);
+				let evictKey: string | undefined;
+				for (const [k, timestamps] of this.#buckets) {
+					if (timestamps.length < this.#maxReqs) {
+						evictKey = k;
+						break;
+					}
+				}
+				if (evictKey === undefined) {
+					evictKey = this.#buckets.keys().next().value;
+				}
+				if (evictKey === undefined) break;
+				this.#buckets.delete(evictKey);
 			}
 		}
 		this.#buckets.set(key, [now]);

@@ -661,3 +661,174 @@ Deno.test('GET /api/events: reader cancel cleanup and app.shutdown() immediate t
 	);
 	assertEquals(afterShutdown.status, 503);
 });
+
+Deno.test('Phase 3 H9: disconnect cleanup via completed promise and cancel() decrements totalConnections and clears timers', async () => {
+	// 1. Unit level: completed promise resolves -> immediate teardown + timer cleanup (heartbeat + maxLifetime)
+	const broker = new SseBroker({ heartbeatMs: 40, maxLifetimeMs: 60_000 });
+	let resolveCompleted!: () => void;
+	const completed = new Promise<void>((resolve) => {
+		resolveCompleted = resolve;
+	});
+	const sub = broker.subscribe('wiki-completed', { completed });
+	assert(sub.ok);
+	assertEquals(broker.totalConnections, 1);
+	assertEquals(broker.wikiConnectionCount('wiki-completed'), 1);
+
+	const reader = new SseFrameReader(sub.stream);
+	assertEquals(parseSseEvent((await reader.nextFrame())!), { event: 'connected', data: { rev: 0 } });
+
+	resolveCompleted();
+	await new Promise((r) => setTimeout(r, 0));
+	assertEquals(broker.totalConnections, 0);
+	assertEquals(broker.wikiConnectionCount('wiki-completed'), 0);
+	assertEquals(await reader.nextFrame(), null);
+
+	// 2. HTTP level via app.handle(req, info) with info.completed + explicit body.cancel()
+	const app = createApp('', { sseHeartbeatMs: 40 });
+	try {
+		const token = await createWiki(app);
+		const dev = await registerDevice(app, token, 'completed-auth');
+
+		let resolveReqDone!: () => void;
+		const reqCompleted = new Promise<void>((resolve) => {
+			resolveReqDone = resolve;
+		});
+		const resp1 = await app.handle(
+			new Request('http://example.com/api/events', {
+				headers: {
+					'x-tiddlypwa-token': token,
+					'x-tiddlypwa-authcode': 'completed-auth',
+					...(await dev.sseHeaders()),
+				},
+			}),
+			{
+				remoteAddr: { transport: 'tcp', hostname: '127.0.0.1', port: 44321 },
+				completed: reqCompleted,
+			} as Deno.ServeHandlerInfo,
+		);
+		assertEquals(resp1.status, 200);
+		assertEquals(app.sseBroker.totalConnections, 1);
+		const r1 = new SseFrameReader(resp1.body!);
+		assertEquals(parseSseEvent((await r1.nextFrame())!).event, 'connected');
+
+		resolveReqDone();
+		await new Promise((r) => setTimeout(r, 0));
+		assertEquals(app.sseBroker.totalConnections, 0);
+		assertEquals(app.sseBroker.wikiConnectionCount(token), 0);
+		assertEquals(await r1.nextFrame(), null);
+
+		// Explicit stream cancel() also decrements immediately and clears heartbeat timer
+		const resp2 = await app.handle(
+			new Request('http://example.com/api/events', {
+				headers: {
+					'x-tiddlypwa-token': token,
+					'x-tiddlypwa-authcode': 'completed-auth',
+					...(await dev.sseHeaders()),
+				},
+			}),
+			{
+				remoteAddr: { transport: 'tcp', hostname: '127.0.0.1', port: 44322 },
+				completed: new Promise<void>(() => {}),
+			} as Deno.ServeHandlerInfo,
+		);
+		assertEquals(resp2.status, 200);
+		assertEquals(app.sseBroker.totalConnections, 1);
+		await resp2.body!.cancel();
+		assertEquals(app.sseBroker.totalConnections, 0);
+		assertEquals(app.sseBroker.wikiConnectionCount(token), 0);
+	} finally {
+		app.shutdown();
+	}
+});
+
+Deno.test('Phase 3 H9: slow-reader backpressure eviction closes unread subscriber after >32 notifications', async () => {
+	const broker = new SseBroker({ heartbeatMs: 0, maxLifetimeMs: 0 });
+	const slowSub = broker.subscribe('wiki-backpressure');
+	const fastSub = broker.subscribe('wiki-backpressure');
+	assert(slowSub.ok);
+	assert(fastSub.ok);
+	assertEquals(broker.totalConnections, 2);
+
+	const fastReader = new SseFrameReader(fastSub.stream);
+	assertEquals(parseSseEvent((await fastReader.nextFrame())!).event, 'connected');
+
+	// Push 35 notifications while slowSub never reads; fastSub drains each frame
+	for (let i = 1; i <= 35; i++) {
+		broker.notify('wiki-backpressure', `origin-${i}`);
+		const frame = await fastReader.nextFrame();
+		assertEquals(parseSseEvent(frame!), { event: 'sync', data: { rev: i, origin: `origin-${i}` } });
+	}
+
+	// Slow reader must have been evicted once highWaterMark (32) saturated
+	assertEquals(broker.totalConnections, 1);
+	assertEquals(broker.wikiConnectionCount('wiki-backpressure'), 1);
+
+	await fastReader.close();
+	assertEquals(broker.totalConnections, 0);
+	assertEquals(broker.wikiConnectionCount('wiki-backpressure'), 0);
+	await slowSub.stream.cancel().catch(() => {});
+});
+
+Deno.test('Phase 3 H9: per-device SSE cap evicts oldest stream and keeps wikiConnectionCount at 4', async () => {
+	// 1. Unit test on SseBroker with default maxPerDevice (4)
+	const broker = new SseBroker({ maxPerWiki: 16, maxTotal: 64, heartbeatMs: 0, maxLifetimeMs: 0 });
+	const readers: SseFrameReader[] = [];
+	for (let i = 0; i < 5; i++) {
+		const sub = broker.subscribe('wiki-devcap', { deviceId: 'dev-cap-01', clientId: `tab-${i}` });
+		assert(sub.ok);
+		readers.push(new SseFrameReader(sub.stream));
+	}
+	assertEquals(broker.wikiConnectionCount('wiki-devcap'), 4);
+	assertEquals(broker.totalConnections, 4);
+
+	// Oldest stream (index 0) was closed after emitting its initial connected frame
+	assertEquals(parseSseEvent((await readers[0].nextFrame())!).event, 'connected');
+	assertEquals(await readers[0].nextFrame(), null);
+
+	// Remaining 4 streams (indices 1..4) stay active and receive notifications
+	for (let i = 1; i < 5; i++) {
+		assertEquals(parseSseEvent((await readers[i].nextFrame())!).event, 'connected');
+	}
+	broker.notify('wiki-devcap', 'sync-after-evict');
+	for (let i = 1; i < 5; i++) {
+		assertEquals(parseSseEvent((await readers[i].nextFrame())!), {
+			event: 'sync',
+			data: { rev: 1, origin: 'sync-after-evict' },
+		});
+	}
+	for (const r of readers) {
+		await r.close();
+	}
+	assertEquals(broker.totalConnections, 0);
+
+	// 2. End-to-end HTTP test via GET /api/events with a single registered device opening 5 streams
+	const app = createApp('', { maxSsePerWiki: 16, maxSseTotal: 64, sseHeartbeatMs: 0 });
+	try {
+		const token = await createWiki(app);
+		const dev = await registerDevice(app, token, 'devcap-auth');
+		const httpReaders: SseFrameReader[] = [];
+		for (let i = 0; i < 5; i++) {
+			const resp = await app.handle(
+				new Request('http://example.com/api/events', {
+					headers: {
+						'x-tiddlypwa-token': token,
+						'x-tiddlypwa-authcode': 'devcap-auth',
+						...(await dev.sseHeaders()),
+					},
+				}),
+			);
+			assertEquals(resp.status, 200);
+			httpReaders.push(new SseFrameReader(resp.body!));
+		}
+		assertEquals(app.sseBroker.wikiConnectionCount(token), 4);
+		assertEquals(app.sseBroker.totalConnections, 4);
+		assertEquals(parseSseEvent((await httpReaders[0].nextFrame())!).event, 'connected');
+		assertEquals(await httpReaders[0].nextFrame(), null);
+		for (let i = 1; i < 5; i++) {
+			await httpReaders[i].close();
+		}
+		assertEquals(app.sseBroker.totalConnections, 0);
+	} finally {
+		app.shutdown();
+	}
+});

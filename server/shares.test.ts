@@ -591,3 +591,139 @@ Deno.test('share_link.js: concurrent multi-chunk gzipped UTF-8 snapshot decrypti
 		Blob.prototype.stream = origStream;
 	}
 });
+
+Deno.test('Phase 3 M2: GET and HEAD /s/:shareId enforce ShareRateLimiter with 429 and retry-after', () => {
+	const store = new InMemoryShareStore();
+	const nowMs = 1_700_000_000_000;
+	const handlers = createShareRouteHandlers({
+		db: store,
+		nowMs: () => nowMs,
+		rateLimiter: new ShareRateLimiter(3, 60_000),
+		trustProxyHeaders: true,
+	});
+
+	const shareId = 'ViewerThrottleShare001';
+	const createResp = handlers.handleRpc('share_create', 'wiki-throttle-1', {
+		shareId,
+		iv: encodeBase64(new Uint8Array(12).fill(3)),
+		ct: encodeBase64(new Uint8Array(32).fill(4)),
+		ttlSeconds: 3600,
+	})!;
+	assertEquals(createResp.status, 201);
+
+	const makeReq = (method: 'GET' | 'HEAD', ip: string) =>
+		new Request(`https://example.test/s/${shareId}`, {
+			method,
+			headers: { 'x-forwarded-for': ip },
+		});
+
+	// 3 requests from IP A succeed (mix of GET and HEAD)
+	assertEquals(handlers.handleHttp(makeReq('GET', '203.0.113.55'))!.status, 200);
+	assertEquals(handlers.handleHttp(makeReq('HEAD', '203.0.113.55'))!.status, 200);
+	assertEquals(handlers.handleHttp(makeReq('GET', '203.0.113.55'))!.status, 200);
+
+	// 4th (GET) and 5th (HEAD) from IP A return 429 with retry-after
+	const limitedGet = handlers.handleHttp(makeReq('GET', '203.0.113.55'))!;
+	assertEquals(limitedGet.status, 429);
+	assert(Number(limitedGet.headers.get('retry-after')) >= 1);
+
+	const limitedHead = handlers.handleHttp(makeReq('HEAD', '203.0.113.55'))!;
+	assertEquals(limitedHead.status, 429);
+	assert(Number(limitedHead.headers.get('retry-after')) >= 1);
+	assertEquals(limitedHead.body, null);
+
+	// Independent IP B is not throttled
+	assertEquals(handlers.handleHttp(makeReq('GET', '203.0.113.56'))!.status, 200);
+	assertEquals(handlers.handleHttp(makeReq('HEAD', '203.0.113.56'))!.status, 200);
+});
+
+Deno.test('Phase 3 H9: GET /api/shares/:missing or expired returns 404 ENOTFOUND with zero fetchAndConsumeShare calls', async () => {
+	const store = new InMemoryShareStore();
+	const nowMs = 1_700_000_000_000;
+	const expiredShareId = 'ExpiredNoWriteLock0001';
+	const activeShareId = 'ActiveShareConsumes001';
+
+	store.createShare({
+		share_id: expiredShareId,
+		token: 'wiki-readonly-check',
+		iv: new Uint8Array(12).fill(5),
+		ct: new Uint8Array(32).fill(6),
+		created_at: nowMs - 10_000,
+		expires_at: nowMs - 1,
+		max_views: 5,
+		size_bytes: 32,
+	});
+	store.createShare({
+		share_id: activeShareId,
+		token: 'wiki-readonly-check',
+		iv: new Uint8Array(12).fill(5),
+		ct: new Uint8Array(32).fill(6),
+		created_at: nowMs,
+		expires_at: nowMs + 60_000,
+		max_views: 2,
+		size_bytes: 32,
+	});
+
+	let consumeCalls = 0;
+	const origConsume = store.fetchAndConsumeShare.bind(store);
+	store.fetchAndConsumeShare = (id: string, ts?: number) => {
+		consumeCalls++;
+		return origConsume(id, ts);
+	};
+
+	const handlers = createShareRouteHandlers({
+		db: store,
+		nowMs: () => nowMs,
+		rateLimiter: new ShareRateLimiter(100, 60_000),
+	});
+
+	// Non-existent shareId -> 404 ENOTFOUND without acquiring write lock
+	const missingResp = handlers.handleHttp(new Request('https://example.test/api/shares/MissingShareId12345678'))!;
+	assertEquals(missingResp.status, 404);
+	assertEquals(await missingResp.json(), { error: 'ENOTFOUND' });
+	assertEquals(consumeCalls, 0);
+
+	// Expired shareId -> 404 ENOTFOUND without acquiring write lock
+	const expiredResp = handlers.handleHttp(new Request(`https://example.test/api/shares/${expiredShareId}`))!;
+	assertEquals(expiredResp.status, 404);
+	assertEquals(await expiredResp.json(), { error: 'ENOTFOUND' });
+	assertEquals(consumeCalls, 0);
+
+	// Malformed shareId -> 404 ENOTFOUND without acquiring write lock
+	const badFormatResp = handlers.handleHttp(new Request('https://example.test/api/shares/short'))!;
+	assertEquals(badFormatResp.status, 404);
+	assertEquals(await badFormatResp.json(), { error: 'ENOTFOUND' });
+	assertEquals(consumeCalls, 0);
+
+	// Active share DOES invoke fetchAndConsumeShare exactly once
+	const activeResp = handlers.handleHttp(new Request(`https://example.test/api/shares/${activeShareId}`))!;
+	assertEquals(activeResp.status, 200);
+	assertEquals(consumeCalls, 1);
+});
+
+Deno.test('Phase 3 H1: ShareRateLimiter resists 10,001-IP eviction flood and keeps blocked IP blocked', () => {
+	const limiter = new ShareRateLimiter(3, 60_000, 10_000);
+	const nowMs = 1_700_000_000_000;
+	const victimIp = '198.51.100.77';
+
+	// Exhaust victimIp quota
+	for (let i = 0; i < 3; i++) {
+		assertEquals(limiter.check(victimIp, nowMs).allowed, true);
+	}
+	const blockedBefore = limiter.check(victimIp, nowMs);
+	assertEquals(blockedBefore.allowed, false);
+	assert(blockedBefore.retryAfterSeconds >= 1);
+
+	// Flood with 10,001 distinct single-hit IPs (> maxKeys = 10,000)
+	for (let i = 1; i <= 10_001; i++) {
+		const b = (i >> 8) & 255;
+		const c = i & 255;
+		const floodIp = `10.${b}.${c}.1`;
+		limiter.check(floodIp, nowMs);
+	}
+
+	// Victim IP MUST remain blocked
+	const blockedAfter = limiter.check(victimIp, nowMs);
+	assertEquals(blockedAfter.allowed, false);
+	assert(blockedAfter.retryAfterSeconds >= 1);
+});

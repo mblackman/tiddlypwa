@@ -106,9 +106,18 @@ export class IpWindowRateLimiter {
 			}
 		}
 		while (this.#buckets.size >= this.maxKeys) {
-			const oldestKey = this.#buckets.keys().next().value;
-			if (oldestKey === undefined) break;
-			this.#buckets.delete(oldestKey);
+			let evictKey: string | undefined;
+			for (const [k, bucket] of this.#buckets) {
+				if (bucket.count < this.maxRequests) {
+					evictKey = k;
+					break;
+				}
+			}
+			if (evictKey === undefined) {
+				evictKey = this.#buckets.keys().next().value;
+			}
+			if (evictKey === undefined) break;
+			this.#buckets.delete(evictKey);
 		}
 	}
 

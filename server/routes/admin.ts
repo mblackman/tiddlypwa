@@ -375,9 +375,19 @@ export class AdminAuthGuard {
 			for (const [k, v] of this.#failures) {
 				if (v.resetAt <= now) this.#failures.delete(k);
 			}
-			if (this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
-				const oldest = this.#failures.keys().next().value;
-				if (oldest !== undefined) this.#failures.delete(oldest);
+			while (this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
+				let evictKey: string | undefined;
+				for (const [k, v] of this.#failures) {
+					if (v.count < ADMIN_RATE_LIMIT_MAX) {
+						evictKey = k;
+						break;
+					}
+				}
+				if (evictKey === undefined) {
+					evictKey = this.#failures.keys().next().value;
+				}
+				if (evictKey === undefined) break;
+				this.#failures.delete(evictKey);
 			}
 		}
 		const prev = this.#failures.get(key);
@@ -395,9 +405,19 @@ export class AdminAuthGuard {
 			for (const [k, v] of this.#passkeyOptHits) {
 				if (v.resetAt <= now) this.#passkeyOptHits.delete(k);
 			}
-			if (this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
-				const oldest = this.#passkeyOptHits.keys().next().value;
-				if (oldest !== undefined) this.#passkeyOptHits.delete(oldest);
+			while (this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
+				let evictKey: string | undefined;
+				for (const [k, v] of this.#passkeyOptHits) {
+					if (v.count < ADMIN_PASSKEY_OPT_RATE_LIMIT_MAX) {
+						evictKey = k;
+						break;
+					}
+				}
+				if (evictKey === undefined) {
+					evictKey = this.#passkeyOptHits.keys().next().value;
+				}
+				if (evictKey === undefined) break;
+				this.#passkeyOptHits.delete(evictKey);
 			}
 		}
 		const prev = this.#passkeyOptHits.get(key);
