@@ -72,9 +72,6 @@ export async function handleDeviceRegister(
 	data: Record<string, unknown>,
 	headers?: Headers,
 ): Promise<Response> {
-	const found = lookupWiki(ctx, data, 'EAUTH');
-	if (!found.ok) return found.response;
-	const { wiki, token } = found;
 	const { authcode, encMetaIv, encMetaCt, pushEndpoint, pairingTicket, publicKey, vaultAdminKey } = data;
 	if (data.name !== undefined || data.label !== undefined) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
@@ -90,8 +87,7 @@ export async function handleDeviceRegister(
 	if (
 		!isValidAuthcode(authcode) ||
 		!deviceId || !DEVICE_ID_RE.test(deviceId) ||
-		typeof publicKey !== 'string' ||
-		!(await isValidP256SpkiPublicKey(publicKey))
+		typeof publicKey !== 'string'
 	) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
@@ -102,21 +98,32 @@ export async function handleDeviceRegister(
 		if (typeof pushEndpoint !== 'string' || pushEndpoint.length === 0 || pushEndpoint.length > 2048) {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
+	}
+	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
+	if (!meta.ok) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found.response;
+	const { wiki, token } = found;
+	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
+		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+	}
+
+	// Only run expensive P-256 key import (pubKeyCache insert) and outbound DNS check after wiki auth passes.
+	if (!(await isValidP256SpkiPublicKey(publicKey))) {
+		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+	if (pushEndpoint !== undefined && pushEndpoint !== null) {
 		try {
-			await validatePublicEndpointUrl(pushEndpoint, {
+			await validatePublicEndpointUrl(pushEndpoint as string, {
 				resolveDnsFn: ctx.resolveDnsFn,
 				skipDns: Boolean(ctx.pushFetchFn && !ctx.resolveDnsFn),
 			});
 		} catch (_e) {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
-	}
-	const meta = parseDeviceEncryptedMeta(encMetaIv, encMetaCt, false);
-	if (!meta.ok) {
-		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
-	}
-	if (wiki.authcode && !constantTimeEqual(authcode, wiki.authcode)) {
-		return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 	}
 
 	const nowMs = Date.now();

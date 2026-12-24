@@ -798,11 +798,15 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 		assertEquals(homeResp.headers.get('content-type'), 'text/html;charset=utf-8');
 		assertEquals(homeResp.headers.get('cache-control'), 'no-cache');
 		assertEquals(homeResp.headers.get('x-content-type-options'), 'nosniff');
-		assertEquals(homeResp.headers.get('x-frame-options'), 'SAMEORIGIN');
+		assertEquals(homeResp.headers.get('x-frame-options'), 'DENY');
 		assertEquals(homeResp.headers.get('referrer-policy'), 'no-referrer');
 		assertEquals(homeResp.headers.get('cross-origin-opener-policy'), 'same-origin');
+		assertEquals(homeResp.headers.get('cross-origin-resource-policy'), 'same-origin');
+		assertEquals(homeResp.headers.get('access-control-allow-origin'), null);
+		assertEquals(homeResp.headers.get('strict-transport-security'), null);
 		const homeCsp = homeResp.headers.get('content-security-policy') || '';
 		assert(homeCsp.includes("default-src 'none'") || homeCsp.includes("default-src 'self'"));
+		assert(homeCsp.includes("frame-ancestors 'none'"));
 		assertEquals(homeCsp.includes("'unsafe-inline'"), false);
 
 		// 2. GET /:ht/app.html (normal and safe=1)
@@ -810,9 +814,15 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 		assertEquals(appHtmlResp.status, 200);
 		assertEquals(appHtmlResp.headers.get('cache-control'), 'no-cache');
 		assertEquals(appHtmlResp.headers.get('x-content-type-options'), 'nosniff');
-		assertEquals(appHtmlResp.headers.get('x-frame-options'), 'SAMEORIGIN');
+		assertEquals(appHtmlResp.headers.get('x-frame-options'), 'DENY');
+		assertEquals(appHtmlResp.headers.get('x-robots-tag'), 'noindex, nofollow');
 		assertEquals(appHtmlResp.headers.get('referrer-policy'), 'no-referrer');
 		assertEquals(appHtmlResp.headers.get('cross-origin-opener-policy'), 'same-origin');
+		assertEquals(appHtmlResp.headers.get('cross-origin-resource-policy'), 'same-origin');
+		const appHtmlCsp = appHtmlResp.headers.get('content-security-policy') || '';
+		assert(appHtmlCsp.includes("frame-ancestors 'none'"));
+		assert(appHtmlCsp.includes("object-src 'none'"));
+		assertEquals(appHtmlCsp.includes('upgrade-insecure-requests'), false);
 		assertExists(appHtmlResp.headers.get('etag'));
 		assert(appHtmlResp.headers.get('vary')?.includes('Accept-Encoding'));
 
@@ -825,9 +835,13 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 		assertEquals(swResp.status, 200);
 		assertEquals(swResp.headers.get('cache-control'), 'no-cache');
 		assertEquals(swResp.headers.get('x-content-type-options'), 'nosniff');
-		assertEquals(swResp.headers.get('x-frame-options'), 'SAMEORIGIN');
+		assertEquals(swResp.headers.get('x-frame-options'), 'DENY');
 		assertEquals(swResp.headers.get('referrer-policy'), 'no-referrer');
 		assertEquals(swResp.headers.get('cross-origin-opener-policy'), 'same-origin');
+		assertEquals(
+			swResp.headers.get('content-security-policy'),
+			"default-src 'self'; script-src 'self'; connect-src 'self' blob: data:; object-src 'none';",
+		);
 		assertExists(swResp.headers.get('etag'));
 
 		// 4. GET /:ht/manifest.webmanifest
@@ -871,7 +885,9 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 			sinceSeq: 0,
 		});
 		assertEquals(apiResp.status, 200);
-		assertEquals(apiResp.headers.get('access-control-allow-origin'), '*');
+		assertEquals(apiResp.headers.get('access-control-allow-origin'), null);
+		assertEquals(apiResp.headers.get('cross-origin-resource-policy'), 'same-origin');
+		assertEquals(apiResp.headers.get('cache-control'), 'no-store');
 		assertEquals(apiResp.headers.get('access-control-expose-headers'), 'x-server-time');
 		assert(Number.isFinite(Number(apiResp.headers.get('x-server-time'))));
 	} finally {

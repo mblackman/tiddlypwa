@@ -4,11 +4,41 @@ import type { Wiki } from '../data.d.ts';
 import { DEVICE_PROOF_MAX_SKEW_SEC, parseDeviceProofHeader, verifyDeviceProof } from '../device_proof.ts';
 import { buildAdminPageCsp, renderHomePage } from '../pages.ts';
 import { isExactHalftokenForWiki } from '../sqlite.ts';
-import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
+import {
+	type DefaultAppFile,
+	parseStoredKeyEnvelope,
+	processEtag,
+	type ServerContext,
+	stripWeak,
+	utfenc,
+} from './context.ts';
 
 const MAX_DECOMPRESS_BYTES = 50 * 1024 * 1024;
 const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,32}$/;
 export const ALLOWED_APP_FILES = new Set(['app.html', 'sw.js', 'bootstrap.json', 'manifest.webmanifest']);
+const SW_JS_CSP = "default-src 'self'; script-src 'self'; connect-src 'self' blob: data:; object-src 'none';";
+
+function buildAppHtmlCsp(isHttps: boolean): string {
+	const directives = [
+		"default-src 'self' data: blob:",
+		"script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+		"style-src 'self' 'unsafe-inline' data: blob:",
+		"img-src 'self' data: blob:",
+		"font-src 'self' data: blob:",
+		"media-src 'self' data: blob:",
+		"connect-src 'self' data: blob:",
+		"worker-src 'self' blob:",
+		"frame-src 'self' blob: data:",
+		"object-src 'none'",
+		"base-uri 'self'",
+		"form-action 'self'",
+		"frame-ancestors 'none'",
+	];
+	if (isHttps) {
+		directives.push('upgrade-insecure-requests');
+	}
+	return directives.join('; ') + ';';
+}
 
 const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
 	encodeURIComponent(
@@ -106,6 +136,23 @@ export function decompressBrotliAsync(compressed: Uint8Array): Promise<Uint8Arra
 	});
 }
 
+const rawBodyDecompressInflight = new WeakMap<DefaultAppFile, Promise<Uint8Array>>();
+
+async function getUncompressedDefaultFile(defaultFile: DefaultAppFile): Promise<Uint8Array> {
+	if (defaultFile.rawBody) return defaultFile.rawBody;
+	let pending = rawBodyDecompressInflight.get(defaultFile);
+	if (!pending) {
+		pending = decompressBrotliAsync(defaultFile.body).then((raw) => {
+			defaultFile.rawBody = raw;
+			return raw;
+		}).finally(() => {
+			rawBodyDecompressInflight.delete(defaultFile);
+		});
+		rawBodyDecompressInflight.set(defaultFile, pending);
+	}
+	return await pending;
+}
+
 export function handleAppScopeRedirectForWiki(
 	ctx: ServerContext,
 	req: Request,
@@ -124,6 +171,7 @@ export function handleAppScopeRedirectForWiki(
 			'location': location,
 			'cache-control': 'no-cache',
 			'referrer-policy': 'no-referrer',
+			'x-robots-tag': 'noindex, nofollow',
 		},
 	});
 }
@@ -225,17 +273,18 @@ export async function handleAppFileForWiki(
 			keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
 			pairingRequired: Boolean(wiki.authcode) || allDevices.length > 0 || wiki.reauth_required === 1,
 			hasPendingSeed: Boolean(seedMeta),
-			pendingSeedMeta: seedMeta
-				? {
-					templateName: seedMeta.templateName,
-					tiddlerCount: seedMeta.tiddlerCount,
-					pluginCount: seedMeta.pluginCount,
-					themeCount: seedMeta.themeCount,
-				}
-				: null,
+			pendingSeedMeta: null,
 			...(deviceStatus !== undefined ? { deviceStatus } : {}),
 			...(deviceWipeRequested !== undefined ? { deviceWipeRequested } : {}),
-		}, { headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' } });
+		}, {
+			headers: {
+				...ctx.corsHeaders({ 'x-server-time': String(nowMs) }),
+				'cache-control': 'no-store',
+				'x-content-type-options': 'nosniff',
+				'referrer-policy': 'no-referrer',
+				'x-robots-tag': 'noindex, nofollow',
+			},
+		});
 	}
 	if (filename === 'manifest.webmanifest') {
 		const manifestBytes = utfenc.encode(GENERIC_FALLBACK_MANIFEST_JSON);
@@ -270,8 +319,16 @@ export async function handleAppFileForWiki(
 		'etag': etagstr,
 		'x-content-type-options': 'nosniff',
 		'referrer-policy': 'no-referrer',
-		'x-frame-options': 'SAMEORIGIN',
+		'x-frame-options': 'DENY',
 		'cross-origin-opener-policy': 'same-origin',
+		...(filename === 'app.html'
+			? {
+				'x-robots-tag': 'noindex, nofollow',
+				'content-security-policy': buildAppHtmlCsp(ctx.requestMeta?.proto === 'https'),
+			}
+			: filename === 'sw.js'
+			? { 'content-security-policy': SW_JS_CSP }
+			: {}),
 	});
 	if (stripWeak(req.headers.get('if-none-match')) === etagstr) {
 		return new Response(null, { status: 304, headers });
@@ -286,7 +343,7 @@ export async function handleAppFileForWiki(
 	} else {
 		headers.set('content-length', file.rawsize.toString());
 		if (req.method !== 'HEAD') {
-			body = await decompressBrotliAsync(file.body);
+			body = await getUncompressedDefaultFile(defaultFile);
 		}
 	}
 	return new Response(body as unknown as BodyInit, { headers });
@@ -325,7 +382,7 @@ export function handleHomePage(ctx: ServerContext, req: Request): Response {
 		'content-length': utfenc.encode(html).length.toString(),
 		'cache-control': 'no-cache',
 		'x-content-type-options': 'nosniff',
-		'x-frame-options': 'SAMEORIGIN',
+		'x-frame-options': 'DENY',
 		'referrer-policy': 'no-referrer',
 		'cross-origin-opener-policy': 'same-origin',
 		'content-security-policy': buildAdminPageCsp(),
@@ -380,7 +437,7 @@ export async function handleAdminAsset(
 		} else {
 			headers.set('content-length', defaultFile.rawsize.toString());
 			if (req.method !== 'HEAD') {
-				body = await decompressBrotliAsync(defaultFile.body);
+				body = await getUncompressedDefaultFile(defaultFile);
 			}
 		}
 		return new Response(body as unknown as BodyInit, { headers });

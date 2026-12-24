@@ -412,6 +412,7 @@ export interface Datastore {
 		maxDevicesPerWiki?: number,
 	): { ok: boolean; reason?: 'limit' | 'revoked' };
 	getWikiDevice(token: string, deviceId: string): WikiDeviceRow | undefined;
+	hasActiveWikiDevice?(deviceId: string): boolean;
 	listWikiDevices(token: string): Array<WikiDeviceRow>;
 	renameWikiDevice(
 		token: string,

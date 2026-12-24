@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import {
@@ -30,7 +31,17 @@ import {
 	type WikiTemplateSummaryDetails,
 } from '../template_parser.ts';
 import { createZeroPermissionWorker } from '../worker_sandbox.ts';
-import { BodyTooLargeError, DEVICE_ID_RE, lookupWiki, readJsonBounded, type ServerContext, utfenc } from './context.ts';
+import {
+	BodyConcurrencyLimitError,
+	BodyReadTimeoutError,
+	BodyTooLargeError,
+	DEVICE_ID_RE,
+	lookupWiki,
+	readBytesBounded,
+	readJsonBounded,
+	type ServerContext,
+	utfenc,
+} from './context.ts';
 
 const TEMPLATE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
@@ -42,6 +53,53 @@ const ADMIN_FAILURES_MAX_KEYS = 4096;
 const ADMIN_VERIFY_MAX_INFLIGHT = 4;
 const MAX_PASSKEY_LABEL_LEN = 80;
 const MAX_BACKUP_AUTH_BODY_BYTES = 8 * 1024;
+const BACKUP_STREAM_CHUNK_BYTES = 64 * 1024;
+
+function resolveBackupTempDir(dbPath: string | undefined): string | undefined {
+	if (!dbPath) return undefined;
+	const trimmed = dbPath.trim();
+	if (!trimmed || trimmed === ':memory:' || trimmed.startsWith('file::memory:')) {
+		return undefined;
+	}
+	const lastSlash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+	if (lastSlash < 0) return '.';
+	if (lastSlash === 0) return trimmed.slice(0, 1);
+	return trimmed.slice(0, lastSlash);
+}
+
+async function removeBackupTempFiles(tmpPath: string): Promise<void> {
+	for (const suffix of ['', '-wal', '-shm']) {
+		try {
+			await Deno.remove(`${tmpPath}${suffix}`);
+		} catch (_e) {
+			// ignore cleanup error
+		}
+	}
+}
+
+async function hashFileStreaming(path: string): Promise<{ sha256: string; byteLength: number }> {
+	const hasher = createHash('sha256');
+	let byteLength = 0;
+	const file = await Deno.open(path, { read: true });
+	try {
+		const buf = new Uint8Array(BACKUP_STREAM_CHUNK_BYTES);
+		while (true) {
+			const n = await file.read(buf);
+			if (n === null) break;
+			if (n > 0) {
+				hasher.update(buf.subarray(0, n));
+				byteLength += n;
+			}
+		}
+	} finally {
+		try {
+			file.close();
+		} catch (_e) {
+			// ignore
+		}
+	}
+	return { sha256: hasher.digest('hex'), byteLength };
+}
 
 export const ADMIN_OPS = new Set([
 	'list',
@@ -1123,6 +1181,15 @@ export async function handleAdminBackup(
 			if (e instanceof BodyTooLargeError) {
 				return Response.json({ error: 'ETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
 			}
+			if (e instanceof BodyReadTimeoutError) {
+				return Response.json({ error: 'ETIMEOUT' }, { headers: noStoreHeaders, status: 408 });
+			}
+			if (e instanceof BodyConcurrencyLimitError) {
+				return Response.json(
+					{ error: 'EBUSY' },
+					{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 503 },
+				);
+			}
 			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
 		}
 		const atoken = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1151,39 +1218,94 @@ export async function handleAdminBackup(
 			{ headers: { ...noStoreHeaders, 'retry-after': '2' }, status: 409 },
 		);
 	}
+	const tempDir = resolveBackupTempDir(ctx.dbPath);
 	let tmpPath: string | null = null;
+	let dbOpLockHeld = true;
+	let streamFile: Deno.FsFile | null = null;
 	try {
-		tmpPath = await Deno.makeTempFile({ prefix: 'tiddlypwa-admin-backup-', suffix: '.db' });
+		tmpPath = await Deno.makeTempFile(
+			tempDir
+				? { dir: tempDir, prefix: 'tiddlypwa-admin-backup-', suffix: '.db' }
+				: { prefix: 'tiddlypwa-admin-backup-', suffix: '.db' },
+		);
 		await ctx.db.createOnlineBackupFile(tmpPath);
-		const bytes = await Deno.readFile(tmpPath);
-		const digest = await crypto.subtle.digest('SHA-256', bytes);
-		const sha256 = Array.from(new Uint8Array(digest))
-			.map((b) => b.toString(16).padStart(2, '0'))
-			.join('');
+		guard.releaseDbOpLock();
+		dbOpLockHeld = false;
+
+		const { sha256, byteLength } = await hashFileStreaming(tmpPath);
+		streamFile = await Deno.open(tmpPath, { read: true });
+		const activeFile = streamFile;
+		const activeTmpPath = tmpPath;
+		streamFile = null;
+		tmpPath = null;
+
+		let cleanedUp = false;
+		const cleanup = async () => {
+			if (cleanedUp) return;
+			cleanedUp = true;
+			try {
+				activeFile.close();
+			} catch (_e) {
+				// ignore
+			}
+			await removeBackupTempFiles(activeTmpPath);
+		};
+
+		const stream = new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				try {
+					while (true) {
+						const chunk = new Uint8Array(BACKUP_STREAM_CHUNK_BYTES);
+						const n = await activeFile.read(chunk);
+						if (n === null) {
+							await cleanup();
+							controller.close();
+							return;
+						}
+						if (n > 0) {
+							controller.enqueue(n === chunk.byteLength ? chunk : chunk.subarray(0, n));
+							return;
+						}
+					}
+				} catch (err) {
+					await cleanup();
+					controller.error(err);
+				}
+			},
+			async cancel() {
+				await cleanup();
+			},
+		});
+
 		const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z').replace('T', '-');
 		const filename = `tiddlypwa-backup-${stamp}.db`;
-		return new Response(bytes, {
+		return new Response(stream, {
 			status: 200,
 			headers: {
 				...noStoreHeaders,
 				'content-type': 'application/vnd.sqlite3',
-				'content-length': String(bytes.byteLength),
+				'content-length': String(byteLength),
 				'content-disposition': `attachment; filename="${filename}"`,
 				'x-backup-sha256': sha256,
 				'access-control-expose-headers': 'x-server-time, x-backup-sha256, content-disposition',
 				'x-content-type-options': 'nosniff',
 			},
 		});
-	} finally {
-		guard.releaseDbOpLock();
-		if (tmpPath) {
-			for (const suffix of ['', '-wal', '-shm']) {
-				try {
-					await Deno.remove(`${tmpPath}${suffix}`);
-				} catch (_e) {
-					// ignore cleanup error
-				}
+	} catch (err) {
+		if (streamFile) {
+			try {
+				streamFile.close();
+			} catch (_e) {
+				// ignore
 			}
+		}
+		if (tmpPath) {
+			await removeBackupTempFiles(tmpPath);
+		}
+		throw err;
+	} finally {
+		if (dbOpLockHeld) {
+			guard.releaseDbOpLock();
 		}
 	}
 }
@@ -1207,52 +1329,71 @@ export async function handleAdminTemplateUpload(
 		trustedProxyIps: ctx.trustedProxyIps,
 	});
 	const blocked = guard.checkRateLimit(ctx, clientIp);
-	if (blocked) return blocked;
-
-	const maxUploadBytes = Math.min(ctx.maxBodyBytes, MAX_TEMPLATE_UPLOAD_BYTES + 128 * 1024);
-	const clHeader = req.headers.get('content-length');
-	if (clHeader !== null) {
-		const cl = Number(clHeader);
-		if (Number.isFinite(cl) && cl > maxUploadBytes) {
-			await req.body?.cancel().catch(() => {});
-			return Response.json({ error: 'ETEMPLATETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
-		}
+	if (blocked) {
+		await req.body?.cancel().catch(() => {});
+		return blocked;
 	}
 
+	// Authenticate from headers BEFORE reading any request body bytes.
 	const bearerToken = parseBearerToken(req.headers);
 	const headerAtoken = req.headers.get('x-admin-token');
-	let formData: FormData;
-	try {
-		formData = await req.formData();
-	} catch (_e) {
-		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
-	}
-
 	if (bearerToken) {
 		if (!webauthn.sessions.verifyAndTouch(bearerToken)) {
 			guard.recordAttempt(clientIp, true);
+			await req.body?.cancel().catch(() => {});
 			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
 		}
 	} else {
-		const formAtoken = formData.get('atoken');
-		const atoken = typeof headerAtoken === 'string' && headerAtoken.length > 0
-			? headerAtoken
-			: (typeof formAtoken === 'string' ? formAtoken : null);
-		if (typeof atoken !== 'string') {
-			return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+		if (typeof headerAtoken !== 'string' || headerAtoken.length === 0) {
+			await req.body?.cancel().catch(() => {});
+			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
 		}
 		if (ctx.isAdminVerifySaturated()) {
+			await req.body?.cancel().catch(() => {});
 			return Response.json(
 				{ error: 'ERATELIMIT' },
 				{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 429 },
 			);
 		}
-		if (!(await ctx.adminPasswordCorrect(atoken))) {
+		if (!(await ctx.adminPasswordCorrect(headerAtoken))) {
 			guard.recordAttempt(clientIp, true);
+			await req.body?.cancel().catch(() => {});
 			return Response.json({ error: 'EAUTH' }, { headers: noStoreHeaders, status: 401 });
 		}
 	}
 	guard.recordAttempt(clientIp, false);
+
+	const maxUploadBytes = Math.min(ctx.maxBodyBytes, MAX_TEMPLATE_UPLOAD_BYTES + 128 * 1024);
+	let rawBodyBytes: Uint8Array;
+	try {
+		rawBodyBytes = await readBytesBounded(req, maxUploadBytes);
+	} catch (e) {
+		if (e instanceof BodyTooLargeError) {
+			return Response.json({ error: 'ETEMPLATETOOLARGE' }, { headers: noStoreHeaders, status: 413 });
+		}
+		if (e instanceof BodyReadTimeoutError) {
+			return Response.json({ error: 'ETIMEOUT' }, { headers: noStoreHeaders, status: 408 });
+		}
+		if (e instanceof BodyConcurrencyLimitError) {
+			return Response.json(
+				{ error: 'EBUSY' },
+				{ headers: { ...noStoreHeaders, 'retry-after': '1' }, status: 503 },
+			);
+		}
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
+
+	const contentType = req.headers.get('content-type') || '';
+	let formData: FormData;
+	try {
+		formData = await new Request(req.url, {
+			method: 'POST',
+			headers: { 'content-type': contentType },
+			body: rawBodyBytes as unknown as BodyInit,
+		}).formData();
+	} catch (_e) {
+		return Response.json({ error: 'EPROTO' }, { headers: noStoreHeaders, status: 400 });
+	}
 
 	const fileEntry = formData.get('file');
 	if (!fileEntry || typeof fileEntry === 'string' || typeof fileEntry.arrayBuffer !== 'function') {

@@ -1,17 +1,22 @@
 const utfenc = new TextEncoder();
 
 export const DEFAULT_MAX_SSE_PER_WIKI = 16;
+export const DEFAULT_MAX_SSE_PER_DEVICE = 4;
 export const DEFAULT_MAX_SSE_TOTAL = 512;
 export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
+export const DEFAULT_SSE_MAX_LIFETIME_MS = 4 * 60 * 60 * 1000;
 
 export interface SseBrokerOptions {
 	maxPerWiki?: number;
+	maxPerDevice?: number;
 	maxTotal?: number;
 	heartbeatMs?: number;
+	maxLifetimeMs?: number;
 }
 
 export interface SseSubscribeOptions {
 	signal?: AbortSignal;
+	completed?: Promise<void>;
 	clientId?: string;
 	deviceId?: string;
 }
@@ -45,8 +50,10 @@ function normalizeNonNegativeInt(value: number | undefined, fallback: number): n
 
 export class SseBroker {
 	readonly maxPerWiki: number;
+	readonly maxPerDevice: number;
 	readonly maxTotal: number;
 	readonly heartbeatMs: number;
+	readonly maxLifetimeMs: number;
 
 	#subscribers: Map<string, Set<SseSubscriber>> = new Map();
 	#revisions: Map<string, number> = new Map();
@@ -54,8 +61,10 @@ export class SseBroker {
 
 	constructor(options?: SseBrokerOptions) {
 		this.maxPerWiki = normalizePositiveInt(options?.maxPerWiki, DEFAULT_MAX_SSE_PER_WIKI);
+		this.maxPerDevice = normalizePositiveInt(options?.maxPerDevice, DEFAULT_MAX_SSE_PER_DEVICE);
 		this.maxTotal = normalizePositiveInt(options?.maxTotal, DEFAULT_MAX_SSE_TOTAL);
 		this.heartbeatMs = normalizeNonNegativeInt(options?.heartbeatMs, DEFAULT_SSE_HEARTBEAT_MS);
+		this.maxLifetimeMs = normalizeNonNegativeInt(options?.maxLifetimeMs, DEFAULT_SSE_MAX_LIFETIME_MS);
 	}
 
 	get totalConnections(): number {
@@ -75,13 +84,6 @@ export class SseBroker {
 	}
 
 	subscribe(wikiId: string, options?: SseSubscribeOptions): SseSubscribeResult {
-		if (this.wikiConnectionCount(wikiId) >= this.maxPerWiki) {
-			return { ok: false, reason: 'per-wiki' };
-		}
-		if (this.#totalConnections >= this.maxTotal) {
-			return { ok: false, reason: 'total' };
-		}
-
 		const signal = options?.signal;
 		if (signal?.aborted) {
 			const emptyStream = new ReadableStream<Uint8Array>({
@@ -92,8 +94,34 @@ export class SseBroker {
 			return { ok: true, stream: emptyStream, close: () => {} };
 		}
 
+		const deviceId = options?.deviceId;
+		if (deviceId) {
+			const existing = this.#subscribers.get(wikiId);
+			if (existing && existing.size >= this.maxPerDevice) {
+				const sameDevice: SseSubscriber[] = [];
+				for (const sub of existing) {
+					if (sub.deviceId === deviceId) {
+						sameDevice.push(sub);
+					}
+				}
+				const toEvict = sameDevice.length - this.maxPerDevice + 1;
+				for (let i = 0; i < toEvict; i++) {
+					sameDevice[i].close();
+				}
+			}
+		}
+
+		if (this.wikiConnectionCount(wikiId) >= this.maxPerWiki) {
+			return { ok: false, reason: 'per-wiki' };
+		}
+		if (this.#totalConnections >= this.maxTotal) {
+			return { ok: false, reason: 'total' };
+		}
+
+		const completed = options?.completed;
 		let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
 		let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+		let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
 		let cleaned = false;
 		let onAbort: (() => void) | undefined;
 
@@ -103,6 +131,10 @@ export class SseBroker {
 			if (heartbeatTimer !== undefined) {
 				clearInterval(heartbeatTimer);
 				heartbeatTimer = undefined;
+			}
+			if (lifetimeTimer !== undefined) {
+				clearTimeout(lifetimeTimer);
+				lifetimeTimer = undefined;
 			}
 			if (signal && onAbort) {
 				signal.removeEventListener('abort', onAbort);
@@ -132,9 +164,13 @@ export class SseBroker {
 
 		const subscriber: SseSubscriber = {
 			clientId: options?.clientId,
-			deviceId: options?.deviceId,
+			deviceId,
 			send(chunk: Uint8Array) {
 				if (cleaned || !controllerRef) return;
+				if (controllerRef.desiredSize !== null && controllerRef.desiredSize <= 0) {
+					close();
+					return;
+				}
 				try {
 					controllerRef.enqueue(chunk);
 				} catch (_e) {
@@ -146,44 +182,61 @@ export class SseBroker {
 
 		const initialRev = this.getRevision(wikiId);
 		const heartbeatMs = this.heartbeatMs;
+		const maxLifetimeMs = this.maxLifetimeMs;
 
-		const stream = new ReadableStream<Uint8Array>({
-			start: (ctrl) => {
-				controllerRef = ctrl;
-				let subs = this.#subscribers.get(wikiId);
-				if (!subs) {
-					subs = new Set();
-					this.#subscribers.set(wikiId, subs);
-				}
-				subs.add(subscriber);
-				this.#totalConnections++;
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				start: (ctrl) => {
+					controllerRef = ctrl;
+					let subs = this.#subscribers.get(wikiId);
+					if (!subs) {
+						subs = new Set();
+						this.#subscribers.set(wikiId, subs);
+					}
+					subs.add(subscriber);
+					this.#totalConnections++;
 
-				const connectedFrame = utfenc.encode(`event: connected\ndata: ${JSON.stringify({ rev: initialRev })}\n\n`);
-				try {
-					ctrl.enqueue(connectedFrame);
-				} catch (_e) {
-					close();
-					return;
-				}
-
-				if (heartbeatMs > 0) {
-					heartbeatTimer = setInterval(() => {
-						subscriber.send(KEEPALIVE_FRAME);
-					}, heartbeatMs);
-				}
-
-				if (signal) {
-					onAbort = () => {
+					const connectedFrame = utfenc.encode(`event: connected\ndata: ${JSON.stringify({ rev: initialRev })}\n\n`);
+					try {
+						ctrl.enqueue(connectedFrame);
+					} catch (_e) {
 						close();
-					};
-					signal.addEventListener('abort', onAbort, { once: true });
-				}
+						return;
+					}
+
+					if (heartbeatMs > 0) {
+						heartbeatTimer = setInterval(() => {
+							subscriber.send(KEEPALIVE_FRAME);
+						}, heartbeatMs);
+					}
+
+					if (maxLifetimeMs > 0) {
+						lifetimeTimer = setTimeout(() => {
+							close();
+						}, maxLifetimeMs);
+					}
+
+					if (signal) {
+						onAbort = () => {
+							close();
+						};
+						signal.addEventListener('abort', onAbort, { once: true });
+					}
+
+					if (completed) {
+						completed.then(
+							() => close(),
+							() => close(),
+						);
+					}
+				},
+				cancel: () => {
+					controllerRef = null;
+					cleanup();
+				},
 			},
-			cancel: () => {
-				controllerRef = null;
-				cleanup();
-			},
-		});
+			new CountQueuingStrategy({ highWaterMark: 32 }),
+		);
 
 		return { ok: true, stream, close };
 	}
@@ -238,12 +291,14 @@ export class SseBroker {
 	disconnectWiki(wikiId: string): number {
 		if (!wikiId) return 0;
 		const subs = this.#subscribers.get(wikiId);
-		if (!subs || subs.size === 0) return 0;
 		let closed = 0;
-		for (const sub of [...subs]) {
-			sub.close();
-			closed++;
+		if (subs && subs.size > 0) {
+			for (const sub of [...subs]) {
+				sub.close();
+				closed++;
+			}
 		}
+		this.#revisions.delete(wikiId);
 		return closed;
 	}
 

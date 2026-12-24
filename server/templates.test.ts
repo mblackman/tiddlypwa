@@ -46,7 +46,6 @@ async function uploadTemplate(
 	},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
 	const fd = new FormData();
-	fd.set('atoken', opts.atoken ?? ADMIN_PASSWORD);
 	fd.set('file', new File([opts.bytes as Uint8Array<ArrayBuffer>], opts.filename, { type: 'text/html' }));
 	if (opts.name !== undefined) fd.set('name', opts.name);
 	if (opts.description !== undefined) fd.set('description', opts.description);
@@ -55,6 +54,7 @@ async function uploadTemplate(
 	const resp = await app.handle(
 		new Request('http://localhost/api/admin/templates', {
 			method: 'POST',
+			headers: { 'x-admin-token': opts.atoken ?? ADMIN_PASSWORD },
 			body: fd,
 		}),
 	);
@@ -132,9 +132,7 @@ Deno.test('Template library CRUD, default selection, snapshot immutability, and 
 		const seededBoot = await (await app.handle(new Request(`http://localhost/${seededHalf}/bootstrap.json`))).json();
 		assertEquals(seededBoot.state, 'fresh');
 		assertEquals(seededBoot.hasPendingSeed, true);
-		assertEquals(seededBoot.pendingSeedMeta.templateName, 'Starter Kit');
-		assertEquals(seededBoot.pendingSeedMeta.tiddlerCount, 3);
-		assertEquals(seededBoot.pendingSeedMeta.pluginCount, 1);
+		assertEquals(seededBoot.pendingSeedMeta, null);
 
 		// 6. Register device & fetch seed via authenticated PoP RPC
 		const device = await createTestDeviceIdentity('seed-dev-01');

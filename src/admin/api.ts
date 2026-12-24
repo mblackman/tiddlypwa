@@ -11,6 +11,7 @@ export const KNOWN_ERRORS: Record<string, string> = {
 	ELIMIT: 'Maximum number of admin passkeys reached (32). Remove an older passkey first.',
 	EEXIST: 'Requested item no longer exists or is already registered.',
 	EBUSY: 'Another operation is currently in progress. Please retry in a moment.',
+	ETIMEOUT: 'Request timed out. Please try again.',
 	EPROTO: 'Invalid request parameters.',
 	ETEMPLATEENCRYPTED:
 		'Encrypted TiddlyWiki HTML cannot be used as a template. Remove the single-file password and re-export.',
@@ -177,7 +178,7 @@ export class AdminApiClient {
 		if (this.auth.bearerToken) {
 			headers['Authorization'] = `Bearer ${this.auth.bearerToken}`;
 		} else {
-			formData.set('atoken', this.auth.adminToken ?? '');
+			headers['X-Admin-Token'] = this.auth.adminToken ?? '';
 		}
 
 		let resp: Response;

@@ -29,6 +29,17 @@ const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
 const PAIRING_IP_WINDOW_MS = 60_000;
 const PAIRING_IP_MAX_REQS = 25;
 const PAIRING_IP_MAX_KEYS = 4096;
+const PAIRING_EXPIRED_SWEEP_INTERVAL_MS = 60_000;
+
+const lastExpiredSweepByDb = new WeakMap<ServerContext['db'], number>();
+
+function maybeSweepExpiredPairingSessions(db: ServerContext['db'], nowMs: number): void {
+	const lastSweep = lastExpiredSweepByDb.get(db) ?? 0;
+	if (nowMs - lastSweep >= PAIRING_EXPIRED_SWEEP_INTERVAL_MS) {
+		lastExpiredSweepByDb.set(db, nowMs);
+		db.deleteExpiredPairingSessions(nowMs);
+	}
+}
 
 export class PairingIpRateLimiter {
 	#buckets = new Map<string, number[]>();
@@ -323,7 +334,6 @@ export async function handlePairingClaim(
 	}
 
 	const nowMs = Date.now();
-	ctx.db.deleteExpiredPairingSessions(nowMs);
 	let session = typeof sessionId === 'string' && sessionId.length >= 8
 		? ctx.db.getPairingSession(sessionId)
 		: undefined;
@@ -334,6 +344,9 @@ export async function handlePairingClaim(
 		}
 	}
 	if (!session || session.token !== wiki.token || session.expires_at <= nowMs) {
+		if (session && session.token === wiki.token && session.expires_at <= nowMs) {
+			maybeSweepExpiredPairingSessions(ctx.db, nowMs);
+		}
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
 	if (session.attempts >= MAX_PAIRING_ATTEMPTS) {
@@ -381,7 +394,6 @@ export async function handlePairingStatus(
 	if (!auth.ok) return auth.response;
 
 	const nowMs = Date.now();
-	ctx.db.deleteExpiredPairingSessions(nowMs);
 	let session = typeof data.sessionId === 'string' && data.sessionId.length >= 8
 		? ctx.db.getPairingSession(data.sessionId)
 		: undefined;
@@ -392,6 +404,9 @@ export async function handlePairingStatus(
 		}
 	}
 	if (!session || session.token !== auth.token || session.expires_at <= nowMs) {
+		if (session && session.token === auth.token && session.expires_at <= nowMs) {
+			maybeSweepExpiredPairingSessions(ctx.db, nowMs);
+		}
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
 	return Response.json(

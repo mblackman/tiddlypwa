@@ -195,7 +195,7 @@ export interface AdminServerStatus {
 	};
 	basepath: string;
 	corsOrigin: string;
-	corsMode?: 'wildcard' | 'allowlist';
+	corsMode?: 'same-origin' | 'wildcard' | 'allowlist';
 	corsOrigins?: string[];
 	trustProxy: boolean;
 	trustProxyHops?: number;

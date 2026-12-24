@@ -1,8 +1,9 @@
 // deno-lint-ignore-file no-explicit-any
 import { brotliDecompressSync } from 'node:zlib';
-import { assertEquals } from '@std/assert';
+import { assert, assertEquals } from '@std/assert';
+import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from './sqlite.ts';
-import { TiddlyPWASyncApp } from './app.ts';
+import { PREAUTH_MAX_BODY_BYTES, TiddlyPWASyncApp } from './app.ts';
 import {
 	buildTestDeviceHeaders,
 	createTestDeviceIdentity,
@@ -1316,6 +1317,312 @@ Deno.test('Admin Console RPCs: note edit, wiki detail ZK redaction, device/share
 		assertEquals(new TextDecoder().decode(buf.slice(0, 15)), 'SQLite format 3');
 	} finally {
 		adminApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 2 H2: pre-auth 256 KiB cap, op-scoped active-device limits, admin 1 MiB cap, and dbPath wiring', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const h2App = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	try {
+		assertEquals(h2App.dbPath, ':memory:');
+		assertEquals(PREAUTH_MAX_BODY_BYTES, 256 * 1024);
+
+		const tok = 'wiki-h2-preauth-123456789012345678901234567';
+		db.createWiki(tok);
+		const dev = await createTestDeviceIdentity('dev_h2_active_01');
+		assertEquals(db.hasActiveWikiDevice(dev.deviceId), false);
+		await registerTestDevice(h2App, tok, 'h2-auth', dev);
+		assertEquals(db.hasActiveWikiDevice(dev.deviceId), true);
+
+		const bigPadding = 'x'.repeat(PREAUTH_MAX_BODY_BYTES + 1024);
+
+		// Unauthenticated POST /tid.dly > 256 KiB -> 413 ETOOLARGE
+		const unauthBig = await h2App.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'h2-auth', pad: bigPadding }),
+			}),
+		);
+		assertEquals(unauthBig.status, 413);
+		assertEquals((await unauthBig.json()).error, 'ETOOLARGE');
+
+		// Authenticated small-op (sync_pull) > 256 KiB -> 413 ETOOLARGE
+		const smallOpBig = await postSignedRpc(h2App, dev, {
+			op: 'sync_pull',
+			token: tok,
+			authcode: 'h2-auth',
+			sinceSeq: 0,
+			pad: bigPadding,
+		});
+		assertEquals(smallOpBig.status, 413);
+		assertEquals((await smallOpBig.json()).error, 'ETOOLARGE');
+
+		// Authenticated active-device share_create > 256 KiB is allowed (up to 8 MiB)
+		const bigCt = encodeBase64(new Uint8Array(210 * 1024).fill(7)); // ~280 KiB base64
+		const shareBig = await postSignedRpc(h2App, dev, {
+			op: 'share_create',
+			token: tok,
+			authcode: 'h2-auth',
+			shareId: 'share_h2_big_test_01',
+			iv: encodeBase64(new Uint8Array(12).fill(1)),
+			ct: bigCt,
+		});
+		assertEquals(shareBig.status, 201);
+
+		// Authenticated active-device sync_push > 256 KiB is allowed
+		const pushBig = await postSignedRpc(h2App, dev, {
+			op: 'sync_push',
+			token: tok,
+			authcode: 'h2-auth',
+			changes: [{
+				thash: encodeBase64(new Uint8Array(32).fill(9)),
+				iv: encodeBase64(new Uint8Array(12).fill(2)),
+				ct: bigCt,
+				mtime: new Date().toISOString(),
+				deleted: false,
+			}],
+		});
+		assertEquals(pushBig.status, 200);
+
+		// Revoked device proof with op=sync_push > 256 KiB -> rejected at pre-auth 256 KiB cap (413)
+		db.revokeWikiDevice(tok, dev.deviceId, Date.now(), false);
+		assertEquals(db.hasActiveWikiDevice(dev.deviceId), false);
+		const revokedBig = await postSignedRpc(h2App, dev, {
+			op: 'sync_push',
+			token: tok,
+			authcode: 'h2-auth',
+			changes: [{
+				thash: encodeBase64(new Uint8Array(32).fill(10)),
+				iv: encodeBase64(new Uint8Array(12).fill(2)),
+				ct: bigCt,
+				mtime: new Date().toISOString(),
+				deleted: false,
+			}],
+		});
+		assertEquals(revokedBig.status, 413);
+		assertEquals((await revokedBig.json()).error, 'ETOOLARGE');
+
+		// Admin RPC > 1 MiB -> 413 ETOOLARGE
+		const adminBig = await h2App.handle(
+			new Request('http://example.com/api/admin/rpc', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'test', pad: 'a'.repeat(1024 * 1024 + 1024) }),
+			}),
+		);
+		assertEquals(adminBig.status, 413);
+		assertEquals((await adminBig.json()).error, 'ETOOLARGE');
+	} finally {
+		h2App.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 2 H8: strict CORS defaults, admin no-CORS, scoped custom-domain CORS, and unified security headers', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const sameOriginApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ trustProxy: true, allowUnrestrictedAdminProxy: true },
+	);
+	const wildcardApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ corsOrigin: '*', trustProxy: true, allowUnrestrictedAdminProxy: true },
+	);
+	const allowlistApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+		'',
+		undefined,
+		{ corsOrigin: 'https://allowed.example.com', trustProxy: true, allowUnrestrictedAdminProxy: true },
+	);
+	try {
+		await sameOriginApp.loadDefaultApp();
+		assertEquals(sameOriginApp.corsMode, 'same-origin');
+		assertEquals(wildcardApp.corsMode, 'wildcard');
+		assertEquals(allowlistApp.corsMode, 'allowlist');
+
+		const tok1 = 'wiki-h8-cors-1-1234567890123456789012345678';
+		const tok2 = 'wiki-h8-cors-2-1234567890123456789012345678';
+		const half1 = tok1.slice(0, Math.floor(tok1.length / 2));
+		db.createWiki(tok1, 'W1', 'notes.example.com');
+		db.createWiki(tok2, 'W2', 'work.example.com');
+
+		// Default unset CORS_ORIGIN omits ACAO and sets CORP: same-origin
+		const hzDefault = await sameOriginApp.handle(
+			new Request('http://example.com/healthz', { headers: { origin: 'https://evil.example.com' } }),
+		);
+		assertEquals(hzDefault.headers.get('access-control-allow-origin'), null);
+		assertEquals(hzDefault.headers.get('cross-origin-resource-policy'), 'same-origin');
+		assertEquals(hzDefault.headers.get('x-content-type-options'), 'nosniff');
+		assertEquals(hzDefault.headers.get('referrer-policy'), 'no-referrer');
+		assertEquals(hzDefault.headers.get('strict-transport-security'), null);
+
+		// Explicit CORS_ORIGIN=* emits ACAO: * and CORP: cross-origin on non-admin routes,
+		// explicit allow-headers on preflight, and NEVER emits ACAO on admin routes
+		const preflightApi = await wildcardApp.handle(new Request('http://example.com/tid.dly', { method: 'OPTIONS' }));
+		assertEquals(preflightApi.status, 204);
+		assertEquals(preflightApi.headers.get('access-control-allow-origin'), '*');
+		assertEquals(preflightApi.headers.get('cross-origin-resource-policy'), 'cross-origin');
+		const allowHeaders = preflightApi.headers.get('access-control-allow-headers') || '';
+		assertEquals(allowHeaders.includes('*'), false);
+		assert(allowHeaders.includes('x-tiddlypwa-device-proof'));
+		assert(allowHeaders.includes('x-admin-token'));
+
+		for (
+			const req of [
+				new Request('http://example.com/', { headers: { origin: 'https://evil.example.com' } }),
+				new Request('http://example.com/admin/app.js', { headers: { origin: 'https://evil.example.com' } }),
+				new Request('http://example.com/api/admin/rpc', {
+					method: 'OPTIONS',
+					headers: { origin: 'https://evil.example.com' },
+				}),
+				new Request('http://example.com/api/admin/rpc', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json', origin: 'https://evil.example.com' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'admin_passkey_status' }),
+				}),
+				new Request('http://example.com/api/admin/backup', {
+					method: 'OPTIONS',
+					headers: { origin: 'https://evil.example.com' },
+				}),
+				new Request('http://example.com/api/admin/templates', {
+					method: 'OPTIONS',
+					headers: { origin: 'https://evil.example.com' },
+				}),
+			]
+		) {
+			const res = await wildcardApp.handle(req);
+			assertEquals(res.headers.get('access-control-allow-origin'), null, `Admin route must not emit ACAO: ${req.url}`);
+			assertEquals(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+			await res.body?.cancel();
+		}
+
+		// Custom-domain auto-allow in allowlist mode must NOT allow querying other wikis or /healthz (no oracle)
+		const hzProbe = await allowlistApp.handle(
+			new Request('http://admin.example.com/healthz', { headers: { origin: 'https://notes.example.com' } }),
+		);
+		assertEquals(hzProbe.headers.get('access-control-allow-origin'), null);
+
+		const crossWikiProbe = await allowlistApp.handle(
+			new Request('http://work.example.com/bootstrap.json', { headers: { origin: 'https://notes.example.com' } }),
+		);
+		assertEquals(crossWikiProbe.headers.get('access-control-allow-origin'), null);
+
+		const sameDomainOk = await allowlistApp.handle(
+			new Request('http://notes.example.com/bootstrap.json', { headers: { origin: 'https://notes.example.com' } }),
+		);
+		assertEquals(sameDomainOk.headers.get('access-control-allow-origin'), 'https://notes.example.com');
+		assertEquals(sameDomainOk.headers.get('cross-origin-resource-policy'), 'cross-origin');
+
+		// HTTPS triggers HSTS + upgrade-insecure-requests on app.html, HTTP omits both
+		const httpsAppHtml = await sameOriginApp.handle(
+			new Request(`http://example.com/${half1}/app.html`, {
+				headers: { 'x-forwarded-proto': 'https' },
+			}),
+		);
+		assertEquals(httpsAppHtml.status, 200);
+		assertEquals(httpsAppHtml.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+		assert((httpsAppHtml.headers.get('content-security-policy') || '').includes('upgrade-insecure-requests'));
+		await httpsAppHtml.body?.cancel();
+
+		const httpAppHtml = await sameOriginApp.handle(
+			new Request(`http://localhost/${half1}/app.html`),
+		);
+		assertEquals(httpAppHtml.status, 200);
+		assertEquals(httpAppHtml.headers.get('strict-transport-security'), null);
+		assertEquals(
+			(httpAppHtml.headers.get('content-security-policy') || '').includes('upgrade-insecure-requests'),
+			false,
+		);
+		await httpAppHtml.body?.cancel();
+	} finally {
+		sameOriginApp.shutdown();
+		wildcardApp.shutdown();
+		allowlistApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('Phase 2 M2: unauth rate limits for wiki auth failures, halftoken misses, and SSE auth failures', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const rlApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	try {
+		const tok = 'wiki-m2-ratelimit-1234567890123456789012345';
+		db.createWiki(tok);
+		db.updateWikiAuthcode(tok, 'real-authcode');
+
+		// 1. Wiki auth failures (verify_auth / device_register): 30 allowed -> 31st returns 429 ERATELIMIT
+		for (let i = 0; i < 30; i++) {
+			const res = await rlApp.handle(
+				new Request('http://example.com/tid.dly', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'wrong' }),
+				}),
+			);
+			assertEquals(res.status, 401);
+		}
+		const blockedWikiAuth = await rlApp.handle(
+			new Request('http://example.com/tid.dly', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ tiddlypwa: 1, op: 'verify_auth', token: tok, authcode: 'wrong' }),
+			}),
+		);
+		assertEquals(blockedWikiAuth.status, 429);
+		assertEquals((await blockedWikiAuth.json()).error, 'ERATELIMIT');
+		assert(Number(blockedWikiAuth.headers.get('retry-after')) >= 1);
+
+		// 2. Halftoken misses: 60 allowed -> 61st returns 429 ERATELIMIT
+		for (let i = 0; i < 60; i++) {
+			const res = await rlApp.handle(
+				new Request(`http://example.com/nonexistent_halftoken_${String(i).padStart(4, '0')}/`),
+			);
+			assertEquals(res.status, 404);
+		}
+		const blockedHalf = await rlApp.handle(new Request('http://example.com/nonexistent_halftoken_9999/app.html'));
+		assertEquals(blockedHalf.status, 429);
+		assertEquals((await blockedHalf.json()).error, 'ERATELIMIT');
+		assert(Number(blockedHalf.headers.get('retry-after')) >= 1);
+
+		// 3. SSE auth failures: 30 allowed -> 31st returns 429 ERATELIMIT
+		for (let i = 0; i < 30; i++) {
+			const res = await rlApp.handle(
+				new Request('http://example.com/api/events', {
+					headers: { 'x-tiddlypwa-token': tok, 'x-tiddlypwa-authcode': 'wrong' },
+				}),
+			);
+			assertEquals(res.status, 401);
+		}
+		const blockedSse = await rlApp.handle(
+			new Request('http://example.com/api/events', {
+				headers: { 'x-tiddlypwa-token': tok, 'x-tiddlypwa-authcode': 'wrong' },
+			}),
+		);
+		assertEquals(blockedSse.status, 429);
+		assertEquals((await blockedSse.json()).error, 'ERATELIMIT');
+		assert(Number(blockedSse.headers.get('retry-after')) >= 1);
+	} finally {
+		rlApp.shutdown();
 		db.checkpointAndClose();
 	}
 });

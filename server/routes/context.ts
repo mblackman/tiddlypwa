@@ -3,7 +3,7 @@ import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Wiki, WikiTemplateRow } from '../data.d.ts';
 import type { ProxyMode, RequestProxyMeta } from '../proxy.ts';
-import { resolveClientIpFromHeaders } from '../proxy.ts';
+import { normalizeRateLimitIp, resolveClientIpFromHeaders } from '../proxy.ts';
 import type { PairingIpRateLimiter } from './pairing.ts';
 import {
 	computeBodySha256B64Url,
@@ -32,16 +32,213 @@ const PRF_TRANSPORT_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const MAX_AUTHCODE_LENGTH = 512;
 
 export class BodyTooLargeError extends Error {}
+export class BodyReadTimeoutError extends Error {}
+export class BodyConcurrencyLimitError extends Error {}
+
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAX_INFLIGHT_BODY_BYTES = 128 * 1024 * 1024;
+
+export class InflightBodyBudget {
+	#inFlightBytes = 0;
+	readonly maxBytes: number;
+
+	constructor(maxBytes = DEFAULT_MAX_INFLIGHT_BODY_BYTES) {
+		this.maxBytes = Math.max(1, Math.floor(maxBytes));
+	}
+
+	get inFlightBytes(): number {
+		return this.#inFlightBytes;
+	}
+
+	tryAcquire(bytes: number): boolean {
+		const n = Math.max(0, Math.floor(bytes));
+		if (n === 0) return true;
+		if (this.#inFlightBytes + n > this.maxBytes) return false;
+		this.#inFlightBytes += n;
+		return true;
+	}
+
+	release(bytes: number): void {
+		const n = Math.max(0, Math.floor(bytes));
+		this.#inFlightBytes = Math.max(0, this.#inFlightBytes - n);
+	}
+}
+
+export const defaultInflightBodyBudget = new InflightBodyBudget();
+
+export interface ReadBodyOptions {
+	timeoutMs?: number;
+	budget?: InflightBodyBudget;
+}
+
+export interface RateLimitCheckResult {
+	allowed: boolean;
+	remaining: number;
+	retryAfterSeconds: number;
+}
+
+/**
+ * Fixed-window per-IP rate limiter with IPv6 /64 normalization,
+ * prune-expired-first cleanup, and true LRU eviction.
+ */
+export class IpWindowRateLimiter {
+	#buckets = new Map<string, { count: number; resetAt: number }>();
+	readonly maxRequests: number;
+	readonly windowMs: number;
+	readonly maxKeys: number;
+
+	constructor(maxRequests: number, windowMs: number, maxKeys = 4096) {
+		this.maxRequests = Math.max(1, Math.floor(maxRequests));
+		this.windowMs = Math.max(1, Math.floor(windowMs));
+		this.maxKeys = Math.max(1, Math.floor(maxKeys));
+	}
+
+	#normalizeKey(rawIp: string): string {
+		const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+		return normalizeRateLimitIp(trimmed) || (trimmed === 'local' ? 'local' : 'invalid');
+	}
+
+	#ensureCapacity(nowMs: number): void {
+		if (this.#buckets.size < this.maxKeys) return;
+		for (const [k, bucket] of this.#buckets) {
+			if (bucket.resetAt <= nowMs) {
+				this.#buckets.delete(k);
+			}
+		}
+		while (this.#buckets.size >= this.maxKeys) {
+			const oldestKey = this.#buckets.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.#buckets.delete(oldestKey);
+		}
+	}
+
+	/**
+	 * Checks limit and consumes one request if allowed.
+	 */
+	check(rawIp: string, nowMs = Date.now()): RateLimitCheckResult {
+		const key = this.#normalizeKey(rawIp);
+		const existing = this.#buckets.get(key);
+		if (existing) {
+			// Refresh LRU order via delete + re-insert
+			this.#buckets.delete(key);
+			if (existing.resetAt <= nowMs) {
+				this.#buckets.set(key, { count: 1, resetAt: nowMs + this.windowMs });
+				return {
+					allowed: true,
+					remaining: Math.max(0, this.maxRequests - 1),
+					retryAfterSeconds: 0,
+				};
+			}
+			if (existing.count >= this.maxRequests) {
+				this.#buckets.set(key, existing);
+				const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000));
+				return { allowed: false, remaining: 0, retryAfterSeconds };
+			}
+			existing.count++;
+			this.#buckets.set(key, existing);
+			return {
+				allowed: true,
+				remaining: Math.max(0, this.maxRequests - existing.count),
+				retryAfterSeconds: 0,
+			};
+		}
+		this.#ensureCapacity(nowMs);
+		this.#buckets.set(key, { count: 1, resetAt: nowMs + this.windowMs });
+		return {
+			allowed: true,
+			remaining: Math.max(0, this.maxRequests - 1),
+			retryAfterSeconds: 0,
+		};
+	}
+
+	allow(rawIp: string, nowMs = Date.now()): boolean {
+		return this.check(rawIp, nowMs).allowed;
+	}
+
+	/**
+	 * Read-only check whether the IP is currently rate-limited (does not increment count).
+	 */
+	isLimited(rawIp: string, nowMs = Date.now()): { limited: boolean; remaining: number; retryAfterSeconds: number } {
+		const key = this.#normalizeKey(rawIp);
+		const existing = this.#buckets.get(key);
+		if (!existing) {
+			return { limited: false, remaining: this.maxRequests, retryAfterSeconds: 0 };
+		}
+		if (existing.resetAt <= nowMs) {
+			this.#buckets.delete(key);
+			return { limited: false, remaining: this.maxRequests, retryAfterSeconds: 0 };
+		}
+		if (existing.count >= this.maxRequests) {
+			const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000));
+			return { limited: true, remaining: 0, retryAfterSeconds };
+		}
+		return {
+			limited: false,
+			remaining: Math.max(0, this.maxRequests - existing.count),
+			retryAfterSeconds: 0,
+		};
+	}
+
+	/**
+	 * Records an event (such as an auth failure) against the IP window.
+	 */
+	record(rawIp: string, nowMs = Date.now()): RateLimitCheckResult {
+		const key = this.#normalizeKey(rawIp);
+		const existing = this.#buckets.get(key);
+		if (existing) {
+			this.#buckets.delete(key);
+			if (existing.resetAt <= nowMs) {
+				const bucket = { count: 1, resetAt: nowMs + this.windowMs };
+				this.#buckets.set(key, bucket);
+				return {
+					allowed: bucket.count < this.maxRequests,
+					remaining: Math.max(0, this.maxRequests - bucket.count),
+					retryAfterSeconds: bucket.count >= this.maxRequests ? Math.max(1, Math.ceil(this.windowMs / 1000)) : 0,
+				};
+			}
+			existing.count++;
+			this.#buckets.set(key, existing);
+			const limited = existing.count >= this.maxRequests;
+			return {
+				allowed: !limited,
+				remaining: Math.max(0, this.maxRequests - existing.count),
+				retryAfterSeconds: limited ? Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000)) : 0,
+			};
+		}
+		this.#ensureCapacity(nowMs);
+		const bucket = { count: 1, resetAt: nowMs + this.windowMs };
+		this.#buckets.set(key, bucket);
+		return {
+			allowed: bucket.count < this.maxRequests,
+			remaining: Math.max(0, this.maxRequests - bucket.count),
+			retryAfterSeconds: bucket.count >= this.maxRequests ? Math.max(1, Math.ceil(this.windowMs / 1000)) : 0,
+		};
+	}
+
+	reset(rawIp: string): void {
+		this.#buckets.delete(this.#normalizeKey(rawIp));
+	}
+
+	clear(): void {
+		this.#buckets.clear();
+	}
+
+	get size(): number {
+		return this.#buckets.size;
+	}
+}
 
 export interface DefaultAppFile {
 	etag: string;
 	rawsize: number;
 	ctype: string;
 	body: Uint8Array;
+	rawBody?: Uint8Array;
 }
 
 export interface ServerContext {
 	readonly db: Datastore;
+	readonly dbPath?: string;
 	readonly startedAt: number;
 	readonly adminpwsalt: Uint8Array;
 	readonly adminpwhash: Uint8Array;
@@ -60,7 +257,7 @@ export interface ServerContext {
 	readonly maxBodyBytes: number;
 	readonly corsOrigin: string;
 	readonly corsUsesOrigin: boolean;
-	readonly corsMode: 'wildcard' | 'allowlist';
+	readonly corsMode: 'same-origin' | 'wildcard' | 'allowlist';
 	readonly corsAllowedOrigins: readonly string[];
 	readonly requestMeta?: RequestProxyMeta;
 	readonly domainWiki?: Wiki | null;
@@ -174,10 +371,36 @@ export function processEtag(etag: Uint8Array, headers: Headers): [boolean, strin
 	return [supportsBrotli, '"' + encodeBase64Url(etag) + (supportsBrotli ? '-b' : '-x') + '"'];
 }
 
-export async function readRawAndJsonBounded(
+async function readChunkWithTimeout(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	remainingMs: number,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+	if (remainingMs <= 0) {
+		throw new BodyReadTimeoutError('Request body read timed out');
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const readPromise = reader.read();
+		// Prevent unhandled rejection if timeout settles first and cancel later errors the stream
+		readPromise.catch(() => {});
+		return await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+			timer = setTimeout(() => {
+				reject(new BodyReadTimeoutError('Request body read timed out'));
+			}, remainingMs);
+			readPromise.then(resolve, reject);
+		});
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
+}
+
+export async function readBytesBounded(
 	req: Request,
 	maxBytes: number,
-): Promise<{ data: unknown; bodyHash: string }> {
+	options?: ReadBodyOptions,
+): Promise<Uint8Array> {
 	const clHeader = req.headers.get('content-length');
 	if (clHeader !== null) {
 		const cl = Number(clHeader);
@@ -187,44 +410,85 @@ export async function readRawAndJsonBounded(
 		}
 	}
 	if (!req.body) {
-		throw new SyntaxError('Empty request body');
+		return new Uint8Array(0);
 	}
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS;
+	const budget = options?.budget ?? defaultInflightBodyBudget;
+	const deadline = Date.now() + timeoutMs;
 	const reader = req.body.getReader();
 	const chunks: Uint8Array[] = [];
 	let total = 0;
+	let acquired = 0;
+	let finished = false;
 	try {
 		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+			const remainingMs = deadline - Date.now();
+			const { done, value } = await readChunkWithTimeout(reader, remainingMs);
+			if (done) {
+				finished = true;
+				break;
+			}
 			if (value && value.byteLength > 0) {
-				total += value.byteLength;
-				if (total > maxBytes) {
-					await reader.cancel().catch(() => {});
+				if (total + value.byteLength > maxBytes) {
 					throw new BodyTooLargeError();
 				}
+				if (!budget.tryAcquire(value.byteLength)) {
+					throw new BodyConcurrencyLimitError('Concurrent request body buffer limit exceeded');
+				}
+				acquired += value.byteLength;
+				total += value.byteLength;
 				chunks.push(value);
 			}
 		}
+		const buf = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			buf.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return buf;
 	} finally {
+		if (!finished) {
+			await reader.cancel().catch(() => {});
+		}
 		try {
 			reader.releaseLock();
 		} catch (_e) {
 			// ignore
 		}
+		if (acquired > 0) {
+			budget.release(acquired);
+		}
 	}
-	const buf = new Uint8Array(total);
-	let offset = 0;
-	for (const chunk of chunks) {
-		buf.set(chunk, offset);
-		offset += chunk.byteLength;
+}
+
+export async function readRawAndJsonBounded(
+	req: Request,
+	maxBytes: number,
+	options?: ReadBodyOptions,
+): Promise<{ data: unknown; bodyHash: string }> {
+	if (!req.body) {
+		const clHeader = req.headers.get('content-length');
+		if (clHeader !== null) {
+			const cl = Number(clHeader);
+			if (Number.isFinite(cl) && cl > maxBytes) {
+				throw new BodyTooLargeError();
+			}
+		}
+		throw new SyntaxError('Empty request body');
 	}
+	const buf = await readBytesBounded(req, maxBytes, options);
 	const bodyHash = computeBodySha256B64Url(buf);
 	const data = JSON.parse(utfdec.decode(buf));
 	return { data, bodyHash };
 }
 
-export async function readJsonBounded(req: Request, maxBytes: number): Promise<unknown> {
-	const { data } = await readRawAndJsonBounded(req, maxBytes);
+export async function readJsonBounded(
+	req: Request,
+	maxBytes: number,
+	options?: ReadBodyOptions,
+): Promise<unknown> {
+	const { data } = await readRawAndJsonBounded(req, maxBytes, options);
 	return data;
 }
 
@@ -451,8 +715,6 @@ export async function requireWikiAndDeviceAuth(
 	}
 	| { ok: false; response: Response }
 > {
-	const found = lookupWiki(ctx, data, 'EAUTH');
-	if (!found.ok) return found;
 	const { authcode } = data;
 	if (!isValidAuthcode(authcode)) {
 		return {
@@ -460,6 +722,8 @@ export async function requireWikiAndDeviceAuth(
 			response: Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 }),
 		};
 	}
+	const found = lookupWiki(ctx, data, 'EAUTH');
+	if (!found.ok) return found;
 	if (found.wiki.authcode && !constantTimeEqual(authcode, found.wiki.authcode)) {
 		return {
 			ok: false,

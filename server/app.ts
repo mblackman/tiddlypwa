@@ -31,11 +31,14 @@ import {
 } from './proxy.ts';
 import { isExactHalftokenForWiki } from './sqlite.ts';
 import {
+	BodyConcurrencyLimitError,
+	BodyReadTimeoutError,
 	BodyTooLargeError,
 	constantTimeEqual,
 	type DefaultAppFile,
 	DEVICE_ID_RE,
 	DEVICE_LAST_SEEN_THROTTLE_MS,
+	IpWindowRateLimiter,
 	normalizeBasepath,
 	readRawAndJsonBounded,
 	requireWikiAndDeviceAuth,
@@ -100,7 +103,19 @@ import { handleListWatchers, handleRunWatcher, handleSyncWatchers } from './rout
 
 export { getGenericFallbackManifest };
 
+export const PREAUTH_MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_MAX_BODY_BYTES = 72 * 1024 * 1024;
+const SYNC_WATCHERS_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const SHARE_CREATE_MAX_BODY_BYTES = 8 * 1024 * 1024;
+const ADMIN_RPC_MAX_BODY_BYTES = 1 * 1024 * 1024;
+const ALLOWED_CORS_HEADERS =
+	'content-type, authorization, x-admin-token, x-client-id, x-tiddlypwa-token, x-tiddlypwa-halftoken, x-tiddlypwa-authcode, x-tiddlypwa-device-id, x-tiddlypwa-device-proof, x-tiddlypwa-vault-admin-proof';
+const WIKI_AUTH_FAILURE_LIMIT = 30;
+const WIKI_AUTH_FAILURE_WINDOW_MS = 60_000;
+const HALFTOKEN_MISS_LIMIT = 60;
+const HALFTOKEN_MISS_WINDOW_MS = 60_000;
+const SSE_AUTH_FAILURE_LIMIT = 30;
+const SSE_AUTH_FAILURE_WINDOW_MS = 60_000;
 const FORBIDDEN_SSE_QUERY_PARAMS = new Set(['token', 'authcode', 'halftoken', 'ticket', 'deviceid', 'devicesecret']);
 const HALFTOKEN_PAIRING_OPS = new Set(['pairing_request_create', 'pairing_claim', 'pairing_complete']);
 const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
@@ -120,21 +135,29 @@ const PAT_HOME = new URLPattern({ pathname: '/' });
 
 function parseCorsConfig(raw?: string): {
 	corsOrigin: string;
-	corsMode: 'wildcard' | 'allowlist';
+	corsMode: 'same-origin' | 'wildcard' | 'allowlist';
 	corsAllowedOrigins: string[];
 	corsAllowedOriginSet: Set<string>;
 } {
 	const trimmed = raw?.trim() || '';
 	if (!trimmed) {
 		return {
-			corsOrigin: '*',
-			corsMode: 'wildcard',
+			corsOrigin: 'same-origin',
+			corsMode: 'same-origin',
 			corsAllowedOrigins: [],
 			corsAllowedOriginSet: new Set(),
 		};
 	}
 	const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
-	if (parts.length === 0 || parts.includes('*')) {
+	if (parts.length === 0) {
+		return {
+			corsOrigin: 'same-origin',
+			corsMode: 'same-origin',
+			corsAllowedOrigins: [],
+			corsAllowedOriginSet: new Set(),
+		};
+	}
+	if (parts.includes('*')) {
 		return {
 			corsOrigin: '*',
 			corsMode: 'wildcard',
@@ -168,8 +191,8 @@ function parseCorsConfig(raw?: string): {
 	}
 	if (origins.length === 0) {
 		return {
-			corsOrigin: '*',
-			corsMode: 'wildcard',
+			corsOrigin: 'same-origin',
+			corsMode: 'same-origin',
 			corsAllowedOrigins: [],
 			corsAllowedOriginSet: new Set(),
 		};
@@ -223,6 +246,9 @@ const RPC_HANDLERS: Record<string, RpcHandler> = {
 
 export class TiddlyPWASyncApp implements ServerContext {
 	db: Datastore;
+	get dbPath(): string | undefined {
+		return (this.db as { dbPath?: string }).dbPath;
+	}
 	readonly startedAt = Date.now();
 	adminpwsalt: Uint8Array;
 	adminpwhash: Uint8Array;
@@ -243,7 +269,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 	adminHost: string | null;
 	maxBodyBytes: number;
 	corsOrigin: string;
-	corsMode: 'wildcard' | 'allowlist';
+	corsMode: 'same-origin' | 'wildcard' | 'allowlist';
 	corsAllowedOrigins: readonly string[];
 	get corsUsesOrigin(): boolean {
 		return this.corsMode === 'allowlist';
@@ -270,6 +296,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 	#pairingTickets = new PairingTicketStore();
 	#jtiReplayCache = new JtiReplayCache();
 	#pairingRateLimiter = new PairingIpRateLimiter();
+	#wikiAuthFailureLimiter = new IpWindowRateLimiter(WIKI_AUTH_FAILURE_LIMIT, WIKI_AUTH_FAILURE_WINDOW_MS);
+	#halftokenMissLimiter = new IpWindowRateLimiter(HALFTOKEN_MISS_LIMIT, HALFTOKEN_MISS_WINDOW_MS);
+	#sseAuthFailureLimiter = new IpWindowRateLimiter(SSE_AUTH_FAILURE_LIMIT, SSE_AUTH_FAILURE_WINDOW_MS);
 	#shutdownCtrl = new AbortController();
 	#corsAllowedOriginSet: Set<string>;
 
@@ -293,8 +322,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 			maxBodyBytes?: number;
 			corsOrigin?: string;
 			maxSsePerWiki?: number;
+			maxSsePerDevice?: number;
 			maxSseTotal?: number;
 			sseHeartbeatMs?: number;
+			sseMaxLifetimeMs?: number;
 			adminSessionIdleTtlMs?: number;
 			adminSessionMaxLifetimeMs?: number;
 		},
@@ -342,8 +373,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 		);
 		this.sseBroker = new SseBroker({
 			maxPerWiki: options?.maxSsePerWiki,
+			maxPerDevice: options?.maxSsePerDevice,
 			maxTotal: options?.maxSseTotal,
 			heartbeatMs: options?.sseHeartbeatMs,
+			maxLifetimeMs: options?.sseMaxLifetimeMs,
 		});
 		this.shareRoutes = createShareRouteHandlers({
 			db: this.db as unknown as ShareDatastore,
@@ -363,7 +396,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		this.sseBroker.closeAll();
 	}
 
-	#isOriginAllowed(reqOrigin: string): boolean {
+	#isOriginAllowed(reqOrigin: string, domainWiki?: Wiki | null): boolean {
 		let parsed: URL;
 		try {
 			parsed = new URL(reqOrigin);
@@ -384,23 +417,34 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (this.#corsAllowedOriginSet.has(parsed.origin)) {
 			return true;
 		}
-		// Auto-allow origins matching any registered wiki custom_domain (https:, or http: for localhost/*.localhost)
+		// Auto-allow origin matching ONLY the current request's custom_domain (exact host including port)
+		if (!domainWiki?.custom_domain) {
+			return false;
+		}
 		const hostname = parsed.hostname.toLowerCase();
 		const host = parsed.host.toLowerCase();
 		const isLocalhost = hostname === 'localhost' || hostname.endsWith('.localhost');
 		if (parsed.protocol !== 'https:' && !isLocalhost) {
 			return false;
 		}
-		try {
-			if (this.db.getWikiByDomain(host)) return true;
-			if (host !== hostname && this.db.getWikiByDomain(hostname)) return true;
-		} catch (_e) {
-			// Guard against closed or busy DB inside CORS header resolution
-		}
-		return false;
+		return host === domainWiki.custom_domain.toLowerCase();
 	}
 
-	#corsHeadersForOrigin(reqOrigin: string | null, extra?: Record<string, string>): Record<string, string> {
+	#corsHeadersForOrigin(
+		reqOrigin: string | null,
+		domainWiki: Wiki | null | undefined,
+		extra?: Record<string, string>,
+		allowCors = true,
+	): Record<string, string> {
+		if (!allowCors) {
+			return { ...(extra ?? {}) };
+		}
+		if (this.corsMode === 'same-origin') {
+			return {
+				'access-control-expose-headers': 'x-server-time',
+				...extra,
+			};
+		}
 		if (this.corsMode === 'wildcard') {
 			return {
 				'access-control-allow-origin': '*',
@@ -409,7 +453,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			};
 		}
 		if (reqOrigin) {
-			if (this.#isOriginAllowed(reqOrigin)) {
+			if (this.#isOriginAllowed(reqOrigin, domainWiki)) {
 				return {
 					'access-control-allow-origin': reqOrigin,
 					'access-control-expose-headers': 'x-server-time',
@@ -438,12 +482,23 @@ export class TiddlyPWASyncApp implements ServerContext {
 		};
 	}
 
-	#preflightRespForOrigin(reqOrigin: string | null, methods: string): Response {
+	#preflightRespForOrigin(
+		reqOrigin: string | null,
+		domainWiki: Wiki | null | undefined,
+		methods: string,
+		allowCors = true,
+	): Response {
+		if (!allowCors) {
+			return new Response(null, {
+				headers: this.#corsHeadersForOrigin(reqOrigin, domainWiki, undefined, false),
+				status: 204,
+			});
+		}
 		return new Response(null, {
 			headers: {
-				...this.#corsHeadersForOrigin(reqOrigin),
+				...this.#corsHeadersForOrigin(reqOrigin, domainWiki, undefined, true),
 				'access-control-allow-methods': methods,
-				'access-control-allow-headers': '*',
+				'access-control-allow-headers': ALLOWED_CORS_HEADERS,
 				'access-control-max-age': '86400',
 			},
 			status: 204,
@@ -451,11 +506,11 @@ export class TiddlyPWASyncApp implements ServerContext {
 	}
 
 	corsHeaders(extra?: Record<string, string>): Record<string, string> {
-		return this.#corsHeadersForOrigin(null, extra);
+		return this.#corsHeadersForOrigin(null, null, extra, true);
 	}
 
 	preflightResp(methods: string): Response {
-		return this.#preflightRespForOrigin(null, methods);
+		return this.#preflightRespForOrigin(null, null, methods, true);
 	}
 
 	#createRequestContext(
@@ -463,8 +518,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 		effectiveBasepath: string,
 		requestMeta?: RequestProxyMeta,
 		domainWiki?: Wiki | null,
+		allowCors = true,
 	): ServerContext {
-		return this.#bindRequestContext(this, reqOrigin, effectiveBasepath, requestMeta, domainWiki);
+		return this.#bindRequestContext(this, reqOrigin, effectiveBasepath, requestMeta, domainWiki, allowCors);
 	}
 
 	#bindRequestContext(
@@ -473,12 +529,17 @@ export class TiddlyPWASyncApp implements ServerContext {
 		effectiveBasepath: string,
 		requestMeta?: RequestProxyMeta,
 		domainWiki?: Wiki | null,
+		allowCors = true,
 	): ServerContext {
-		const corsHeaders = (extra?: Record<string, string>) => app.#corsHeadersForOrigin(reqOrigin, extra);
-		const preflightResp = (methods: string) => app.#preflightRespForOrigin(reqOrigin, methods);
+		const corsHeaders = (extra?: Record<string, string>) =>
+			app.#corsHeadersForOrigin(reqOrigin, domainWiki, extra, allowCors);
+		const preflightResp = (methods: string) => app.#preflightRespForOrigin(reqOrigin, domainWiki, methods, allowCors);
 		return {
 			get db() {
 				return app.db;
+			},
+			get dbPath() {
+				return app.dbPath;
 			},
 			get startedAt() {
 				return app.startedAt;
@@ -845,9 +906,115 @@ export class TiddlyPWASyncApp implements ServerContext {
 		return null;
 	}
 
-	async #handleEvents(ctx: ServerContext, req: Request): Promise<Response> {
+	#applySecurityHeaders(
+		resp: Response,
+		meta: RequestProxyMeta | undefined,
+		effectivePathname: string,
+		isAdminEndpoint: boolean,
+	): Response {
+		let headers: Headers;
+		let cloned = false;
+		try {
+			resp.headers.set('x-content-type-options', 'nosniff');
+			headers = resp.headers;
+		} catch (_e) {
+			headers = new Headers(resp.headers);
+			headers.set('x-content-type-options', 'nosniff');
+			cloned = true;
+		}
+
+		if (isAdminEndpoint) {
+			headers.delete('access-control-allow-origin');
+		}
+
+		headers.set('referrer-policy', 'no-referrer');
+		headers.set(
+			'cross-origin-resource-policy',
+			headers.has('access-control-allow-origin') ? 'cross-origin' : 'same-origin',
+		);
+
+		if (meta?.proto === 'https') {
+			headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains');
+		}
+
+		const isNoStoreDefaultPath = effectivePathname === '/tid.dly' ||
+			effectivePathname.endsWith('/tid.dly') ||
+			effectivePathname.startsWith('/api/admin/') ||
+			effectivePathname.startsWith('/api/shares/') ||
+			effectivePathname === '/bootstrap.json' ||
+			effectivePathname.endsWith('/bootstrap.json');
+
+		if (!headers.has('cache-control') && (isNoStoreDefaultPath || resp.status >= 400)) {
+			headers.set('cache-control', 'no-store');
+		}
+
+		if (!cloned) return resp;
+		return new Response(resp.body, {
+			status: resp.status,
+			statusText: resp.statusText,
+			headers,
+		});
+	}
+
+	#resolveApiMaxBodyBytes(ctx: ServerContext, req: Request, urlHalftoken: string): number {
+		const preauthCap = Math.min(this.maxBodyBytes, PREAUTH_MAX_BODY_BYTES);
+		const proofHeader = req.headers.get('x-tiddlypwa-device-proof')?.trim();
+		if (!proofHeader) return preauthCap;
+		const parsed = parseDeviceProofHeader(proofHeader);
+		if (!parsed || !DEVICE_ID_RE.test(parsed.claims.dev)) return preauthCap;
+
+		let opCap: number;
+		if (parsed.claims.op === 'sync_push') {
+			opCap = this.maxBodyBytes;
+		} else if (parsed.claims.op === 'share_create') {
+			opCap = Math.min(this.maxBodyBytes, SHARE_CREATE_MAX_BODY_BYTES);
+		} else if (parsed.claims.op === 'sync_watchers') {
+			opCap = Math.min(this.maxBodyBytes, SYNC_WATCHERS_MAX_BODY_BYTES);
+		} else {
+			return preauthCap;
+		}
+
+		const dev = parsed.claims.dev;
+		let hasActiveDevice = false;
+		if (ctx.domainWiki) {
+			const device = this.db.getWikiDevice(ctx.domainWiki.token, dev);
+			hasActiveDevice = Boolean(device && (device.revoked_at === null || device.revoked_at === undefined));
+		} else if (urlHalftoken) {
+			if (HALFTOKEN_RE.test(urlHalftoken)) {
+				const wiki = typeof this.db.getWikiByHalftoken === 'function'
+					? this.db.getWikiByHalftoken(urlHalftoken)
+					: this.db.getWikiByPrefix(urlHalftoken);
+				if (wiki && isExactHalftokenForWiki(urlHalftoken, wiki.token)) {
+					const device = this.db.getWikiDevice(wiki.token, dev);
+					hasActiveDevice = Boolean(device && (device.revoked_at === null || device.revoked_at === undefined));
+				}
+			}
+		} else {
+			hasActiveDevice = this.db.hasActiveWikiDevice?.(dev) ?? false;
+		}
+
+		return hasActiveDevice ? opCap : preauthCap;
+	}
+
+	async #handleEvents(ctx: ServerContext, req: Request, info?: Deno.ServeHandlerInfo): Promise<Response> {
 		if (req.method === 'OPTIONS') return ctx.preflightResp('GET, OPTIONS');
 		if (req.method !== 'GET') return this.#methodNotAllowed(ctx, 'GET, OPTIONS');
+
+		const clientIp = ctx.requestMeta?.clientIp ?? 'local';
+		const rateCheck = this.#sseAuthFailureLimiter.isLimited(clientIp);
+		if (rateCheck.limited) {
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: ctx.corsHeaders({ 'retry-after': String(rateCheck.retryAfterSeconds) }), status: 429 },
+			);
+		}
+
+		const recordAuthFailure = (resp: Response): Response => {
+			if (resp.status === 401 || resp.status === 403) {
+				this.#sseAuthFailureLimiter.record(clientIp);
+			}
+			return resp;
+		};
 
 		const url = new URL(req.url);
 		for (const key of url.searchParams.keys()) {
@@ -862,29 +1029,31 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (token) {
 			const found = this.db.getWiki(token);
 			if (!found || (found.authcode && (!authcode || !constantTimeEqual(authcode, found.authcode)))) {
-				return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+				return recordAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 			}
 			wiki = found;
 		} else if (halftoken) {
 			if (halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken) || !authcode) {
-				return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+				return recordAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 			}
 			const found = this.db.getWikiByPrefix(halftoken);
 			if (!found || !found.authcode || !constantTimeEqual(authcode, found.authcode)) {
-				return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+				return recordAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 			}
 			wiki = found;
 		} else {
-			return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+			return recordAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 		}
 
 		// Tenant isolation on custom notebook domains
 		if (ctx.domainWiki && !constantTimeEqual(wiki.token, ctx.domainWiki.token)) {
-			return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+			return recordAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 		}
 
 		if (wiki.reauth_required === 1) {
-			return Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: ctx.corsHeaders(), status: 403 });
+			return recordAuthFailure(
+				Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: ctx.corsHeaders(), status: 403 }),
+			);
 		}
 
 		attachRequestProofMeta(req.headers, {
@@ -894,7 +1063,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			bodyHash: '',
 		});
 		const devCheck = await ctx.checkDeviceAuth(wiki, undefined, req.headers);
-		if (!devCheck.ok) return devCheck.response;
+		if (!devCheck.ok) return recordAuthFailure(devCheck.response);
 
 		const abortSignal = this.#shutdownCtrl.signal;
 		if (abortSignal.aborted) {
@@ -904,6 +1073,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		const clientId = req.headers.get('x-client-id')?.trim().slice(0, 128) || undefined;
 		const sub = this.sseBroker.subscribe(wiki.token, {
 			signal: abortSignal,
+			completed: info?.completed,
 			clientId,
 			deviceId: devCheck.deviceId,
 		});
@@ -933,11 +1103,17 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (req.method !== 'POST') return this.#methodNotAllowed(ctx, 'POST, OPTIONS');
 		let rawData: unknown;
 		try {
-			const parsed = await readRawAndJsonBounded(req, this.maxBodyBytes);
+			const parsed = await readRawAndJsonBounded(req, Math.min(this.maxBodyBytes, ADMIN_RPC_MAX_BODY_BYTES));
 			rawData = parsed.data;
 		} catch (e) {
 			if (e instanceof BodyTooLargeError) {
 				return Response.json({ error: 'ETOOLARGE' }, { headers: ctx.corsHeaders(), status: 413 });
+			}
+			if (e instanceof BodyReadTimeoutError) {
+				return Response.json({ error: 'ETIMEOUT' }, { headers: ctx.corsHeaders(), status: 408 });
+			}
+			if (e instanceof BodyConcurrencyLimitError) {
+				return Response.json({ error: 'EBUSY' }, { headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 503 });
 			}
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
@@ -962,15 +1138,22 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (req.method !== 'POST') {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
+		const maxBodyBytes = this.#resolveApiMaxBodyBytes(ctx, req, urlHalftoken);
 		let rawData: unknown;
 		let bodyHash = '';
 		try {
-			const parsed = await readRawAndJsonBounded(req, this.maxBodyBytes);
+			const parsed = await readRawAndJsonBounded(req, maxBodyBytes);
 			rawData = parsed.data;
 			bodyHash = parsed.bodyHash;
 		} catch (e) {
 			if (e instanceof BodyTooLargeError) {
 				return Response.json({ error: 'ETOOLARGE' }, { headers: ctx.corsHeaders(), status: 413 });
+			}
+			if (e instanceof BodyReadTimeoutError) {
+				return Response.json({ error: 'ETIMEOUT' }, { headers: ctx.corsHeaders(), status: 408 });
+			}
+			if (e instanceof BodyConcurrencyLimitError) {
+				return Response.json({ error: 'EBUSY' }, { headers: ctx.corsHeaders({ 'retry-after': '1' }), status: 503 });
 			}
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
@@ -996,6 +1179,24 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
 
+		const isWikiAuthOp = data.op === 'verify_auth' || data.op === 'device_register';
+		const clientIp = ctx.requestMeta?.clientIp ?? 'local';
+		if (isWikiAuthOp) {
+			const rateCheck = this.#wikiAuthFailureLimiter.isLimited(clientIp);
+			if (rateCheck.limited) {
+				return Response.json(
+					{ error: 'ERATELIMIT' },
+					{ headers: ctx.corsHeaders({ 'retry-after': String(rateCheck.retryAfterSeconds) }), status: 429 },
+				);
+			}
+		}
+		const trackWikiAuthFailure = (resp: Response): Response => {
+			if (isWikiAuthOp && (resp.status === 401 || resp.status === 403)) {
+				this.#wikiAuthFailureLimiter.record(clientIp);
+			}
+			return resp;
+		};
+
 		// Validate /:halftoken/tid.dly path segment matches payload halftoken / wiki token
 		if (urlHalftoken) {
 			if (HALFTOKEN_PAIRING_OPS.has(data.op)) {
@@ -1009,7 +1210,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 				}
 				if (!HALFTOKEN_RE.test(urlHalftoken) || !isExactHalftokenForWiki(urlHalftoken, tok)) {
-					return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+					return trackWikiAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 				}
 			}
 		}
@@ -1038,7 +1239,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 				}
 				if (!constantTimeEqual(tok, ctx.domainWiki.token)) {
-					return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+					return trackWikiAuthFailure(Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 }));
 				}
 			}
 		}
@@ -1051,7 +1252,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			}) ??
 				Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
-		return await handler!(ctx, data, req.headers, info);
+		return trackWikiAuthFailure(await handler!(ctx, data, req.headers, info));
 	}
 
 	async handle(
@@ -1064,6 +1265,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 			? { remoteAddr: { hostname: info.remoteAddr.hostname } }
 			: undefined;
 		let reqCtx: ServerContext = this.#createRequestContext(reqOrigin, this.basepath);
+		let resolvedMeta: RequestProxyMeta | undefined;
+		let effectivePathname = new URL(req.url).pathname;
+		let isAdminEndpoint = false;
+		let resp: Response;
 		try {
 			const meta = resolveRequestMeta(
 				req,
@@ -1077,6 +1282,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 				},
 				shareInfo,
 			);
+			resolvedMeta = meta;
 			const isAdminListener = override?.adminListener === true;
 			const effectiveDisableAdmin = isAdminListener ? false : this.disableAdmin;
 			const isAdminHost = this.adminHost ? hostMatchesConfigured(meta, this.adminHost) : false;
@@ -1121,162 +1327,210 @@ export class TiddlyPWASyncApp implements ServerContext {
 					effectiveBasepath = this.basepath;
 				} else {
 					reqCtx = this.#createRequestContext(reqOrigin, this.basepath, meta, null);
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+					resp = Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+					return this.#applySecurityHeaders(resp, meta, effectivePathname, false);
 				}
 			} else if (this.trustProxy && meta.prefix) {
 				// Proxy already stripped X-Forwarded-Prefix; only use it for emitted URLs and device-proof htu.
 				effectiveBasepath = meta.prefix;
 			}
 
-			reqCtx = this.#createRequestContext(reqOrigin, effectiveBasepath, meta, domainWiki);
+			effectivePathname = new URL(effectiveReq.url).pathname;
+			const isAdminRoute = !domainWiki && (
+				PAT_ADMIN_RPC.test(effectiveReq.url) ||
+				PAT_ADMIN_BACKUP.test(effectiveReq.url) ||
+				PAT_ADMIN_TEMPLATES.test(effectiveReq.url) ||
+				PAT_ADMIN_ASSET.test(effectiveReq.url) ||
+				PAT_HOME.test(effectiveReq.url)
+			);
+			isAdminEndpoint = isAdminRoute;
+			reqCtx = this.#createRequestContext(reqOrigin, effectiveBasepath, meta, domainWiki, !isAdminRoute);
 
-			// /healthz is always reachable on every host (exempt from ADMIN_HOST, STRICT_HOST_ROUTING, and custom-domain restrictions)
-			if (PAT_HEALTHZ.test(effectiveReq.url)) {
-				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
-					return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
-				}
-				return handleHealthz(reqCtx, effectiveReq);
-			}
-
-			// Strict host routing: reject unmapped hostnames unless serving a registered custom domain or allowed admin host
-			if (this.strictHostRouting && !domainWiki && !isAdminAllowed) {
-				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-			}
-
-			const shareResp = this.shareRoutes.handleHttp(effectiveReq, shareInfo, {
-				basePath: effectiveBasepath,
-				expectedWikiToken: domainWiki?.token,
-				clientIp: meta.clientIp,
-			});
-			if (shareResp) return shareResp;
-
-			if (PAT_EVENTS.test(effectiveReq.url)) {
-				return await this.#handleEvents(reqCtx, effectiveReq);
-			}
-
-			if (domainWiki) {
-				if (PAT_API_ROOT.test(effectiveReq.url)) {
-					return await this.#handleApiEndpoint(reqCtx, effectiveReq, '', info);
-				}
-				if (PAT_HOME.test(effectiveReq.url)) {
-					if (
-						effectiveReq.method !== 'GET' &&
-						effectiveReq.method !== 'HEAD' &&
-						effectiveReq.method !== 'OPTIONS'
-					) {
-						return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
-					}
-					return handleAppScopeRedirectForWiki(reqCtx, effectiveReq, domainWiki, {
-						useEffectiveBasepath: true,
-					});
-				}
-				const domainFileMatch = PAT_DOMAIN_FILE.exec(effectiveReq.url);
-				const filename = domainFileMatch?.pathname.groups.filename || '';
-				if (domainFileMatch && ALLOWED_APP_FILES.has(filename)) {
-					if (
-						effectiveReq.method !== 'GET' &&
-						effectiveReq.method !== 'HEAD' &&
-						effectiveReq.method !== 'OPTIONS'
-					) {
-						return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
-					}
-					return await handleAppFileForWiki(reqCtx, effectiveReq, domainWiki, filename);
-				}
-				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-			}
-
-			if (PAT_ADMIN_RPC.test(effectiveReq.url)) {
-				if (!isAdminAllowed) {
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-				}
-				return await this.#handleAdminRpcEndpoint(reqCtx, effectiveReq, info);
-			}
-
-			if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
-				if (!isAdminAllowed) {
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-				}
-				return await handleAdminBackup(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
-			}
-
-			if (PAT_ADMIN_TEMPLATES.test(effectiveReq.url)) {
-				if (!isAdminAllowed) {
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-				}
-				return await handleAdminTemplateUpload(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
-			}
-
-			const adminAssetMatch = PAT_ADMIN_ASSET.exec(effectiveReq.url);
-			if (adminAssetMatch) {
-				if (!isAdminAllowed) {
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-				}
-				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
-					return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
-				}
-				return await handleAdminAsset(reqCtx, effectiveReq, adminAssetMatch.pathname.groups.asset || '');
-			}
-
-			const scopeMatch = PAT_APP_SCOPE.exec(effectiveReq.url);
-			if (scopeMatch) {
-				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD' && effectiveReq.method !== 'OPTIONS') {
-					return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
-				}
-				return handleAppScopeRedirect(
-					reqCtx,
-					effectiveReq,
-					scopeMatch.pathname.groups.halftoken || '',
-				);
-			}
-
-			const appMatch = PAT_APP_FILE.exec(effectiveReq.url);
-			if (appMatch && appMatch.pathname.groups.filename !== 'tid.dly') {
-				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD' && effectiveReq.method !== 'OPTIONS') {
-					return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
-				}
-				return await handleAppFile(
-					reqCtx,
-					effectiveReq,
-					appMatch.pathname.groups.halftoken || '',
-					appMatch.pathname.groups.filename || '',
-				);
-			}
-
-			const apiMatch = PAT_API.exec(effectiveReq.url);
-			if (apiMatch) {
-				return await this.#handleApiEndpoint(
-					reqCtx,
-					effectiveReq,
-					apiMatch.pathname.groups.halftoken || '',
-					info,
-				);
-			}
-
-			if (PAT_HOME.test(effectiveReq.url)) {
-				if (!isAdminAllowed) {
-					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
-				}
-				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
-					return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
-				}
-				return handleHomePage(reqCtx, effectiveReq);
-			}
-
-			return Response.json({}, { headers: reqCtx.corsHeaders(), status: 404 });
+			resp = await this.#dispatchRequest(reqCtx, effectiveReq, meta, domainWiki, isAdminAllowed, info, shareInfo);
 		} catch (err) {
 			const msg = String((err as Error)?.message || err);
 			if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg)) {
 				console.warn('Transient database lock handling request:', msg);
-				return Response.json(
+				resp = Response.json(
 					{ error: 'EBUSY' },
 					{ headers: reqCtx.corsHeaders({ 'retry-after': '1' }), status: 503 },
 				);
+			} else {
+				console.error('Unhandled request error:', err);
+				resp = Response.json(
+					{ error: 'EINTERNAL' },
+					{ headers: reqCtx.corsHeaders(), status: 500 },
+				);
 			}
-			console.error('Unhandled request error:', err);
-			return Response.json(
-				{ error: 'EINTERNAL' },
-				{ headers: reqCtx.corsHeaders(), status: 500 },
+		}
+		return this.#applySecurityHeaders(resp, resolvedMeta, effectivePathname, isAdminEndpoint);
+	}
+
+	async #dispatchRequest(
+		reqCtx: ServerContext,
+		effectiveReq: Request,
+		meta: RequestProxyMeta,
+		domainWiki: Wiki | null,
+		isAdminAllowed: boolean,
+		info?: Deno.ServeHandlerInfo,
+		shareInfo?: { remoteAddr?: { hostname?: string } },
+	): Promise<Response> {
+		const effectiveBasepath = reqCtx.effectiveBasepath;
+
+		// /healthz is always reachable on every host (exempt from ADMIN_HOST, STRICT_HOST_ROUTING, and custom-domain restrictions)
+		if (PAT_HEALTHZ.test(effectiveReq.url)) {
+			if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
+				return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
+			}
+			return handleHealthz(reqCtx, effectiveReq);
+		}
+
+		// Strict host routing: reject unmapped hostnames unless serving a registered custom domain or allowed admin host
+		if (this.strictHostRouting && !domainWiki && !isAdminAllowed) {
+			return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+		}
+
+		const shareResp = this.shareRoutes.handleHttp(effectiveReq, shareInfo, {
+			basePath: effectiveBasepath,
+			expectedWikiToken: domainWiki?.token,
+			clientIp: meta.clientIp,
+		});
+		if (shareResp) return shareResp;
+
+		if (PAT_EVENTS.test(effectiveReq.url)) {
+			return await this.#handleEvents(reqCtx, effectiveReq, info);
+		}
+
+		if (domainWiki) {
+			if (PAT_API_ROOT.test(effectiveReq.url)) {
+				return await this.#handleApiEndpoint(reqCtx, effectiveReq, '', info);
+			}
+			if (PAT_HOME.test(effectiveReq.url)) {
+				if (
+					effectiveReq.method !== 'GET' &&
+					effectiveReq.method !== 'HEAD' &&
+					effectiveReq.method !== 'OPTIONS'
+				) {
+					return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
+				}
+				return handleAppScopeRedirectForWiki(reqCtx, effectiveReq, domainWiki, {
+					useEffectiveBasepath: true,
+				});
+			}
+			const domainFileMatch = PAT_DOMAIN_FILE.exec(effectiveReq.url);
+			const filename = domainFileMatch?.pathname.groups.filename || '';
+			if (domainFileMatch && ALLOWED_APP_FILES.has(filename)) {
+				if (
+					effectiveReq.method !== 'GET' &&
+					effectiveReq.method !== 'HEAD' &&
+					effectiveReq.method !== 'OPTIONS'
+				) {
+					return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
+				}
+				return await handleAppFileForWiki(reqCtx, effectiveReq, domainWiki, filename);
+			}
+			return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+		}
+
+		if (PAT_ADMIN_RPC.test(effectiveReq.url)) {
+			if (!isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+			return await this.#handleAdminRpcEndpoint(reqCtx, effectiveReq, info);
+		}
+
+		if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
+			if (!isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+			return await handleAdminBackup(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+		}
+
+		if (PAT_ADMIN_TEMPLATES.test(effectiveReq.url)) {
+			if (!isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+			return await handleAdminTemplateUpload(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+		}
+
+		const adminAssetMatch = PAT_ADMIN_ASSET.exec(effectiveReq.url);
+		if (adminAssetMatch) {
+			if (!isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+			if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
+				return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
+			}
+			return await handleAdminAsset(reqCtx, effectiveReq, adminAssetMatch.pathname.groups.asset || '');
+		}
+
+		const scopeMatch = PAT_APP_SCOPE.exec(effectiveReq.url);
+		if (scopeMatch) {
+			if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD' && effectiveReq.method !== 'OPTIONS') {
+				return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
+			}
+			const rateCheck = this.#halftokenMissLimiter.isLimited(meta.clientIp);
+			if (rateCheck.limited) {
+				return Response.json(
+					{ error: 'ERATELIMIT' },
+					{ headers: reqCtx.corsHeaders({ 'retry-after': String(rateCheck.retryAfterSeconds) }), status: 429 },
+				);
+			}
+			const scopeResp = handleAppScopeRedirect(
+				reqCtx,
+				effectiveReq,
+				scopeMatch.pathname.groups.halftoken || '',
+			);
+			if (scopeResp.status === 404) {
+				this.#halftokenMissLimiter.record(meta.clientIp);
+			}
+			return scopeResp;
+		}
+
+		const appMatch = PAT_APP_FILE.exec(effectiveReq.url);
+		if (appMatch && appMatch.pathname.groups.filename !== 'tid.dly') {
+			if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD' && effectiveReq.method !== 'OPTIONS') {
+				return this.#methodNotAllowed(reqCtx, 'GET, HEAD, OPTIONS');
+			}
+			const rateCheck = this.#halftokenMissLimiter.isLimited(meta.clientIp);
+			if (rateCheck.limited) {
+				return Response.json(
+					{ error: 'ERATELIMIT' },
+					{ headers: reqCtx.corsHeaders({ 'retry-after': String(rateCheck.retryAfterSeconds) }), status: 429 },
+				);
+			}
+			const appResp = await handleAppFile(
+				reqCtx,
+				effectiveReq,
+				appMatch.pathname.groups.halftoken || '',
+				appMatch.pathname.groups.filename || '',
+			);
+			if (appResp.status === 404) {
+				this.#halftokenMissLimiter.record(meta.clientIp);
+			}
+			return appResp;
+		}
+
+		const apiMatch = PAT_API.exec(effectiveReq.url);
+		if (apiMatch) {
+			return await this.#handleApiEndpoint(
+				reqCtx,
+				effectiveReq,
+				apiMatch.pathname.groups.halftoken || '',
+				info,
 			);
 		}
+
+		if (PAT_HOME.test(effectiveReq.url)) {
+			if (!isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+			if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
+				return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
+			}
+			return handleHomePage(reqCtx, effectiveReq);
+		}
+
+		return Response.json({}, { headers: reqCtx.corsHeaders(), status: 404 });
 	}
 }

@@ -199,6 +199,8 @@ export class ServerView {
 					'CORS Policy',
 					status.corsMode === 'allowlist'
 						? `Allowlist (${status.corsOrigins?.length ?? 0} + custom domains)`
+						: status.corsMode === 'same-origin'
+						? 'Same-origin'
 						: status.corsOrigin,
 				],
 				[

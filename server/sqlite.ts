@@ -139,8 +139,8 @@ function statFileSize(path: string): number | null {
 }
 
 export class SQLiteDatastore implements Datastore {
+	readonly dbPath: string;
 	#db: DatabaseSync;
-	#dbPath: string;
 	#isFileBacked: boolean;
 	#changes = 0;
 	#txnDepth = 0;
@@ -167,7 +167,7 @@ export class SQLiteDatastore implements Datastore {
 	#updateRetainWithMtimeStmt: StatementSync;
 
 	constructor(path = ':memory:') {
-		this.#dbPath = path;
+		this.dbPath = path;
 		this.#isFileBacked = path !== ':memory:';
 		this.#db = new DatabaseSync(path);
 		if (this.#isFileBacked) {
@@ -877,6 +877,12 @@ export class SQLiteDatastore implements Datastore {
 			this.#stmtCache.clear();
 			this.#arrayStmtCache.clear();
 		}
+
+		// Ensure hot-path indexes exist without bumping schema user_version.
+		this.execute(sql`
+			CREATE INDEX IF NOT EXISTS idx_pairing_sessions_expires
+				ON pairing_sessions (expires_at);
+		`);
 	}
 
 	getServerConfig(key: string): string | undefined {
@@ -1970,6 +1976,19 @@ export class SQLiteDatastore implements Datastore {
 		return rows[0];
 	}
 
+	hasActiveWikiDevice(deviceId: string): boolean {
+		const rows = this.queryEntries<{ ok: number }>(
+			sql`
+				SELECT 1 AS ok
+				FROM wiki_devices
+				WHERE device_id = :deviceId AND revoked_at IS NULL
+				LIMIT 1
+			`,
+			{ deviceId },
+		);
+		return rows.length > 0;
+	}
+
 	listWikiDevices(token: string): Array<WikiDeviceRow> {
 		return this.queryEntries<WikiDeviceRow>(
 			sql`
@@ -2482,12 +2501,12 @@ export class SQLiteDatastore implements Datastore {
 		const pageSize = Number(this.query<[number]>('PRAGMA page_size')[0]?.[0] ?? 0);
 		const freelistCount = Number(this.query<[number]>('PRAGMA freelist_count')[0]?.[0] ?? 0);
 		const tombstoneHorizon = this.getTombstoneHorizon();
-		const normalized = this.#dbPath.replaceAll('\\', '/');
+		const normalized = this.dbPath.replaceAll('\\', '/');
 		const dbName = this.#isFileBacked
 			? (normalized.slice(normalized.lastIndexOf('/') + 1) || 'database.db')
 			: ':memory:';
-		const dbSizeBytes = this.#isFileBacked ? statFileSize(this.#dbPath) : pageCount * pageSize;
-		const walSizeBytes = this.#isFileBacked ? statFileSize(`${this.#dbPath}-wal`) : null;
+		const dbSizeBytes = this.#isFileBacked ? statFileSize(this.dbPath) : pageCount * pageSize;
+		const walSizeBytes = this.#isFileBacked ? statFileSize(`${this.dbPath}-wal`) : null;
 		return {
 			schemaVersion,
 			isFileBacked: this.#isFileBacked,

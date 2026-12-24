@@ -430,6 +430,7 @@ export function handleShareViewerRequest(
 	ctx: ShareRouteContext,
 	req: Request,
 	shareId: string,
+	info?: { remoteAddr?: { hostname?: string } },
 ): Response {
 	if (req.method !== 'GET' && req.method !== 'HEAD') {
 		return new Response(null, {
@@ -437,10 +438,24 @@ export function handleShareViewerRequest(
 			headers: { ...getShareApiHeaders(), allow: 'GET, HEAD' },
 		});
 	}
+	const nowMs = getNow(ctx);
+	if (ctx.rateLimiter) {
+		const clientIp = ctx.clientIp ??
+			extractClientIp(req, info, Boolean(ctx.trustProxyHeaders), ctx.trustProxyHops ?? 1, {
+				proxyMode: ctx.proxyMode,
+				trustedProxyIps: ctx.trustedProxyIps,
+			});
+		const check = ctx.rateLimiter.check(clientIp, nowMs);
+		if (!check.allowed) {
+			return new Response(req.method === 'HEAD' ? null : 'Too Many Requests', {
+				status: 429,
+				headers: getShareApiHeaders({ 'retry-after': String(check.retryAfterSeconds) }),
+			});
+		}
+	}
 	if (!SHARE_ID_RE.test(shareId)) {
 		return new Response('Not Found', { status: 404, headers: getShareApiHeaders() });
 	}
-	const nowMs = getNow(ctx);
 	const meta = ctx.db.getShareMeta(shareId, nowMs);
 	if (!isShareActive(meta, nowMs)) {
 		return new Response('Not Found', { status: 404, headers: getShareApiHeaders() });
@@ -500,12 +515,13 @@ export function handleShareApiRequest(
 		return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
 	}
 
-	// Enforce tenant isolation on custom notebook domains BEFORE consuming a view!
-	if (ctx.expectedWikiToken) {
-		const meta = ctx.db.getShareMeta(shareId, nowMs);
-		if (!isShareActive(meta, nowMs) || (meta.token ?? meta.wiki_id) !== ctx.expectedWikiToken) {
-			return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
-		}
+	// Always perform a read-only existence/activity check before acquiring a write lock to consume a view.
+	const meta = ctx.db.getShareMeta(shareId, nowMs);
+	if (!isShareActive(meta, nowMs)) {
+		return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
+	}
+	if (ctx.expectedWikiToken && (meta.token ?? meta.wiki_id) !== ctx.expectedWikiToken) {
+		return Response.json({ error: 'ENOTFOUND' }, { status: 404, headers: getShareApiHeaders() });
 	}
 
 	const consumeFn = ctx.db.fetchAndConsumeShare ?? ctx.db.consumeShareView;
@@ -584,7 +600,7 @@ export function createShareRouteHandlers(ctx: ShareRouteContext) {
 			const callCtx = overrides ? { ...resolvedCtx, ...overrides } : resolvedCtx;
 			const viewerMatch = viewerPat.exec(req.url);
 			if (viewerMatch?.pathname.groups.shareId) {
-				return handleShareViewerRequest(callCtx, req, viewerMatch.pathname.groups.shareId);
+				return handleShareViewerRequest(callCtx, req, viewerMatch.pathname.groups.shareId, info);
 			}
 			const apiMatch = apiPat.exec(req.url);
 			if (apiMatch?.pathname.groups.shareId) {
