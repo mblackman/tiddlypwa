@@ -23,8 +23,10 @@ WORKDIR /app
 
 ENV DENO_DIR=/deno-dir
 
-# Cache runtime dependencies with strict deno.lock integrity verification before dropping root privileges
+# Cache runtime-only dependencies with strict deno.lock integrity verification before dropping root privileges
+# (strip build-only esbuild and tiddlywiki from deno.json and deno.lock so unused build binaries are never fetched)
 COPY deno.json deno.lock ./
+RUN deno eval 'const cfg = JSON.parse(Deno.readTextFileSync("deno.json")); delete cfg.imports.esbuild; delete cfg.imports.tiddlywiki; Deno.writeTextFileSync("deno.json", JSON.stringify(cfg, null, "\t") + "\n"); const lock = JSON.parse(Deno.readTextFileSync("deno.lock")); for (const k of Object.keys(lock.specifiers ?? {})) { if (k.startsWith("npm:esbuild@") || k.startsWith("npm:tiddlywiki@")) delete lock.specifiers[k]; } for (const k of Object.keys(lock.npm ?? {})) { if (k.startsWith("esbuild@") || k.startsWith("@esbuild/") || k.startsWith("tiddlywiki@")) delete lock.npm[k]; } if (Array.isArray(lock.workspace?.dependencies)) { lock.workspace.dependencies = lock.workspace.dependencies.filter((d) => !d.startsWith("npm:esbuild@") && !d.startsWith("npm:tiddlywiki@")); } Deno.writeTextFileSync("deno.lock", JSON.stringify(lock, null, 2) + "\n");'
 COPY server/ ./server/
 COPY --from=builder /build/server/default_app/ ./server/default_app/
 RUN deno cache --frozen server/run.ts server/argon_worker.ts server/hash-admin-password.ts

@@ -183,11 +183,11 @@ jobs:
           fi
 
           # 4. Run the Dockerfile HEALTHCHECK command explicitly inside the container
-          docker exec "$CONTAINER_NAME" deno eval --no-lock --allow-net=127.0.0.1 --allow-env=PORT,BASE_PATH 'const port = Deno.env.get("PORT") || "8000"; const raw = (Deno.env.get("BASE_PATH") || "").trim().replace(/\/+$/, ""); const bp = raw ? (raw.startsWith("/") ? raw : "/" + raw) : ""; const resp = await fetch("http://127.0.0.1:" + port + bp + "/healthz"); if (!resp.ok) Deno.exit(1);'
+          docker exec "$CONTAINER_NAME" deno eval --cached-only --allow-net=127.0.0.1 --allow-env=PORT,BASE_PATH 'const port = Deno.env.get("PORT") || "8000"; const raw = (Deno.env.get("BASE_PATH") || "").trim().replace(/\/+$/, ""); const bp = raw ? (raw.startsWith("/") ? raw : "/" + raw) : ""; const resp = await fetch("http://127.0.0.1:" + port + bp + "/healthz"); if (!resp.ok) Deno.exit(1);'
 
           # 5. Create a wiki via admin API to verify generated credentials and populate SQLite
           CREATE_STATUS="$(curl -sS -o /tmp/create-wiki.json -w '%{http_code}' \
-            -X POST http://127.0.0.1:18000/wiki/tid.dly \
+            -X POST http://127.0.0.1:18000/wiki/api/admin/rpc \
             -H 'content-type: application/json' \
             -d '{"tiddlypwa":1,"op":"create","atoken":"smoke-admin-password","note":"docker-smoke"}')"
           test "$CREATE_STATUS" -eq 201
