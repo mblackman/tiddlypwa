@@ -1,4 +1,4 @@
-import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
+import { brotliCompress, brotliDecompress, constants as zlibConstants } from 'node:zlib';
 
 export const MAX_TEMPLATE_UPLOAD_BYTES = 32 * 1024 * 1024;
 export const MAX_TEMPLATE_EXTRACTED_BYTES = 25 * 1024 * 1024;
@@ -46,6 +46,8 @@ export interface WikiTemplateSummaryDetails {
 	sourceTwVersion?: string;
 }
 
+export type TemplateTiddler = Record<string, string>;
+
 export interface ParsedWikiTemplate {
 	sourceFilename: string;
 	sha256: string;
@@ -57,7 +59,7 @@ export interface ParsedWikiTemplate {
 	strippedCount: number;
 	summary: WikiTemplateSummaryDetails;
 	summaryJson: string;
-	tiddlers: Array<Record<string, string>>;
+	tiddlers: TemplateTiddler[];
 }
 
 const PROTECTED_AND_BUILT_IN_TITLES = new Set([
@@ -92,6 +94,32 @@ const FORBIDDEN_FIELD_KEYS = new Set([
 
 const utfenc = new TextEncoder();
 const utfdec = new TextDecoder();
+
+function brotliCompressAsync(input: Uint8Array, quality = 8): Promise<Uint8Array> {
+	return new Promise<Uint8Array>((resolve, reject) => {
+		brotliCompress(
+			input,
+			{ params: { [zlibConstants.BROTLI_PARAM_QUALITY]: quality } },
+			(err, out) => {
+				if (err) reject(err);
+				else resolve(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+			},
+		);
+	});
+}
+
+function brotliDecompressAsync(input: Uint8Array, maxOutputLength: number): Promise<Uint8Array> {
+	return new Promise<Uint8Array>((resolve, reject) => {
+		brotliDecompress(
+			input,
+			{ maxOutputLength },
+			(err, out) => {
+				if (err) reject(err);
+				else resolve(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+			},
+		);
+	});
+}
 
 function decodeHtmlEntities(input: string): string {
 	return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|quot|apos|amp|lt|gt);/g, (_match, entity: string) => {
@@ -400,10 +428,7 @@ export async function parseBaseWikiTemplate(
 		.map((b) => b.toString(16).padStart(2, '0'))
 		.join('');
 
-	const compressedBuf = brotliCompressSync(canonicalBytes, {
-		params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 8 },
-	});
-	const seedBr = new Uint8Array(compressedBuf.buffer, compressedBuf.byteOffset, compressedBuf.byteLength);
+	const seedBr = await brotliCompressAsync(canonicalBytes, 8);
 
 	return {
 		sourceFilename: cleanFilename,
@@ -420,11 +445,11 @@ export async function parseBaseWikiTemplate(
 	};
 }
 
-export function decompressTemplateSeed(seedBr: Uint8Array): Array<Record<string, string>> {
-	const raw = brotliDecompressSync(seedBr, { maxOutputLength: MAX_TEMPLATE_EXTRACTED_BYTES });
+export async function decompressTemplateSeed(seedBr: Uint8Array): Promise<TemplateTiddler[]> {
+	const raw = await brotliDecompressAsync(seedBr, MAX_TEMPLATE_EXTRACTED_BYTES);
 	const parsed = JSON.parse(utfdec.decode(raw)) as unknown;
 	if (!Array.isArray(parsed)) return [];
-	return parsed.filter((item): item is Record<string, string> =>
+	return parsed.filter((item): item is TemplateTiddler =>
 		Boolean(
 			item && typeof item === 'object' && !Array.isArray(item) &&
 				typeof (item as Record<string, unknown>).title === 'string',

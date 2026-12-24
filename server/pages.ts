@@ -828,7 +828,7 @@ const SHARE_VIEWER_SCRIPT = `
 		setStatus('Fetching and decrypting note...', false);
 		try {
 			const resp = await fetch(apiUrl, {
-				method: 'GET',
+				method: 'POST',
 				credentials: 'omit',
 				cache: 'no-store',
 				referrerPolicy: 'no-referrer',

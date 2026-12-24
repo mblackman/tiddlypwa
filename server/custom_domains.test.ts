@@ -305,14 +305,17 @@ Deno.test('Custom domain host routing: root scope, bootstrap halftoken, device p
 
 		// Cross-wiki viewer & API requests return 404 and MUST NOT burn the view
 		assertEquals((await app.handle(new Request(`http://work.example.com/s/${shareId}`))).status, 404);
-		assertEquals((await app.handle(new Request(`http://work.example.com/api/shares/${shareId}`))).status, 404);
+		assertEquals(
+			(await app.handle(new Request(`http://work.example.com/api/shares/${shareId}`, { method: 'POST' }))).status,
+			404,
+		);
 
 		// Correct notebook domain still gets the 1 view intact
 		const viewerOk = await app.handle(new Request(`http://notes.example.com/s/${shareId}`));
 		assertEquals(viewerOk.status, 200);
 		await viewerOk.body?.cancel();
 
-		const apiOk = await app.handle(new Request(`http://notes.example.com/api/shares/${shareId}`));
+		const apiOk = await app.handle(new Request(`http://notes.example.com/api/shares/${shareId}`, { method: 'POST' }));
 		assertEquals(apiOk.status, 200);
 		const sharePayload = await apiOk.json();
 		assertEquals(sharePayload.shareId, shareId);
@@ -564,6 +567,7 @@ Deno.test('Share rate limiter anti-spoofing uses rightmost trusted hop and admin
 		for (let i = 0; i < 65; i++) {
 			const res = await app.handle(
 				new Request('http://127.0.0.1:8000/api/shares/nonexistent_share_1234', {
+					method: 'POST',
 					headers: {
 						'x-forwarded-for': `192.0.2.${i}, 203.0.113.77, 10.0.0.1`,
 					},
@@ -954,7 +958,10 @@ Deno.test('STRICT_HOST_ROUTING=true returns 404 on unmapped hosts for bootstrap,
 
 		// Unmapped host returns 404 for /s/:shareId and /api/shares/:shareId
 		assertEquals((await app.handle(new Request(`http://unmapped.example.com/s/${shareId}`))).status, 404);
-		assertEquals((await app.handle(new Request(`http://unmapped.example.com/api/shares/${shareId}`))).status, 404);
+		assertEquals(
+			(await app.handle(new Request(`http://unmapped.example.com/api/shares/${shareId}`, { method: 'POST' }))).status,
+			404,
+		);
 
 		// Unmapped host returns 404 for /tid.dly and /:halftoken/tid.dly
 		const unmappedRpc = await postSignedRpc(app, dev, {

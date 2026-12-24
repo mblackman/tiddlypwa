@@ -505,3 +505,40 @@ Deno.test('WebPush RFC 8291: enforces 4096-byte encrypted budget, truncates plai
 	assertEquals(res.ok, true);
 	assertEquals(deliveredSize <= MAX_WEBPUSH_ENCRYPTED_BYTES, true);
 });
+
+Deno.test('L1: sendWebPushNotification strips control and newline characters from remote push error body before logging', async () => {
+	const sub = await createMockBrowserSubscription();
+	const vapid = await generateVapidKeys();
+	const origWarn = console.warn;
+	const warnings: string[] = [];
+	console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(' '));
+	try {
+		const res = await sendWebPushNotification(
+			{ endpoint: sub.endpoint, p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+			{ mode: 'plain', notification: { title: 'Log sanitization test' } },
+			vapid,
+			{
+				fetchFn: () =>
+					Promise.resolve(
+						new Response('push-err\r\n[INFO] forged log line\x1b[31mred\x00\x07\x7fend', { status: 502 }),
+					),
+			},
+		);
+		assertEquals(res.ok, false);
+		assertEquals(res.status, 502);
+		assertEquals(warnings.length, 1);
+		const logged = warnings[0];
+		assertEquals(logged.includes('push-err'), true);
+		assertEquals(logged.includes('forged log line'), true);
+		assertEquals(logged.includes('end'), true);
+		// deno-lint-ignore no-control-regex
+		const hasControlChars = /[\r\n\x00-\x1f\x7f]/.test(logged);
+		assertEquals(
+			hasControlChars,
+			false,
+			`Control characters leaked into warning: ${JSON.stringify(logged)}`,
+		);
+	} finally {
+		console.warn = origWarn;
+	}
+});

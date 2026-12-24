@@ -1,8 +1,9 @@
-import { assertEquals } from '@std/assert';
+import { assert, assertEquals } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { DatabaseSync } from 'node:sqlite';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
+import { DEFAULT_INLINE_BLOB_MAX_BYTES } from './routes/sync.ts';
 import { postSignedRpc, registerTestDevice } from './test_device_helper.ts';
 
 const ADMIN_SALT = 'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o';
@@ -229,6 +230,118 @@ Deno.test('Sync v2: chunked push of 600 items across 250-item batches and pagina
 		assertEquals(pages, 3);
 		assertEquals(pulled.size, 600);
 		assertEquals(cursor, 600);
+	} finally {
+		db.close();
+	}
+});
+
+Deno.test('M4: get_tiddlers enforces response maxBytes cap and omits hasMore/truncated on non-truncated responses', async () => {
+	const { db, app } = makeApp();
+	try {
+		const w = await setupWiki(db, app, 'wiki-sync-v2-getcap-123456789012');
+		const iv = encodeBase64(new Uint8Array(12).fill(3));
+		const ct = encodeBase64(new Uint8Array(32).fill(4));
+		const blob20k = encodeBase64(new Uint8Array(20 * 1024).fill(5));
+		const thashes = [1, 2, 3, 4].map((n) => encodeBase64(new Uint8Array([10, 20, 30, n])));
+
+		const push = await (await w.rpc('sync_push', {
+			changes: thashes.map((thash) => ({
+				thash,
+				iv,
+				ct,
+				sbiv: iv,
+				sbct: blob20k,
+				baseSeq: null,
+			})),
+		})).json();
+		assertEquals(push.committed.length, 4);
+
+		// Tight 64 KiB cap across four ~20 KiB blob tiddlers must return a partial subset with hasMore & truncated
+		const capped = await (await w.rpc('get_tiddlers', {
+			thashes,
+			maxBytes: 64 * 1024,
+		})).json();
+		assert(capped.tiddlers.length >= 1 && capped.tiddlers.length < 4);
+		assertEquals(capped.hasMore, true);
+		assertEquals(capped.truncated, true);
+		for (const row of capped.tiddlers) {
+			assertEquals(row.sbct, blob20k);
+			assertEquals(row.sbiv, iv);
+		}
+
+		// Smaller batch fitting within the budget preserves backward-compatible response without hasMore/truncated
+		const smallBatch = await (await w.rpc('get_tiddlers', {
+			thashes: [thashes[0]],
+			maxBytes: 64 * 1024,
+		})).json();
+		assertEquals(smallBatch.tiddlers.length, 1);
+		assertEquals(smallBatch.tiddlers[0].thash, thashes[0]);
+		assertEquals(smallBatch.tiddlers[0].sbct, blob20k);
+		assertEquals(smallBatch.hasMore, undefined);
+		assertEquals(smallBatch.truncated, undefined);
+	} finally {
+		db.close();
+	}
+});
+
+Deno.test('M4: sync_push conflict serverRow omits large blobs (> DEFAULT_INLINE_BLOB_MAX_BYTES) while preserving metadata', async () => {
+	const { db, app } = makeApp();
+	try {
+		const w = await setupWiki(db, app, 'wiki-sync-v2-conflict-1234567890');
+		const bigHash = encodeBase64(new Uint8Array([42, 42, 42, 1]));
+		const smallHash = encodeBase64(new Uint8Array([42, 42, 42, 2]));
+		const iv = encodeBase64(new Uint8Array(12).fill(7));
+		const ct1 = encodeBase64(new Uint8Array(32).fill(1));
+		const ct2 = encodeBase64(new Uint8Array(32).fill(2));
+		const ctStale = encodeBase64(new Uint8Array(32).fill(3));
+		const largeBlobBytes = DEFAULT_INLINE_BLOB_MAX_BYTES + 16 * 1024;
+		const largeBlob = encodeBase64(new Uint8Array(largeBlobBytes).fill(9));
+		const smallBlobBytes = 1024;
+		const smallBlob = encodeBase64(new Uint8Array(smallBlobBytes).fill(8));
+
+		// Initial create (seq 1 and seq 2)
+		const createRes = await (await w.rpc('sync_push', {
+			changes: [
+				{ thash: bigHash, iv, ct: ct1, sbiv: iv, sbct: largeBlob, baseSeq: null },
+				{ thash: smallHash, iv, ct: ct1, sbiv: iv, sbct: smallBlob, baseSeq: null },
+			],
+		})).json();
+		assertEquals(createRes.committed.length, 2);
+		const bigSeq1 = createRes.committed.find((c: { thash: string }) => c.thash === bigHash).serverSeq;
+		const smallSeq1 = createRes.committed.find((c: { thash: string }) => c.thash === smallHash).serverSeq;
+
+		// Advance both on server (seq 3 and seq 4)
+		const advanceRes = await (await w.rpc('sync_push', {
+			changes: [
+				{ thash: bigHash, iv, ct: ct2, sbiv: iv, sbct: largeBlob, baseSeq: bigSeq1 },
+				{ thash: smallHash, iv, ct: ct2, sbiv: iv, sbct: smallBlob, baseSeq: smallSeq1 },
+			],
+		})).json();
+		assertEquals(advanceRes.committed.length, 2);
+
+		// Push stale baseSeq updates to trigger conflicts
+		const conflictRes = await (await w.rpc('sync_push', {
+			changes: [
+				{ thash: bigHash, iv, ct: ctStale, baseSeq: bigSeq1 },
+				{ thash: smallHash, iv, ct: ctStale, baseSeq: smallSeq1 },
+			],
+		})).json();
+		assertEquals(conflictRes.committed.length, 0);
+		assertEquals(conflictRes.conflicts.length, 2);
+
+		const bigConflict = conflictRes.conflicts.find((c: { thash: string }) => c.thash === bigHash);
+		assertEquals(bigConflict.serverRow.hasBlob, true);
+		assertEquals(bigConflict.serverRow.blobSize, largeBlobBytes);
+		assert(bigConflict.serverRow.blobSize > DEFAULT_INLINE_BLOB_MAX_BYTES);
+		assertEquals(bigConflict.serverRow.sbct, null);
+		assertEquals(bigConflict.serverRow.sbiv, null);
+
+		// Small blob (<= DEFAULT_INLINE_BLOB_MAX_BYTES) remains inlined in conflict serverRow
+		const smallConflict = conflictRes.conflicts.find((c: { thash: string }) => c.thash === smallHash);
+		assertEquals(smallConflict.serverRow.hasBlob, true);
+		assertEquals(smallConflict.serverRow.blobSize, smallBlobBytes);
+		assertEquals(smallConflict.serverRow.sbct, smallBlob);
+		assertEquals(smallConflict.serverRow.sbiv, iv);
 	} finally {
 		db.close();
 	}

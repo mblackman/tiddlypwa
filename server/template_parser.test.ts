@@ -1,5 +1,12 @@
+import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { assert, assertEquals, assertRejects } from '@std/assert';
-import { decompressTemplateSeed, parseBaseWikiTemplate, TemplateParseError } from './template_parser.ts';
+import {
+	decompressTemplateSeed,
+	MAX_TEMPLATE_EXTRACTED_BYTES,
+	MAX_TEMPLATE_UPLOAD_BYTES,
+	parseBaseWikiTemplate,
+	TemplateParseError,
+} from './template_parser.ts';
 
 const utfenc = new TextEncoder();
 
@@ -61,7 +68,7 @@ Deno.test('parseBaseWikiTemplate parses modern TW5 HTML, strips core/ephemeral t
 	assert(parsed.summary.sampleTitles.includes('Welcome'));
 	assert(parsed.summary.sampleTitles.includes('$:/SiteTitle'));
 
-	const decompressed = decompressTemplateSeed(parsed.seedBr);
+	const decompressed = await decompressTemplateSeed(parsed.seedBr);
 	assertEquals(decompressed.length, 6);
 	const welcome = decompressed.find((t) => t.title === 'Welcome');
 	assertEquals(welcome?.text, 'Hello <world>!');
@@ -137,4 +144,42 @@ Deno.test('parseBaseWikiTemplate rejects empty and unrecognized HTML files', asy
 		TemplateParseError,
 	);
 	assertEquals(errInvalid.code, 'ETEMPLATEINVALID');
+});
+
+Deno.test('M4: async parseBaseWikiTemplate + decompressTemplateSeed round-trip cleanly and reject oversized/corrupt payloads', async () => {
+	const raw = buildModernTwHtml([
+		{ title: '$:/core', type: 'application/json', 'plugin-type': 'plugin', version: '5.4.1', text: '{}' },
+		{ title: 'UnicodeNote', tags: 'Journal', text: 'Cafe \u2615 and Japanese \u65e5\u672c\u8a9e' },
+		{ title: 'Alpha', text: 'First tiddler' },
+	]);
+	const parsed = await parseBaseWikiTemplate(raw, 'unicode-starter.html');
+	const roundTripped = await decompressTemplateSeed(parsed.seedBr);
+	assertEquals(roundTripped.length, 2);
+	assertEquals(roundTripped[0].title, 'Alpha');
+	assertEquals(roundTripped[1].title, 'UnicodeNote');
+	assertEquals(roundTripped[1].text, 'Cafe \u2615 and Japanese \u65e5\u672c\u8a9e');
+
+	// Corrupt brotli stream must reject asynchronously
+	await assertRejects(
+		() => decompressTemplateSeed(new Uint8Array([0xff, 0x00, 0xde, 0xad, 0xbe, 0xef])),
+		Error,
+	);
+
+	// Oversized brotli-compressed payload (> MAX_TEMPLATE_EXTRACTED_BYTES) must be rejected by maxOutputLength
+	const oversizedPlain = new Uint8Array(MAX_TEMPLATE_EXTRACTED_BYTES + 4096).fill(0x41);
+	const oversizedBr = brotliCompressSync(oversizedPlain, {
+		params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 },
+	});
+	await assertRejects(
+		() => decompressTemplateSeed(new Uint8Array(oversizedBr.buffer, oversizedBr.byteOffset, oversizedBr.byteLength)),
+		Error,
+	);
+
+	// Oversized raw upload (> MAX_TEMPLATE_UPLOAD_BYTES) must fail fast with ETEMPLATETOOLARGE
+	const tooLargeUpload = new Uint8Array(MAX_TEMPLATE_UPLOAD_BYTES + 1);
+	const errTooLarge = await assertRejects(
+		() => parseBaseWikiTemplate(tooLargeUpload, 'huge.html'),
+		TemplateParseError,
+	);
+	assertEquals(errTooLarge.code, 'ETEMPLATETOOLARGE');
 });

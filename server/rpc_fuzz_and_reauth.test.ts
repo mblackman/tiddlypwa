@@ -2,7 +2,7 @@ import { assert, assertEquals, assertExists } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import { TiddlyPWASyncApp } from './app.ts';
-import { resetPairingRateLimiterForTest } from './routes/pairing.ts';
+import { PAIRING_FLOW_B_IP_MAX_REQS, resetPairingRateLimiterForTest } from './routes/pairing.ts';
 import { SQLiteDatastore } from './sqlite.ts';
 import {
 	buildTestDeviceHeaders,
@@ -483,7 +483,7 @@ Deno.test('op=delete disconnects active SSE streams and removes the wiki', async
 
 Deno.test('QA-17: 3x unauthenticated pairing_request_create does NOT block authenticated pairing_init', async () => {
 	resetPairingRateLimiterForTest();
-	const { db, app } = makeApp();
+	const { db, app } = makeApp({ trustProxy: true });
 	try {
 		const token = 'qa17-pairing-dos-token-0123456789abcdef0123';
 		const halftoken = token.slice(0, Math.floor(token.length / 2));
@@ -491,14 +491,17 @@ Deno.test('QA-17: 3x unauthenticated pairing_request_create does NOT block authe
 		db.createWiki(token, 'QA17');
 		const devA = await registerTestDevice(app, token, authcode);
 
-		// Saturate unauthenticated new_device_init slot cap (3 active sessions)
+		// Saturate unauthenticated new_device_init slot cap (3 active sessions across 3 distinct client IPs)
 		for (let i = 0; i < 3; i++) {
 			const unauthDev = await createTestDeviceIdentity(`unauth-req-dev-0${i}`);
 			const ephPubB = await createEcdhPubB64Url();
 			const resp = await app.handle(
 				new Request('http://localhost/tid.dly', {
 					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
+					headers: {
+						'Content-Type': 'application/json',
+						'x-forwarded-for': `203.0.113.${i + 1}`,
+					},
 					body: JSON.stringify({
 						tiddlypwa: 1,
 						op: 'pairing_request_create',
@@ -513,12 +516,15 @@ Deno.test('QA-17: 3x unauthenticated pairing_request_create does NOT block authe
 			assertEquals(resp.status, 200);
 		}
 
-		// 4th unauthenticated request is capped at 429 ELIMIT
+		// 4th unauthenticated request from a 4th distinct IP is capped at 429 ELIMIT
 		const extraUnauthDev = await createTestDeviceIdentity('unauth-req-dev-04');
 		const fourthResp = await app.handle(
 			new Request('http://localhost/tid.dly', {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: {
+					'Content-Type': 'application/json',
+					'x-forwarded-for': '203.0.113.4',
+				},
 				body: JSON.stringify({
 					tiddlypwa: 1,
 					op: 'pairing_request_create',
@@ -984,6 +990,189 @@ Deno.test('H5: direct reauth_required = 1 rejects stale active device on all aut
 		assertEquals(verifyStaleJson.deviceRegistered, false);
 		assertEquals(verifyStaleJson.pairingRequired, true);
 	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M6: Flow B pairing_request_create enforces max 1 active unapproved session per IP per wiki and 5/min per IP', async () => {
+	resetPairingRateLimiterForTest();
+	const { db, app } = makeApp({ trustProxy: true });
+	try {
+		const token = 'm6-flow-b-dos-token-0123456789abcdef012345';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		db.createWiki(token, 'M6FlowB');
+
+		const attackerIp = '203.0.113.88';
+		const createFlowB = async (idx: number, ip: string) => {
+			const devB = await createTestDeviceIdentity(`m6-flowb-dev-${idx}-001`);
+			return await app.handle(
+				new Request('http://localhost/tid.dly', {
+					method: 'POST',
+					headers: {
+						'Content-Type': 'application/json',
+						'x-forwarded-for': ip,
+					},
+					body: JSON.stringify({
+						tiddlypwa: 1,
+						op: 'pairing_request_create',
+						halftoken,
+						deviceIdB: devB.deviceId,
+						devicePubB: devB.publicKey,
+						ephPubB: await createEcdhPubB64Url(),
+						deviceHint: `Flow B ${idx}`,
+					}),
+				}),
+			);
+		};
+
+		// 1. First request from attackerIp succeeds; second while 1st is active/unapproved returns 429 ERATELIMIT
+		const first = await createFlowB(1, attackerIp);
+		assertEquals(first.status, 200);
+		const firstSessionId = (await first.json()).sessionId as string;
+
+		const dupActive = await createFlowB(2, attackerIp);
+		assertEquals(dupActive.status, 429);
+		assertEquals(await dupActive.json(), { error: 'ERATELIMIT' });
+		assert(Number(dupActive.headers.get('retry-after')) >= 1);
+
+		// A different IP can still create its own Flow B session
+		const otherIpResp = await createFlowB(99, '203.0.113.89');
+		assertEquals(otherIpResp.status, 200);
+
+		// 2. Once the active session is cleared, attackerIp can immediately create another Flow B session
+		db.deletePairingSession(firstSessionId);
+		const afterClear = await createFlowB(3, attackerIp);
+		assertEquals(afterClear.status, 200);
+		db.deletePairingSession((await afterClear.json()).sessionId as string);
+
+		// 3. Fresh IP enforces PAIRING_FLOW_B_IP_MAX_REQS (5/min) even when prior sessions are cleared
+		const burstIp = '203.0.113.90';
+		for (let i = 0; i < PAIRING_FLOW_B_IP_MAX_REQS; i++) {
+			const r = await createFlowB(10 + i, burstIp);
+			assertEquals(r.status, 200, `Expected 200 for Flow B attempt ${i + 1}`);
+			const sid = (await r.json()).sessionId as string;
+			db.deletePairingSession(sid);
+		}
+		const sixthInWindow = await createFlowB(20, burstIp);
+		assertEquals(sixthInWindow.status, 429);
+		assertEquals(await sixthInWindow.json(), { error: 'ERATELIMIT' });
+	} finally {
+		resetPairingRateLimiterForTest();
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M6: unapproved pairing_complete polling uses isolated pairingJtiReplayCache and cannot evict active sync JTIs', async () => {
+	resetPairingRateLimiterForTest();
+	const { db, app } = makeApp({ trustProxy: true });
+	try {
+		const token = 'm6-jti-isolation-token-0123456789abcdef012';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		const authcode = 'm6-jti-authcode';
+		db.createWiki(token, 'M6JtiIso');
+
+		const devA = await registerTestDevice(app, token, authcode);
+
+		// 1. Active device devA performs a signed sync_pull; capture its exact request to test replay later
+		const syncBodyStr = JSON.stringify({ tiddlypwa: 1, op: 'sync_pull', token, authcode, sinceSeq: 0 });
+		const { headers: syncHeaders, claims: syncClaims } = await buildTestDeviceHeaders(devA, {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: 'sync_pull',
+			bodyStr: syncBodyStr,
+		});
+		const syncRes = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...syncHeaders },
+				body: syncBodyStr,
+			}),
+		);
+		assertEquals(syncRes.status, 200);
+		assert(app.jtiReplayCache !== app.pairingJtiReplayCache);
+
+		// 2. Unauthenticated new device devB creates a Flow B session and polls pairing_complete while unapproved
+		const devB = await createTestDeviceIdentity('m6-jti-poll-dev-b');
+		const reqCreate = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.70' },
+				body: JSON.stringify({
+					tiddlypwa: 1,
+					op: 'pairing_request_create',
+					halftoken,
+					deviceIdB: devB.deviceId,
+					devicePubB: devB.publicKey,
+					ephPubB: await createEcdhPubB64Url(),
+				}),
+			}),
+		);
+		assertEquals(reqCreate.status, 200);
+		const sessionId = (await reqCreate.json()).sessionId as string;
+
+		const pollBodyStr = JSON.stringify({
+			tiddlypwa: 1,
+			op: 'pairing_complete',
+			halftoken,
+			sessionId,
+			deviceIdB: devB.deviceId,
+		});
+		const { headers: pollHeaders, claims: pollClaims } = await buildTestDeviceHeaders(devB, {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: 'pairing_complete',
+			bodyStr: pollBodyStr,
+		});
+		const pollRes = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.70', ...pollHeaders },
+				body: pollBodyStr,
+			}),
+		);
+		assertEquals(pollRes.status, 200);
+		assertEquals((await pollRes.json()).status, 'claimed');
+
+		// Replaying the exact same pairing_complete proof is rejected via pairingJtiReplayCache
+		const pollReplay = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.70', ...pollHeaders },
+				body: pollBodyStr,
+			}),
+		);
+		assertEquals(pollReplay.status, 401);
+		assertEquals((await pollReplay.json()).error, 'EREPLAY');
+
+		// Verify poll JTI was written to pairingJtiReplayCache and NOT to jtiReplayCache
+		const nowSec = Math.floor(Date.now() / 1000);
+		const pollKey = `${devB.deviceId}:${pollClaims.jti}`;
+		assertEquals(app.pairingJtiReplayCache.checkAndRecord(pollKey, nowSec), false);
+		assertEquals(app.jtiReplayCache.checkAndRecord(pollKey, nowSec), true);
+
+		// 3. Saturate pairingJtiReplayCache beyond its global 10,000-entry cap; devA's sync JTI MUST NOT be evicted
+		for (let i = 0; i < 10_050; i++) {
+			app.pairingJtiReplayCache.checkAndRecord(`flood-dev-${i % 100}:jti-${i}`, nowSec, 125, `flood-dev-${i % 100}`);
+		}
+		assertEquals(
+			app.jtiReplayCache.checkAndRecord(`${devA.deviceId}:${syncClaims.jti}`, nowSec),
+			false,
+			'Active sync JTI must remain present in jtiReplayCache after pairingJtiReplayCache saturation',
+		);
+
+		const syncReplay = await app.handle(
+			new Request('http://localhost/tid.dly', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...syncHeaders },
+				body: syncBodyStr,
+			}),
+		);
+		assertEquals(syncReplay.status, 401);
+		assertEquals((await syncReplay.json()).error, 'EREPLAY');
+	} finally {
+		resetPairingRateLimiterForTest();
 		app.shutdown();
 		db.close();
 	}

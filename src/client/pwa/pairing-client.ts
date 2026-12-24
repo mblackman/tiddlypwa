@@ -470,14 +470,14 @@ export async function approveActivePairing(
 	const aadStr = `${cur.sessionId}:${deviceIdB}:${devicePubB}`;
 	const { encMetaIv, encMetaCt } = await encryptDeviceMeta(host, approvedName, deviceHint);
 
-	const runApprove = async (dek?: Uint8Array<ArrayBuffer> | null) => {
+	const runApprove = async (dek: Uint8Array<ArrayBuffer>) => {
 		const payload: Record<string, unknown> = {
 			wikiToken: server.token,
 			salt: host.salt ? await b64enc(host.salt) : null,
 			keyEnvelope: host.keyEnvelope || null,
 			keyEnvelopeVersion: host.keyEnvelopeVersion || 0,
 			approvedDeviceName: approvedName,
-			...(includeDek && dek ? { dek: await b64enc(dek) } : {}),
+			...(includeDek ? { dek: await b64enc(dek) } : {}),
 		};
 		const encPayload = await encryptPairingPayload(aesKey, aadStr, payload);
 		await host.rpcToServer(
@@ -486,11 +486,11 @@ export async function approveActivePairing(
 				op: 'pairing_approve',
 				sessionId: cur.sessionId,
 				encPayload,
-				hasDekPayload: Boolean(includeDek && dek),
+				hasDekPayload: Boolean(includeDek),
 				...(cur.flowType === 'new_device_init' ? { ephPubA: cur.ephPubA } : {}),
 				...(encMetaIv && encMetaCt ? { encMetaIv, encMetaCt } : {}),
 			},
-			includeDek && dek ? { stepUpDek: dek } : {},
+			{ stepUpDek: dek },
 		);
 		cancelActivePairing(host);
 		host.wiki.addTiddler({ title: '$:/status/TiddlyPWAPairStatus', text: 'approved' });
@@ -503,30 +503,26 @@ export async function approveActivePairing(
 	};
 
 	try {
-		if (includeDek) {
-			if (!host.withStepUpBasebits) {
-				host.wiki.addTiddler({
-					title: '$:/status/TiddlyPWADevicesNotice',
-					text: 'Step-up verification is required for Approve & Unlock.',
-				});
-				return;
-			}
-			const ran = await host.withStepUpBasebits(
-				`approve "${approvedName}" with Instant Unlock`,
-				async (dek) => await runApprove(dek),
-			);
-			if (ran === null) {
-				host.wiki.addTiddler({
-					title: '$:/status/TiddlyPWADevicesNotice',
-					text: 'Pairing approval cancelled.',
-				});
-			}
+		if (!host.withStepUpBasebits) {
+			host.wiki.addTiddler({
+				title: '$:/status/TiddlyPWADevicesNotice',
+				text: 'Step-up verification is required to approve pairing.',
+			});
 			return;
 		}
-		await runApprove(null);
+		const ran = await host.withStepUpBasebits(
+			includeDek ? `approve "${approvedName}" with Instant Unlock` : `approve "${approvedName}"`,
+			async (dek) => await runApprove(dek),
+		);
+		if (ran === null) {
+			host.wiki.addTiddler({
+				title: '$:/status/TiddlyPWADevicesNotice',
+				text: 'Pairing approval cancelled.',
+			});
+		}
 	} catch (e) {
 		const err = e as { code?: string; message?: string } | null;
-		if (err?.code === 'ETARGETDEVICEREVOKED') {
+		if (err?.code === 'ETARGETDEVICEREVOKED' || err?.code === 'ECONFLICT') {
 			cancelActivePairing(host);
 		}
 		host.wiki.addTiddler({

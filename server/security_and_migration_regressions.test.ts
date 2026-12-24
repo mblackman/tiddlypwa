@@ -54,11 +54,16 @@ Deno.test('Bug #1: vault_admin_key is persisted and read back, blocking attacker
 		// Register a second device (compromised) with a DIFFERENT vaultAdminKey
 		const attackerKey = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const attackerDev = await createTestDeviceIdentity('attacker-dev-12345678', attackerKey);
-		const ticketResp = await postSignedRpc(app, legitimateDev, {
-			op: 'create_pairing_ticket',
-			token,
-			authcode,
-		});
+		const ticketResp = await postSignedRpc(
+			app,
+			legitimateDev,
+			{
+				op: 'create_pairing_ticket',
+				token,
+				authcode,
+			},
+			{ includeStepUp: true },
+		);
 		assertEquals(ticketResp.status, 200);
 		const { ticket } = await ticketResp.json();
 		await registerTestDevice(app, token, authcode, attackerDev, { pairingTicket: ticket });

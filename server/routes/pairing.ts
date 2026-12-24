@@ -3,6 +3,7 @@ import {
 	getRequestProofMeta,
 	isValidP256EcdhSpkiPublicKey,
 	isValidP256SpkiPublicKey,
+	type JtiReplayCache,
 	verifyDeviceProof,
 } from '../device_proof.ts';
 import { normalizeRateLimitIp, type ProxyMode, resolveClientIpFromHeaders } from '../proxy.ts';
@@ -24,14 +25,20 @@ export const MAX_ACTIVE_TRUSTED_PAIRING_SESSIONS_PER_WIKI = MAX_ACTIVE_PAIRING_S
 export const MAX_ACTIVE_UNAUTH_PAIRING_REQUESTS_PER_WIKI = MAX_ACTIVE_PAIRING_SESSIONS_PER_WIKI;
 const MAX_ENC_PAYLOAD_BYTES = 65_536;
 const SHORT_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const SHORT_CODE_UNBIASED_LIMIT = Math.floor(256 / SHORT_CODE_ALPHABET.length) * SHORT_CODE_ALPHABET.length;
 const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
 
 const PAIRING_IP_WINDOW_MS = 60_000;
 const PAIRING_IP_MAX_REQS = 25;
+export const PAIRING_FLOW_B_IP_MAX_REQS = 5;
 const PAIRING_IP_MAX_KEYS = 4096;
 const PAIRING_EXPIRED_SWEEP_INTERVAL_MS = 60_000;
 
 const lastExpiredSweepByDb = new WeakMap<ServerContext['db'], number>();
+const activeFlowBSessionsByDb = new WeakMap<
+	ServerContext['db'],
+	Map<string, { sessionId: string; expiresAt: number }>
+>();
 
 function maybeSweepExpiredPairingSessions(db: ServerContext['db'], nowMs: number): void {
 	const lastSweep = lastExpiredSweepByDb.get(db) ?? 0;
@@ -119,20 +126,19 @@ export class PairingIpRateLimiter {
 }
 
 const defaultPairingRateLimiter = new PairingIpRateLimiter();
+const defaultPairingFlowBRateLimiter = new PairingIpRateLimiter(PAIRING_FLOW_B_IP_MAX_REQS, PAIRING_IP_WINDOW_MS);
 
-export function checkPairingIpRateLimit(
+function resolvePairingClientIp(
 	ctx: ServerContext,
 	headers?: Headers,
 	info?: Deno.ServeHandlerInfo,
-): boolean {
-	const limiter = (ctx as { pairingRateLimiter?: PairingIpRateLimiter }).pairingRateLimiter ??
-		defaultPairingRateLimiter;
+): string {
 	const proxyCtx = ctx as ServerContext & {
 		proxyMode?: ProxyMode;
 		trustedProxyIps?: readonly string[];
 	};
 	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
-	const rawIp = proxyCtx.proxyMode !== undefined || proxyCtx.trustedProxyIps !== undefined
+	return proxyCtx.proxyMode !== undefined || proxyCtx.trustedProxyIps !== undefined
 		? resolveClientIpFromHeaders(
 			headers,
 			ctx.trustProxy,
@@ -141,18 +147,56 @@ export function checkPairingIpRateLimit(
 			{ proxyMode: proxyCtx.proxyMode, trustedProxyIps: proxyCtx.trustedProxyIps },
 		).ip
 		: getClientIp(headers, ctx.trustProxy, info, ctx.trustProxyHops);
+}
+
+function normalizePairingIpKey(rawIp: string): string {
+	const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+	return normalizeRateLimitIp(trimmed) || (trimmed === 'local' ? 'local' : 'invalid');
+}
+
+function getFlowBSessionMap(db: ServerContext['db']): Map<string, { sessionId: string; expiresAt: number }> {
+	let map = activeFlowBSessionsByDb.get(db);
+	if (!map) {
+		map = new Map();
+		activeFlowBSessionsByDb.set(db, map);
+	}
+	return map;
+}
+
+export function checkPairingIpRateLimit(
+	ctx: ServerContext,
+	headers?: Headers,
+	info?: Deno.ServeHandlerInfo,
+): boolean {
+	const limiter = (ctx as { pairingRateLimiter?: PairingIpRateLimiter }).pairingRateLimiter ??
+		defaultPairingRateLimiter;
+	return limiter.allow(resolvePairingClientIp(ctx, headers, info));
+}
+
+function checkFlowBCreateIpRateLimit(
+	ctx: ServerContext,
+	rawIp: string,
+): boolean {
+	const limiter = (ctx as { pairingFlowBRateLimiter?: PairingIpRateLimiter }).pairingFlowBRateLimiter ??
+		defaultPairingFlowBRateLimiter;
 	return limiter.allow(rawIp);
 }
 
 export function resetPairingRateLimiterForTest(): void {
 	defaultPairingRateLimiter.clear();
+	defaultPairingFlowBRateLimiter.clear();
 }
 
 function generateShortCode(): string {
-	const bytes = crypto.getRandomValues(new Uint8Array(8));
 	let out = '';
-	for (let i = 0; i < 8; i++) {
-		out += SHORT_CODE_ALPHABET[bytes[i] % SHORT_CODE_ALPHABET.length];
+	const buf = new Uint8Array(16);
+	while (out.length < 8) {
+		crypto.getRandomValues(buf);
+		for (let i = 0; i < buf.length && out.length < 8; i++) {
+			if (buf[i] < SHORT_CODE_UNBIASED_LIMIT) {
+				out += SHORT_CODE_ALPHABET[buf[i] % SHORT_CODE_ALPHABET.length];
+			}
+		}
 	}
 	return out;
 }
@@ -248,7 +292,8 @@ export async function handlePairingRequestCreate(
 	headers?: Headers,
 	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	if (!checkPairingIpRateLimit(ctx, headers, info)) {
+	const rawIp = resolvePairingClientIp(ctx, headers, info);
+	if (!checkPairingIpRateLimit(ctx, headers, info) || !checkFlowBCreateIpRateLimit(ctx, rawIp)) {
 		return Response.json(
 			{ error: 'ERATELIMIT' },
 			{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
@@ -275,6 +320,31 @@ export async function handlePairingRequestCreate(
 			{ headers: { ...ctx.corsHeaders({ 'x-server-time': String(nowMs) }), 'cache-control': 'no-store' }, status: 409 },
 		);
 	}
+
+	// Enforce max 1 active unapproved Flow B session per IP per wiki so a single IP
+	// cannot occupy all wiki Flow B slots continuously.
+	const ipKey = normalizePairingIpKey(rawIp);
+	const flowBKey = `${wiki.token}:${ipKey}`;
+	const flowBSessions = getFlowBSessionMap(ctx.db);
+	const tracked = flowBSessions.get(flowBKey);
+	if (tracked) {
+		const activeRow = tracked.expiresAt > nowMs ? ctx.db.getPairingSession(tracked.sessionId) : undefined;
+		if (
+			activeRow &&
+			activeRow.token === wiki.token &&
+			activeRow.flow_type === 'new_device_init' &&
+			activeRow.status === 'claimed' &&
+			activeRow.expires_at > nowMs
+		) {
+			const retryAfter = String(Math.max(1, Math.ceil((activeRow.expires_at - nowMs) / 1000)));
+			return Response.json(
+				{ error: 'ERATELIMIT' },
+				{ headers: ctx.corsHeaders({ 'retry-after': retryAfter }), status: 429 },
+			);
+		}
+		flowBSessions.delete(flowBKey);
+	}
+
 	const sessionId = encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 	const shortCode = generateShortCode();
 	const expiresAt = nowMs + PAIRING_SESSION_TTL_MS;
@@ -303,6 +373,17 @@ export async function handlePairingRequestCreate(
 			{ headers: ctx.corsHeaders(), status: created.reason === 'limit' ? 429 : 400 },
 		);
 	}
+	if (flowBSessions.size >= PAIRING_IP_MAX_KEYS) {
+		for (const [k, v] of flowBSessions) {
+			if (v.expiresAt <= nowMs) flowBSessions.delete(k);
+		}
+		while (flowBSessions.size >= PAIRING_IP_MAX_KEYS) {
+			const oldest = flowBSessions.keys().next().value;
+			if (oldest === undefined) break;
+			flowBSessions.delete(oldest);
+		}
+	}
+	flowBSessions.set(flowBKey, { sessionId, expiresAt });
 	// Pull-only by design: do NOT broadcast unsolicited SSE popup to Device A.
 	return Response.json(
 		{
@@ -446,10 +527,8 @@ export async function handlePairingApprove(
 
 	const { sessionId, encPayload, ephPubA, hasDekPayload, encMetaIv, encMetaCt } = data;
 	const includeDek = hasDekPayload === true;
-	if (includeDek) {
-		const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
-		if (!stepUp.ok) return stepUp.response;
-	}
+	const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
+	if (!stepUp.ok) return stepUp.response;
 	if (
 		typeof sessionId !== 'string' || sessionId.length < 8 ||
 		typeof encPayload !== 'string' || encPayload.length === 0 || encPayload.length > MAX_ENC_PAYLOAD_BYTES ||
@@ -481,10 +560,11 @@ export async function handlePairingApprove(
 			errResp = Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 			return;
 		}
-		if (isTargetDeviceConflict(ctx, auth.token, session.device_id_b, session.device_pub_b)) {
+		const existingDevice = ctx.db.getWikiDevice(auth.token, session.device_id_b);
+		if (existingDevice) {
 			ctx.db.deletePairingSession(sessionId);
 			errResp = Response.json(
-				{ error: 'ETARGETDEVICEREVOKED' },
+				{ error: 'ECONFLICT' },
 				{ headers: ctx.corsHeaders(), status: 409 },
 			);
 			return;
@@ -534,6 +614,7 @@ export async function handlePairingComplete(
 	data: Record<string, unknown>,
 	headers?: Headers,
 	info?: Deno.ServeHandlerInfo,
+	pairingJtiCache?: JtiReplayCache,
 ): Promise<Response> {
 	if (!checkPairingIpRateLimit(ctx, headers, info)) {
 		return Response.json(
@@ -565,11 +646,14 @@ export async function handlePairingComplete(
 	) {
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
+	const replayCache = pairingJtiCache ??
+		(ctx as { pairingJtiReplayCache?: JtiReplayCache }).pairingJtiReplayCache ??
+		ctx.jtiReplayCache;
 	const proofResult = await verifyDeviceProof(
 		proofHeader,
 		current.device_pub_b,
 		proofMeta,
-		ctx.jtiReplayCache,
+		replayCache,
 	);
 	if (!proofResult.ok) {
 		const status = proofResult.reason === 'EPROTO' ? 400 : 401;

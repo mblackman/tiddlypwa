@@ -653,7 +653,9 @@ export async function sendWebPushNotification(
 
 		if (!resp.ok) {
 			const errText = await readCappedText(resp.body, 512);
-			console.warn(`Web Push delivery failed (${resp.status}) for ${parsedEndpoint.origin}: ${errText}`);
+			// deno-lint-ignore no-control-regex
+			const safeErrText = errText.replace(/[\r\n\x00-\x1f\x7f]/g, ' ');
+			console.warn(`Web Push delivery failed (${resp.status}) for ${parsedEndpoint.origin}: ${safeErrText}`);
 		} else {
 			await resp.body?.cancel().catch(() => {});
 		}

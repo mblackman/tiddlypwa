@@ -249,8 +249,10 @@ Deno.test('share routes: viewer headers, non-consuming GET /s/:shareId, and atom
 		assertStringIncludes(viewResp.headers.get('content-security-policy') || '', "default-src 'none'");
 	}
 
-	// First GET /api/shares/:shareId consumes the single view and returns ciphertext
-	const apiResp1 = handlers.handleHttp(new Request(`https://example.test/api/shares/${shareId}`))!;
+	// First POST /api/shares/:shareId consumes the single view and returns ciphertext
+	const apiResp1 = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${shareId}`, { method: 'POST' }),
+	)!;
 	assertEquals(apiResp1.status, 200);
 	assertEquals(apiResp1.headers.get('cache-control'), 'no-store');
 	assertEquals(apiResp1.headers.get('referrer-policy'), 'no-referrer');
@@ -260,8 +262,10 @@ Deno.test('share routes: viewer headers, non-consuming GET /s/:shareId, and atom
 	assertEquals(body1.ct, encodeBase64(ct));
 	assertEquals(body1.remainingViews, 0);
 
-	// Second GET /api/shares/:shareId returns 404 (burned)
-	const apiResp2 = handlers.handleHttp(new Request(`https://example.test/api/shares/${shareId}`))!;
+	// Second POST /api/shares/:shareId returns 404 (burned)
+	const apiResp2 = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${shareId}`, { method: 'POST' }),
+	)!;
 	assertEquals(apiResp2.status, 404);
 
 	// Viewer also returns 404 once burned
@@ -336,13 +340,15 @@ Deno.test('share routes: expiry, revoke, 4 MiB cap, zero plaintext check, and pe
 	assertEquals(listResp.status, 200);
 	assertEquals((await listResp.json()).shares.length, 2);
 
-	// Per-IP rate limit on GET /api/shares/:shareId (limit = 2 per 60s)
+	// Per-IP rate limit on POST /api/shares/:shareId (limit = 2 per 60s)
 	const reqIpA = () =>
 		new Request('https://example.test/api/shares/RevokableShareId123456', {
+			method: 'POST',
 			headers: { 'x-forwarded-for': '203.0.113.10' },
 		});
 	const reqIpB = () =>
 		new Request('https://example.test/api/shares/RevokableShareId123456', {
+			method: 'POST',
 			headers: { 'x-forwarded-for': '203.0.113.20' },
 		});
 	assertEquals(handlers.handleHttp(reqIpA())!.status, 200);
@@ -363,7 +369,11 @@ Deno.test('share routes: expiry, revoke, 4 MiB cap, zero plaintext check, and pe
 	// Advance past expiry of first share (300s)
 	nowMs += 301_000;
 	assertEquals(handlers.handleHttp(new Request('https://example.test/s/ExpiringShareId1234567'))!.status, 404);
-	assertEquals(handlers.handleHttp(new Request('https://example.test/api/shares/ExpiringShareId1234567'))!.status, 404);
+	assertEquals(
+		handlers.handleHttp(new Request('https://example.test/api/shares/ExpiringShareId1234567', { method: 'POST' }))!
+			.status,
+		404,
+	);
 });
 
 Deno.test('scheduler: pruneExpiredShares and runDailyTombstoneMaintenance prune expired shares', () => {
@@ -637,7 +647,7 @@ Deno.test('Phase 3 M2: GET and HEAD /s/:shareId enforce ShareRateLimiter with 42
 	assertEquals(handlers.handleHttp(makeReq('HEAD', '203.0.113.56'))!.status, 200);
 });
 
-Deno.test('Phase 3 H9: GET /api/shares/:missing or expired returns 404 ENOTFOUND with zero fetchAndConsumeShare calls', async () => {
+Deno.test('Phase 3 H9: POST /api/shares/:missing or expired returns 404 ENOTFOUND with zero fetchAndConsumeShare calls', async () => {
 	const store = new InMemoryShareStore();
 	const nowMs = 1_700_000_000_000;
 	const expiredShareId = 'ExpiredNoWriteLock0001';
@@ -678,27 +688,88 @@ Deno.test('Phase 3 H9: GET /api/shares/:missing or expired returns 404 ENOTFOUND
 	});
 
 	// Non-existent shareId -> 404 ENOTFOUND without acquiring write lock
-	const missingResp = handlers.handleHttp(new Request('https://example.test/api/shares/MissingShareId12345678'))!;
+	const missingResp = handlers.handleHttp(
+		new Request('https://example.test/api/shares/MissingShareId12345678', { method: 'POST' }),
+	)!;
 	assertEquals(missingResp.status, 404);
 	assertEquals(await missingResp.json(), { error: 'ENOTFOUND' });
 	assertEquals(consumeCalls, 0);
 
 	// Expired shareId -> 404 ENOTFOUND without acquiring write lock
-	const expiredResp = handlers.handleHttp(new Request(`https://example.test/api/shares/${expiredShareId}`))!;
+	const expiredResp = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${expiredShareId}`, { method: 'POST' }),
+	)!;
 	assertEquals(expiredResp.status, 404);
 	assertEquals(await expiredResp.json(), { error: 'ENOTFOUND' });
 	assertEquals(consumeCalls, 0);
 
 	// Malformed shareId -> 404 ENOTFOUND without acquiring write lock
-	const badFormatResp = handlers.handleHttp(new Request('https://example.test/api/shares/short'))!;
+	const badFormatResp = handlers.handleHttp(
+		new Request('https://example.test/api/shares/short', { method: 'POST' }),
+	)!;
 	assertEquals(badFormatResp.status, 404);
 	assertEquals(await badFormatResp.json(), { error: 'ENOTFOUND' });
 	assertEquals(consumeCalls, 0);
 
 	// Active share DOES invoke fetchAndConsumeShare exactly once
-	const activeResp = handlers.handleHttp(new Request(`https://example.test/api/shares/${activeShareId}`))!;
+	const activeResp = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${activeShareId}`, { method: 'POST' }),
+	)!;
 	assertEquals(activeResp.status, 200);
 	assertEquals(consumeCalls, 1);
+});
+
+Deno.test('M6: GET /api/shares/:shareId returns 405 Allow: POST without consuming one-time share view', async () => {
+	const store = new InMemoryShareStore();
+	const nowMs = 1_700_000_000_000;
+	const shareId = 'OneTimeMethodGuard1234';
+	const iv = new Uint8Array(12).fill(4);
+	const ct = new Uint8Array(48).fill(8);
+
+	const handlers = createShareRouteHandlers({
+		db: store,
+		nowMs: () => nowMs,
+		rateLimiter: new ShareRateLimiter(10, 60_000),
+	});
+	const createResp = handlers.handleRpc('share_create', 'wiki-method-guard', {
+		shareId,
+		iv: encodeBase64(iv),
+		ct: encodeBase64(ct),
+		ttlSeconds: 3600,
+		maxViews: 1,
+	})!;
+	assertEquals(createResp.status, 201);
+
+	// GET (and HEAD) must be rejected with 405 Allow: POST and MUST NOT burn the single view
+	const getResp = handlers.handleHttp(new Request(`https://example.test/api/shares/${shareId}`, { method: 'GET' }))!;
+	assertEquals(getResp.status, 405);
+	assertEquals(getResp.headers.get('allow'), 'POST');
+	assertEquals(getResp.headers.get('cache-control'), 'no-store');
+	assertEquals(store.getShareMeta(shareId, nowMs)?.view_count, 0);
+
+	const headResp = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${shareId}`, { method: 'HEAD' }),
+	)!;
+	assertEquals(headResp.status, 405);
+	assertEquals(headResp.headers.get('allow'), 'POST');
+	assertEquals(store.getShareMeta(shareId, nowMs)?.view_count, 0);
+
+	// Subsequent POST consumes the single view and returns 200 ciphertext
+	const postResp = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${shareId}`, { method: 'POST' }),
+	)!;
+	assertEquals(postResp.status, 200);
+	const postBody = await postResp.json();
+	assertEquals(postBody.shareId, shareId);
+	assertEquals(postBody.iv, encodeBase64(iv));
+	assertEquals(postBody.ct, encodeBase64(ct));
+	assertEquals(postBody.remainingViews, 0);
+
+	// Next POST returns 404 (view is now burned)
+	const burnedResp = handlers.handleHttp(
+		new Request(`https://example.test/api/shares/${shareId}`, { method: 'POST' }),
+	)!;
+	assertEquals(burnedResp.status, 404);
 });
 
 Deno.test('Phase 3 H1: ShareRateLimiter resists 10,001-IP eviction flood and keeps blocked IP blocked', () => {

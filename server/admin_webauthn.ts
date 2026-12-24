@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
 	type AuthenticationResponseJSON,
 	type AuthenticatorTransportFuture,
@@ -9,21 +10,35 @@ import {
 } from '@simplewebauthn/server';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore } from './data.d.ts';
-import { isIpHostname as isIpHostnameProxy, type ProxyConfig, resolveRequestMeta } from './proxy.ts';
+import {
+	hostMatchesConfigured,
+	isIpHostname as isIpHostnameProxy,
+	normalizeAdminHost,
+	normalizeRateLimitIp,
+	type ProxyConfig,
+	resolveClientIpFromHeaders,
+	resolveRequestMeta,
+} from './proxy.ts';
 
 export const ADMIN_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 export const ADMIN_SESSION_MAX_LIFETIME_MS = 8 * 60 * 60 * 1000;
 const ADMIN_SESSION_MAX = 64;
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
-const CHALLENGE_MAX = 64;
+export const CHALLENGE_MAX = 256;
+export const CHALLENGE_MAX_PER_IP = 8;
 const MAX_PASSKEY_LABEL_LEN = 80;
 const ADMIN_USER_ID_CONFIG_KEY = 'admin_webauthn_user_id';
+
+function hashSessionToken(token: string): string {
+	return createHash('sha256').update(token, 'utf8').digest('hex');
+}
 
 type ChallengeEntry = {
 	challenge: string;
 	kind: 'reg' | 'auth';
 	rpID: string;
 	expectedOrigin: string;
+	clientIpKey: string;
 	expiresAt: number;
 };
 
@@ -44,6 +59,7 @@ export function resolveWebAuthnContext(
 	trustProxyOrConfig: boolean | ProxyConfig,
 	trustProxyHops = 1,
 	info?: { remoteAddr?: { hostname?: string } },
+	adminHost?: string | null,
 ): { ok: true; rpID: string; expectedOrigin: string } | { ok: false; error: WebAuthnContextError } {
 	try {
 		new URL(req.url);
@@ -57,6 +73,33 @@ export function resolveWebAuthnContext(
 	const meta = resolveRequestMeta(req, config, info);
 	if (meta.hostInvalid || meta.protoInvalid || !meta.hostname || !meta.origin) {
 		return { ok: false, error: 'EPROTO' };
+	}
+
+	const rawAdminHost = typeof adminHost === 'string' ? adminHost.trim() : '';
+	if (rawAdminHost) {
+		const normalizedAdminHost = normalizeAdminHost(rawAdminHost);
+		if (!normalizedAdminHost) {
+			return { ok: false, error: 'EPROTO' };
+		}
+		if (!hostMatchesConfigured(meta, normalizedAdminHost)) {
+			return { ok: false, error: 'EPROTO' };
+		}
+		const adminHostHostname = new URL(`https://${normalizedAdminHost}`).hostname.toLowerCase();
+		if (isIpHostname(adminHostHostname)) {
+			return { ok: false, error: 'EWEBAUTHNIP' };
+		}
+		if (
+			meta.proto !== 'https' &&
+			adminHostHostname !== 'localhost' &&
+			!adminHostHostname.endsWith('.localhost')
+		) {
+			return { ok: false, error: 'EWEBAUTHNINSECURE' };
+		}
+		return {
+			ok: true,
+			rpID: adminHostHostname,
+			expectedOrigin: `${meta.proto}://${normalizedAdminHost}`,
+		};
 	}
 
 	const hostname = meta.hostname;
@@ -118,17 +161,19 @@ export class AdminSessionStore {
 			if (oldest !== undefined) this.#sessions.delete(oldest);
 		}
 		const bearerToken = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const tokenHash = hashSessionToken(bearerToken);
 		const absoluteExpiresAt = nowMs + this.#maxLifetimeMs;
 		const expiresAt = Math.min(nowMs + this.#idleTtlMs, absoluteExpiresAt);
-		this.#sessions.set(bearerToken, { credId, expiresAt, absoluteExpiresAt });
+		this.#sessions.set(tokenHash, { credId, expiresAt, absoluteExpiresAt });
 		return { bearerToken, expiresAt };
 	}
 
 	verifyAndTouch(token: string, nowMs = Date.now()): boolean {
-		const entry = this.#sessions.get(token);
+		const tokenHash = hashSessionToken(token);
+		const entry = this.#sessions.get(tokenHash);
 		if (!entry) return false;
 		if (entry.expiresAt <= nowMs || entry.absoluteExpiresAt <= nowMs) {
-			this.#sessions.delete(token);
+			this.#sessions.delete(tokenHash);
 			return false;
 		}
 		entry.expiresAt = Math.min(nowMs + this.#idleTtlMs, entry.absoluteExpiresAt);
@@ -136,14 +181,14 @@ export class AdminSessionStore {
 	}
 
 	revokeSession(token: string): boolean {
-		return this.#sessions.delete(token);
+		return this.#sessions.delete(hashSessionToken(token));
 	}
 
 	revokeByCredId(credId: string): number {
 		let count = 0;
-		for (const [token, entry] of this.#sessions) {
+		for (const [tokenHash, entry] of this.#sessions) {
 			if (entry.credId === credId) {
-				this.#sessions.delete(token);
+				this.#sessions.delete(tokenHash);
 				count++;
 			}
 		}
@@ -156,20 +201,22 @@ export class AdminSessionStore {
 	}
 
 	getSessionExpiry(token: string, nowMs = Date.now()): { expiresAt: number; absoluteExpiresAt: number } | null {
-		const entry = this.#sessions.get(token);
+		const tokenHash = hashSessionToken(token);
+		const entry = this.#sessions.get(tokenHash);
 		if (!entry) return null;
 		if (entry.expiresAt <= nowMs || entry.absoluteExpiresAt <= nowMs) {
-			this.#sessions.delete(token);
+			this.#sessions.delete(tokenHash);
 			return null;
 		}
 		return { expiresAt: entry.expiresAt, absoluteExpiresAt: entry.absoluteExpiresAt };
 	}
 
 	revokeAllSessions(exceptToken?: string | null): number {
+		const exceptHash = exceptToken ? hashSessionToken(exceptToken) : null;
 		let count = 0;
-		for (const token of [...this.#sessions.keys()]) {
-			if (exceptToken && token === exceptToken) continue;
-			this.#sessions.delete(token);
+		for (const tokenHash of [...this.#sessions.keys()]) {
+			if (exceptHash && tokenHash === exceptHash) continue;
+			this.#sessions.delete(tokenHash);
 			count++;
 		}
 		return count;
@@ -203,12 +250,47 @@ export class AdminWebAuthnManager {
 		}
 	}
 
-	#storeChallenge(entry: Omit<ChallengeEntry, 'expiresAt'>, nowMs = Date.now()): string {
-		const map = this.#challengeMap(entry.kind);
+	#resolveChallengeIpKey(
+		req: Request,
+		trustProxyOrConfig: boolean | ProxyConfig,
+		trustProxyHops: number,
+		info?: { remoteAddr?: { hostname?: string } },
+		clientIp?: string,
+	): string {
+		let rawIp = typeof clientIp === 'string' ? clientIp.trim() : '';
+		if (!rawIp) {
+			const config: ProxyConfig = typeof trustProxyOrConfig === 'boolean'
+				? { trustProxy: trustProxyOrConfig, trustProxyHops }
+				: trustProxyOrConfig;
+			rawIp = resolveClientIpFromHeaders(
+				req.headers,
+				Boolean(config.trustProxy),
+				info,
+				config.trustProxyHops ?? trustProxyHops,
+				{ proxyMode: config.proxyMode, trustedProxyIps: config.trustedProxyIps },
+			).ip;
+		}
+		return normalizeRateLimitIp(rawIp) || (rawIp === 'local' ? 'local' : 'invalid');
+	}
+
+	#hasChallengeCapacity(kind: 'reg' | 'auth', clientIpKey: string, nowMs = Date.now()): boolean {
+		const map = this.#challengeMap(kind);
 		this.#pruneChallenges(map, nowMs);
-		if (map.size >= CHALLENGE_MAX) {
-			const oldest = map.keys().next().value;
-			if (oldest !== undefined) map.delete(oldest);
+		if (map.size >= CHALLENGE_MAX) return false;
+		let ipCount = 0;
+		for (const existing of map.values()) {
+			if (existing.clientIpKey === clientIpKey) {
+				ipCount++;
+				if (ipCount >= CHALLENGE_MAX_PER_IP) return false;
+			}
+		}
+		return true;
+	}
+
+	#storeChallenge(entry: Omit<ChallengeEntry, 'expiresAt'>, nowMs = Date.now()): string | null {
+		const map = this.#challengeMap(entry.kind);
+		if (!this.#hasChallengeCapacity(entry.kind, entry.clientIpKey, nowMs)) {
+			return null;
 		}
 		const challengeId = encodeBase64Url(crypto.getRandomValues(new Uint8Array(18)));
 		map.set(challengeId, {
@@ -257,13 +339,19 @@ export class AdminWebAuthnManager {
 		trustProxyOrConfig: boolean | ProxyConfig,
 		trustProxyHops = 1,
 		info?: { remoteAddr?: { hostname?: string } },
+		adminHost?: string | null,
+		clientIp?: string,
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateRegistrationOptions>> }
-		| { ok: false; error: WebAuthnContextError; status: number }
+		| { ok: false; error: WebAuthnContextError | 'ERATELIMIT'; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info, adminHost);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
+		}
+		const clientIpKey = this.#resolveChallengeIpKey(req, trustProxyOrConfig, trustProxyHops, info, clientIp);
+		if (!this.#hasChallengeCapacity('reg', clientIpKey)) {
+			return { ok: false, error: 'ERATELIMIT', status: 429 };
 		}
 		const existing = db.listAdminPasskeys();
 		const options = await generateRegistrationOptions({
@@ -287,7 +375,11 @@ export class AdminWebAuthnManager {
 			kind: 'reg',
 			rpID: webauthnCtx.rpID,
 			expectedOrigin: webauthnCtx.expectedOrigin,
+			clientIpKey,
 		});
+		if (!challengeId) {
+			return { ok: false, error: 'ERATELIMIT', status: 429 };
+		}
 		return { ok: true, challengeId, options };
 	}
 
@@ -351,17 +443,23 @@ export class AdminWebAuthnManager {
 		trustProxyOrConfig: boolean | ProxyConfig,
 		trustProxyHops = 1,
 		info?: { remoteAddr?: { hostname?: string } },
+		adminHost?: string | null,
+		clientIp?: string,
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateAuthenticationOptions>> }
-		| { ok: false; error: WebAuthnContextError | 'ENOPASSKEYS'; status: number }
+		| { ok: false; error: WebAuthnContextError | 'ENOPASSKEYS' | 'ERATELIMIT'; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info, adminHost);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
 		}
 		const passkeys = db.listAdminPasskeys();
 		if (passkeys.length === 0) {
 			return { ok: false, error: 'ENOPASSKEYS', status: 404 };
+		}
+		const clientIpKey = this.#resolveChallengeIpKey(req, trustProxyOrConfig, trustProxyHops, info, clientIp);
+		if (!this.#hasChallengeCapacity('auth', clientIpKey)) {
+			return { ok: false, error: 'ERATELIMIT', status: 429 };
 		}
 		const options = await generateAuthenticationOptions({
 			rpID: webauthnCtx.rpID,
@@ -376,7 +474,11 @@ export class AdminWebAuthnManager {
 			kind: 'auth',
 			rpID: webauthnCtx.rpID,
 			expectedOrigin: webauthnCtx.expectedOrigin,
+			clientIpKey,
 		});
+		if (!challengeId) {
+			return { ok: false, error: 'ERATELIMIT', status: 429 };
+		}
 		return { ok: true, challengeId, options };
 	}
 

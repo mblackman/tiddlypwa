@@ -489,7 +489,7 @@ export function handleShareViewerRequest(
 }
 
 /**
- * Public `GET /api/shares/:shareId` ciphertext fetch handler.
+ * Public `POST /api/shares/:shareId` ciphertext fetch handler.
  * Enforces per-IP rate limiting and atomically consumes one view (burn-after-read).
  */
 export function handleShareApiRequest(
@@ -498,10 +498,10 @@ export function handleShareApiRequest(
 	shareId: string,
 	info?: { remoteAddr?: { hostname?: string } },
 ): Response {
-	if (req.method !== 'GET') {
+	if (req.method !== 'POST') {
 		return new Response(null, {
 			status: 405,
-			headers: { ...getShareApiHeaders(), allow: 'GET' },
+			headers: { ...getShareApiHeaders(), allow: 'POST' },
 		});
 	}
 

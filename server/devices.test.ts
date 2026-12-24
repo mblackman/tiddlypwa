@@ -346,12 +346,12 @@ Deno.test('Device revoke: kills target SSE stream, deletes push sub, enforces ED
 		assertEquals(noTicketRes.status, 403);
 		assertEquals((await noTicketRes.json()).error, 'EPAIRINGREQUIRED');
 
-		// Active dev1 mints a single-use pairing ticket for dev2
+		// Active dev1 mints a single-use pairing ticket for dev2 (requires vault-admin step-up)
 		const ticketRes = await postSignedRpc(app, dev1, {
 			op: 'create_pairing_ticket',
 			token,
 			authcode,
-		});
+		}, { includeStepUp: true });
 		assertEquals(ticketRes.status, 200);
 		const pairingTicket = (await ticketRes.json()).ticket as string;
 
@@ -729,7 +729,7 @@ Deno.test('Deploy 2 E2EE ECDH Pairing: Flow A (QR/Code) and Flow B (pull-only), 
 		const encC = await encryptPairingPayload(sideA2.aesKey, `${sessionIdC}:${devC.deviceId}:${devC.publicKey}`, {
 			wikiToken: token,
 		});
-		// Device-only approval (hasDekPayload: false) works without step-up
+		// Device-only approval (hasDekPayload: false) requires vault-admin step-up
 		const approveC = await postSignedRpc(app, devA, {
 			op: 'pairing_approve',
 			token,
@@ -738,7 +738,7 @@ Deno.test('Deploy 2 E2EE ECDH Pairing: Flow A (QR/Code) and Flow B (pull-only), 
 			ephPubA: ephA2.publicKeySpkiB64,
 			encPayload: encC,
 			hasDekPayload: false,
-		});
+		}, { includeStepUp: true });
 		assertEquals(approveC.status, 200);
 
 		const completeCResp = await postSignedRpc(app, devC, {
@@ -929,13 +929,13 @@ Deno.test('verify_auth reports deviceRevoked instead of 403 EDEVICEREVOKED and p
 			assertEquals(reg.status, 200);
 		}
 
-		// Revoke devB without remote wipe
+		// Revoke devB without remote wipe (targeting another device requires vault-admin step-up)
 		const revokeRes = await postSignedRpc(app, devA, {
 			op: 'device_revoke',
 			token,
 			authcode,
 			targetDeviceId: devB.deviceId,
-		});
+		}, { includeStepUp: true });
 		assertEquals(revokeRes.status, 200);
 
 		// verify_auth from revoked devB with correct authcode must return 200 + deviceRevoked: true
@@ -1167,7 +1167,7 @@ Deno.test('Pairing rejects revoked target deviceIdB with 409 ETARGETDEVICEREVOKE
 		assertEquals(claimRevoked.json.error, 'ETARGETDEVICEREVOKED');
 		assertEquals(db.getPairingSession(sessionId)?.status, 'pending');
 
-		// 3. If a session was already claimed before devB was revoked, pairing_approve returns 409 ETARGETDEVICEREVOKED
+		// 3. If a session was already claimed before devC was inserted/revoked, pairing_approve returns 409 ECONFLICT
 		// (NEVER 403 EDEVICEREVOKED), deletes the broken session, and leaves devA active.
 		const devC = await createTestDeviceIdentity('dev_race_c_00003');
 		const ephC = await generateEphemeralEcdhKeyPair();
@@ -1201,9 +1201,9 @@ Deno.test('Pairing rejects revoked target deviceIdB with 409 ETARGETDEVICEREVOKE
 			sessionId,
 			encPayload: 'dummy-enc-payload',
 			hasDekPayload: false,
-		});
+		}, { includeStepUp: true });
 		assertEquals(approveResp.status, 409);
-		assertEquals((await approveResp.json()).error, 'ETARGETDEVICEREVOKED');
+		assertEquals((await approveResp.json()).error, 'ECONFLICT');
 		assertEquals(db.getPairingSession(sessionId), undefined);
 
 		// Device A remains active and can still sync
@@ -1514,6 +1514,322 @@ Deno.test('M2: authenticated RPCs eliminate token-existence oracle on missing or
 			}
 		}
 	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M3: device_register updating an existing non-revoked device requires valid x-tiddlypwa-device-proof', async () => {
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-m3-dev-reg-proof-12345678901234567890';
+		const authcode = 'm3-reg-proof-authcode';
+		db.createWiki(token);
+
+		const dev1 = await createTestDeviceIdentity('dev_m3_proof_001');
+		const origMeta = fakeEncMeta(11);
+		const origPush = 'https://push.example.com/sub/original-1';
+		const newMeta = fakeEncMeta(22);
+		const newPush = 'https://push.example.com/sub/updated-2';
+
+		// Initial registration (without vaultAdminKey yet) succeeds
+		const reg1 = await postSignedRpc(app, dev1, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: dev1.deviceId,
+			publicKey: dev1.publicKey,
+			pushEndpoint: origPush,
+			...origMeta,
+		});
+		assertEquals(reg1.status, 200);
+		assertEquals(db.getWiki(token)?.vault_admin_key, null);
+
+		// 1. Unsigned update attempting to overwrite metadata, pushEndpoint, and bind unset vault_admin_key -> 401 EAUTH
+		const unsignedUpdate = await rpc(app, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: dev1.deviceId,
+			publicKey: dev1.publicKey,
+			vaultAdminKey: dev1.vaultAdminKey,
+			pushEndpoint: newPush,
+			...newMeta,
+		});
+		assertEquals(unsignedUpdate.status, 401);
+		assertEquals(unsignedUpdate.json.error, 'EAUTH');
+
+		// 2. Forged signature from a different keypair claiming dev1.deviceId -> 401 EAUTH
+		const attacker = await createTestDeviceIdentity(dev1.deviceId);
+		const forgedUpdate = await postSignedRpc(app, attacker, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: dev1.deviceId,
+			publicKey: dev1.publicKey,
+			vaultAdminKey: attacker.vaultAdminKey,
+			pushEndpoint: newPush,
+			...newMeta,
+		});
+		assertEquals(forgedUpdate.status, 401);
+		assertEquals((await forgedUpdate.json()).error, 'EAUTH');
+
+		// Original device row and unset vault_admin_key must remain untouched
+		const afterRejected = db.getWikiDevice(token, dev1.deviceId)!;
+		assertEquals(afterRejected.push_endpoint, origPush);
+		assertEquals(encodeBase64(afterRejected.enc_meta_iv!), origMeta.encMetaIv);
+		assertEquals(db.getWiki(token)?.vault_admin_key, null);
+
+		// 3. Properly signed update from dev1 succeeds and applies metadata, pushEndpoint, and unset vault_admin_key
+		const validUpdate = await postSignedRpc(app, dev1, {
+			op: 'device_register',
+			token,
+			authcode,
+			deviceId: dev1.deviceId,
+			publicKey: dev1.publicKey,
+			vaultAdminKey: dev1.vaultAdminKey,
+			pushEndpoint: newPush,
+			...newMeta,
+		});
+		assertEquals(validUpdate.status, 200);
+
+		const afterValid = db.getWikiDevice(token, dev1.deviceId)!;
+		assertEquals(afterValid.push_endpoint, newPush);
+		assertEquals(encodeBase64(afterValid.enc_meta_iv!), newMeta.encMetaIv);
+		assertEquals(db.getWiki(token)?.vault_admin_key, dev1.vaultAdminKey);
+	} finally {
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M3: create_pairing_ticket, pairing_approve (hasDekPayload: false), and cross-device revoke enforce step-up while self-revoke stays allowed', async () => {
+	resetPairingRateLimiterForTest();
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-m3-stepup-policy-12345678901234567890';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		const authcode = 'm3-stepup-authcode';
+		db.createWiki(token);
+
+		const devA = await createTestDeviceIdentity('dev_m3_stepup_a1');
+		const devB = await createTestDeviceIdentity('dev_m3_stepup_b2', devA.vaultAdminKey);
+		const devC = await createTestDeviceIdentity('dev_m3_stepup_c3', devA.vaultAdminKey);
+
+		assertEquals(
+			(await postSignedRpc(app, devA, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: devA.deviceId,
+				publicKey: devA.publicKey,
+				vaultAdminKey: devA.vaultAdminKey,
+			})).status,
+			200,
+		);
+
+		// 1. create_pairing_ticket without step-up -> 403 ESTEPUPREQUIRED; with step-up -> 200
+		const ticketNoStepUp = await postSignedRpc(app, devA, {
+			op: 'create_pairing_ticket',
+			token,
+			authcode,
+		});
+		assertEquals(ticketNoStepUp.status, 403);
+		assertEquals((await ticketNoStepUp.json()).error, 'ESTEPUPREQUIRED');
+
+		const ticketWithStepUp = await postSignedRpc(app, devA, {
+			op: 'create_pairing_ticket',
+			token,
+			authcode,
+		}, { includeStepUp: true });
+		assertEquals(ticketWithStepUp.status, 200);
+		const pairingTicket = (await ticketWithStepUp.json()).ticket as string;
+		assertExists(pairingTicket);
+
+		assertEquals(
+			(await postSignedRpc(app, devB, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: devB.deviceId,
+				publicKey: devB.publicKey,
+				pairingTicket,
+			})).status,
+			200,
+		);
+
+		// 2. pairing_approve (hasDekPayload: false) without step-up -> 403 ESTEPUPREQUIRED; with step-up -> 200
+		const ephC = await generateEphemeralEcdhKeyPair();
+		const reqC = await rpc(app, {
+			op: 'pairing_request_create',
+			halftoken,
+			deviceIdB: devC.deviceId,
+			devicePubB: devC.publicKey,
+			ephPubB: ephC.publicKeySpkiB64,
+			deviceHint: 'M3 StepUp Device C',
+		});
+		assertEquals(reqC.status, 200);
+		const sessionIdC = reqC.json.sessionId as string;
+		const ephA = await generateEphemeralEcdhKeyPair();
+
+		const approveNoStepUp = await postSignedRpc(app, devA, {
+			op: 'pairing_approve',
+			token,
+			authcode,
+			sessionId: sessionIdC,
+			ephPubA: ephA.publicKeySpkiB64,
+			encPayload: 'encrypted-device-only-payload',
+			hasDekPayload: false,
+		});
+		assertEquals(approveNoStepUp.status, 403);
+		assertEquals((await approveNoStepUp.json()).error, 'ESTEPUPREQUIRED');
+
+		const approveWithStepUp = await postSignedRpc(app, devA, {
+			op: 'pairing_approve',
+			token,
+			authcode,
+			sessionId: sessionIdC,
+			ephPubA: ephA.publicKeySpkiB64,
+			encPayload: 'encrypted-device-only-payload',
+			hasDekPayload: false,
+		}, { includeStepUp: true });
+		assertEquals(approveWithStepUp.status, 200);
+
+		// 3. device_revoke targeting another device (wipeRequested: false) without step-up -> 403 ESTEPUPREQUIRED
+		const revokeOtherNoStepUp = await postSignedRpc(app, devA, {
+			op: 'device_revoke',
+			token,
+			authcode,
+			targetDeviceId: devB.deviceId,
+			wipeRequested: false,
+		});
+		assertEquals(revokeOtherNoStepUp.status, 403);
+		assertEquals((await revokeOtherNoStepUp.json()).error, 'ESTEPUPREQUIRED');
+
+		const revokeOtherWithStepUp = await postSignedRpc(app, devA, {
+			op: 'device_revoke',
+			token,
+			authcode,
+			targetDeviceId: devB.deviceId,
+			wipeRequested: false,
+		}, { includeStepUp: true });
+		assertEquals(revokeOtherWithStepUp.status, 200);
+		assertExists(db.getWikiDevice(token, devB.deviceId)?.revoked_at);
+
+		// 4. Self-revocation with wipeRequested: true without step-up -> 403 ESTEPUPREQUIRED
+		const selfWipeNoStepUp = await postSignedRpc(app, devC, {
+			op: 'device_revoke',
+			token,
+			authcode,
+			targetDeviceId: devC.deviceId,
+			wipeRequested: true,
+		});
+		assertEquals(selfWipeNoStepUp.status, 403);
+		assertEquals((await selfWipeNoStepUp.json()).error, 'ESTEPUPREQUIRED');
+
+		// 5. Self-revocation with wipeRequested: false without step-up -> 200
+		const selfRevokeNoStepUp = await postSignedRpc(app, devC, {
+			op: 'device_revoke',
+			token,
+			authcode,
+			targetDeviceId: devC.deviceId,
+			wipeRequested: false,
+		});
+		assertEquals(selfRevokeNoStepUp.status, 200);
+		assertExists(db.getWikiDevice(token, devC.deviceId)?.revoked_at);
+	} finally {
+		resetPairingRateLimiterForTest();
+		app.shutdown();
+		db.close();
+	}
+});
+
+Deno.test('M3: pairing_approve rejects colliding active device_id_b with 409 ECONFLICT and preserves original public_key', async () => {
+	resetPairingRateLimiterForTest();
+	const { db, app } = makeApp();
+	try {
+		const token = 'wiki-m3-pair-collision-1234567890123456789';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
+		const authcode = 'm3-collision-authcode';
+		db.createWiki(token);
+
+		const devA = await createTestDeviceIdentity('dev_m3_coll_a001');
+		const devVictim = await createTestDeviceIdentity('dev_m3_coll_vic2', devA.vaultAdminKey);
+		const devAttackerSameId = await createTestDeviceIdentity(devVictim.deviceId);
+
+		assertEquals(
+			(await postSignedRpc(app, devA, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: devA.deviceId,
+				publicKey: devA.publicKey,
+				vaultAdminKey: devA.vaultAdminKey,
+			})).status,
+			200,
+		);
+
+		// Attacker claims a pairing session with victim's future deviceId before victim registers
+		const ephA = await generateEphemeralEcdhKeyPair();
+		const initRes = await postSignedRpc(app, devA, {
+			op: 'pairing_init',
+			token,
+			authcode,
+			ephPubA: ephA.publicKeySpkiB64,
+		});
+		assertEquals(initRes.status, 200);
+		const sessionId = (await initRes.json()).sessionId as string;
+
+		const ephAttacker = await generateEphemeralEcdhKeyPair();
+		const claimRes = await rpc(app, {
+			op: 'pairing_claim',
+			halftoken,
+			sessionId,
+			deviceIdB: devVictim.deviceId,
+			devicePubB: devAttackerSameId.publicKey,
+			ephPubB: ephAttacker.publicKeySpkiB64,
+			deviceHint: 'Colliding Attacker',
+		});
+		assertEquals(claimRes.status, 200);
+
+		// Legitimate victim registers devVictim with its own genuine public_key before approval runs
+		const ticketRes = await postSignedRpc(app, devA, {
+			op: 'create_pairing_ticket',
+			token,
+			authcode,
+		}, { includeStepUp: true });
+		assertEquals(ticketRes.status, 200);
+		const ticket = (await ticketRes.json()).ticket as string;
+		assertEquals(
+			(await postSignedRpc(app, devVictim, {
+				op: 'device_register',
+				token,
+				authcode,
+				deviceId: devVictim.deviceId,
+				publicKey: devVictim.publicKey,
+				pairingTicket: ticket,
+			})).status,
+			200,
+		);
+
+		// Approving the colliding session must fail with 409 ECONFLICT, delete the session, and keep victim's public_key intact
+		const approveRes = await postSignedRpc(app, devA, {
+			op: 'pairing_approve',
+			token,
+			authcode,
+			sessionId,
+			encPayload: 'collision-test-payload',
+			hasDekPayload: false,
+		}, { includeStepUp: true });
+		assertEquals(approveRes.status, 409);
+		assertEquals((await approveRes.json()).error, 'ECONFLICT');
+		assertEquals(db.getPairingSession(sessionId), undefined);
+
+		const storedVictim = db.getWikiDevice(token, devVictim.deviceId)!;
+		assertEquals(storedVictim.public_key, devVictim.publicKey);
+		assertEquals(storedVictim.revoked_at, null);
+	} finally {
+		resetPairingRateLimiterForTest();
 		app.shutdown();
 		db.close();
 	}

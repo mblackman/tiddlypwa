@@ -595,95 +595,110 @@ Deno.test('ensureDeviceRegistered without explicit pairingTicket still invokes h
 	}
 });
 
-Deno.test('approveActivePairing cancels pairing card without revoking approving Device A on 409 ETARGETDEVICEREVOKED', async () => {
-	const wiki = makeMockWiki();
-	const mackey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-	const deviceAKp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-	const { publicKeySpkiB64: ephPubB } = await generateEphemeralEcdhKeyPair();
-	const server = {
-		url: 'https://sync.example/tid.dly',
-		token: 'full-wiki-token-123456789012345678901234567890',
-		lastSeq: 0,
-	};
-	let deviceACleared = false;
+Deno.test('approveActivePairing cancels pairing card without revoking approving Device A on 409 ETARGETDEVICEREVOKED and 409 ECONFLICT', async () => {
+	for (const errCode of ['ETARGETDEVICEREVOKED', 'ECONFLICT'] as const) {
+		const wiki = makeMockWiki();
+		const mackey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+		const deviceAKp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, [
+			'sign',
+			'verify',
+		]);
+		const { publicKeySpkiB64: ephPubB } = await generateEphemeralEcdhKeyPair();
+		const server = {
+			url: 'https://sync.example/tid.dly',
+			token: 'full-wiki-token-123456789012345678901234567890',
+			lastSeq: 0,
+		};
+		let deviceACleared = false;
+		let stepUpCalled = false;
+		let sawStepUpProofHeader = false;
 
-	const host = {
-		wiki,
-		mackey,
-		deviceRevoked: false,
-		_registeredDeviceServers: new Set([`${server.url}|${server.token}`]),
-		getScopePath: () => '/wiki/',
-		getServerSyncKey: (s: { url: string; token: string }) => `${s.url}|${s.token}`,
-		getPrimarySyncServer: () => Promise.resolve(server),
-		titlehash: () => Promise.resolve(new ArrayBuffer(32)),
-		store: {
-			getDevice: () =>
-				Promise.resolve({
-					deviceId: 'device_a_active_123456',
-					keyPair: deviceAKp,
-					publicKeySpkiB64: 'D'.repeat(80),
-					deviceName: 'Laptop A',
-					platform: 'Chrome on macOS',
-					createdAt: 1000,
-				}),
-			putDevice: () => Promise.resolve(),
-			clearDevice: () => {
-				deviceACleared = true;
-				return Promise.resolve();
+		const host = {
+			wiki,
+			mackey,
+			deviceRevoked: false,
+			_registeredDeviceServers: new Set([`${server.url}|${server.token}`]),
+			getScopePath: () => '/wiki/',
+			getServerSyncKey: (s: { url: string; token: string }) => `${s.url}|${s.token}`,
+			getPrimarySyncServer: () => Promise.resolve(server),
+			titlehash: () => Promise.resolve(new ArrayBuffer(32)),
+			withStepUpBasebits: async (_reason: string, fn: (dek: Uint8Array<ArrayBuffer>) => Promise<unknown>) => {
+				stepUpCalled = true;
+				return await fn(new Uint8Array(new ArrayBuffer(32)).fill(7));
 			},
-		},
-	} as unknown as PwaStorageHost;
-	host.rpcToServer = (srv, payload, opts) => rpcToServer(host, srv, payload, opts);
-
-	const origFetch = globalThis.fetch;
-	globalThis.fetch = (_input, init) => {
-		const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-		if (body.op === 'pairing_status') {
-			return Promise.resolve(
-				new Response(
-					JSON.stringify({
-						ok: true,
-						status: 'claimed',
-						sessionId: 'sess-target-revoked-1234',
-						shortCode: 'WXYZ-1234',
-						ephPubB,
-						deviceIdB: 'revoked_target_b_123456',
-						devicePubB: 'E'.repeat(80),
-						deviceHint: 'Revoked Phone B',
-						expiresAt: Date.now() + 180_000,
+			store: {
+				getDevice: () =>
+					Promise.resolve({
+						deviceId: 'device_a_active_123456',
+						keyPair: deviceAKp,
+						publicKeySpkiB64: 'D'.repeat(80),
+						deviceName: 'Laptop A',
+						platform: 'Chrome on macOS',
+						createdAt: 1000,
 					}),
-					{ status: 200 },
-				),
-			);
-		}
-		if (body.op === 'pairing_approve') {
-			return Promise.resolve(
-				new Response(
-					JSON.stringify({
-						error: 'ETARGETDEVICEREVOKED',
-						message: 'Target device was previously revoked',
-					}),
-					{ status: 409 },
-				),
-			);
-		}
-		return Promise.resolve(new Response('{}', { status: 404 }));
-	};
-	try {
-		wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairApproveCode', text: 'WXYZ-1234' });
-		await lookupPairingCodeForApproval(host);
-		assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWAPairStatus'), 'claimed');
+				putDevice: () => Promise.resolve(),
+				clearDevice: () => {
+					deviceACleared = true;
+					return Promise.resolve();
+				},
+			},
+		} as unknown as PwaStorageHost;
+		host.rpcToServer = (srv, payload, opts) => rpcToServer(host, srv, payload, opts);
 
-		await approveActivePairing(host, { includeDek: false });
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (_input, init) => {
+			const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+			if (body.op === 'pairing_status') {
+				return Promise.resolve(
+					new Response(
+						JSON.stringify({
+							ok: true,
+							status: 'claimed',
+							sessionId: 'sess-target-revoked-1234',
+							shortCode: 'WXYZ-1234',
+							ephPubB,
+							deviceIdB: 'revoked_target_b_123456',
+							devicePubB: 'E'.repeat(80),
+							deviceHint: 'Revoked Phone B',
+							expiresAt: Date.now() + 180_000,
+						}),
+						{ status: 200 },
+					),
+				);
+			}
+			if (body.op === 'pairing_approve') {
+				const hdrs = new Headers(init?.headers);
+				sawStepUpProofHeader = Boolean(hdrs.get('X-TiddlyPWA-Vault-Admin-Proof'));
+				return Promise.resolve(
+					new Response(
+						JSON.stringify({
+							error: errCode,
+							message: 'Target device conflict',
+						}),
+						{ status: 409 },
+					),
+				);
+			}
+			return Promise.resolve(new Response('{}', { status: 404 }));
+		};
+		try {
+			wiki.addTiddler({ title: '$:/temp/TiddlyPWAPairApproveCode', text: 'WXYZ-1234' });
+			await lookupPairingCodeForApproval(host);
+			assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWAPairStatus'), 'claimed');
 
-		assertEquals(host.deviceRevoked, false, 'Approving Device A must NOT be self-revoked on 409 ETARGETDEVICEREVOKED');
-		assertEquals(deviceACleared, false, 'Approving Device A identity must remain intact on 409 ETARGETDEVICEREVOKED');
-		assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWAPairStatus'), 'idle');
-		assert(
-			wiki.getTiddlerText('$:/status/TiddlyPWADevicesNotice').includes('Failed to approve pairing'),
-			'Expected pairing failure notice to be displayed',
-		);
-	} finally {
-		globalThis.fetch = origFetch;
+			await approveActivePairing(host, { includeDek: false });
+
+			assertEquals(stepUpCalled, true, `Expected step-up verification for includeDek: false (${errCode})`);
+			assertEquals(sawStepUpProofHeader, true, `Expected X-TiddlyPWA-Vault-Admin-Proof header (${errCode})`);
+			assertEquals(host.deviceRevoked, false, `Approving Device A must NOT be self-revoked on 409 ${errCode}`);
+			assertEquals(deviceACleared, false, `Approving Device A identity must remain intact on 409 ${errCode}`);
+			assertEquals(wiki.getTiddlerText('$:/status/TiddlyPWAPairStatus'), 'idle');
+			assert(
+				wiki.getTiddlerText('$:/status/TiddlyPWADevicesNotice').includes('Failed to approve pairing'),
+				'Expected pairing failure notice to be displayed',
+			);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
 	}
 });

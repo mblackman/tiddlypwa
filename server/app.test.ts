@@ -4,6 +4,7 @@ import { assert, assertEquals } from '@std/assert';
 import { encodeBase64 } from '@std/encoding/base64';
 import { SQLiteDatastore } from './sqlite.ts';
 import { PREAUTH_MAX_BODY_BYTES, TiddlyPWASyncApp } from './app.ts';
+import { attachRequestProofMeta, computeBodySha256B64Url } from './device_proof.ts';
 import { AdminAuthGuard } from './routes/admin.ts';
 import { IpWindowRateLimiter, type ServerContext } from './routes/context.ts';
 import { PairingIpRateLimiter } from './routes/pairing.ts';
@@ -2009,6 +2010,55 @@ Deno.test('Phase 3 M2: repeated verify_auth 401s, bootstrap.json 404 misses, and
 		assert(Number(events429.headers.get('retry-after')) >= 1);
 	} finally {
 		rlApp.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('L1: app.checkDeviceAuth fails closed with 400 EPROTO when request proof metadata is missing', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const localApp = new TiddlyPWASyncApp(
+		db,
+		'q6kQ8SNKeaVVQDbhb7TgyqdTp8KAO31rU-6AGT1xG0o',
+		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
+	);
+	try {
+		const token = 'wiki-l1-proof-meta-missing-123456789012345';
+		const authcode = 'l1-proof-meta-auth';
+		db.createWiki(token);
+		const dev = await registerTestDevice(localApp, token, authcode);
+		const wiki = db.getWiki(token)!;
+
+		const bodyStr = JSON.stringify({ tiddlypwa: 1, op: 'sync_pull', token, authcode, sinceSeq: 0 });
+		const { headers: rawHeaders } = await buildTestDeviceHeaders(dev, {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: 'sync_pull',
+			bodyStr,
+		});
+
+		// Without attachRequestProofMeta(headers, ...), checkDeviceAuth MUST fail closed with 400 EPROTO
+		const headersWithoutMeta = new Headers(rawHeaders);
+		const missingMetaRes = await localApp.checkDeviceAuth(wiki, { op: 'sync_pull' }, headersWithoutMeta);
+		assertEquals(missingMetaRes.ok, false);
+		if (!missingMetaRes.ok) {
+			assertEquals(missingMetaRes.response.status, 400);
+			assertEquals(await missingMetaRes.response.json(), { error: 'EPROTO' });
+		}
+
+		// Once request proof metadata is attached, the exact same headers verify cleanly
+		attachRequestProofMeta(headersWithoutMeta, {
+			method: 'POST',
+			pathname: '/tid.dly',
+			op: 'sync_pull',
+			bodyHash: computeBodySha256B64Url(bodyStr),
+		});
+		const validRes = await localApp.checkDeviceAuth(wiki, { op: 'sync_pull' }, headersWithoutMeta);
+		assertEquals(validRes.ok, true);
+		if (validRes.ok) {
+			assertEquals(validRes.deviceId, dev.deviceId);
+		}
+	} finally {
+		localApp.shutdown();
 		db.checkpointAndClose();
 	}
 });

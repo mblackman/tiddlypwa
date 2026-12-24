@@ -11,10 +11,14 @@ import {
 	executeWatcherModule,
 	extractJsonLd,
 	isBlockedIp,
+	MAX_STATE_BYTES,
+	MAX_WATCHER_CONCURRENT_FETCHES,
+	MAX_WATCHER_FETCHES_PER_RUN,
 	parseAllowedHosts,
 	parseXml,
 	queryHtml,
 	runSandboxedWatcher,
+	sanitizeWatcherError,
 	serializeWatcherSignablePayload,
 	validateUrlAgainstSsrf,
 	verifyWatcherSignature,
@@ -706,4 +710,396 @@ Deno.test('Batch 5 watcher: caps results at 25 and aborts commit if watcher is d
 	assertEquals(summaryDel.ok, false);
 	assertEquals(summaryDel.patchesStaged, 0);
 	assertEquals(db.listPendingPatches(tok).some((p) => p.watcher_id === 'w-del'), false);
+});
+
+Deno.test('M5: setState atomicity on 64 KiB overflow and bounded httpCache 64 KiB budget', async () => {
+	const utfenc = new TextEncoder();
+
+	// 1. Failed setState exceeding 64 KiB inside try/catch must not corrupt or overwrite valid state
+	const atomicCode = `
+		export async function evaluate(_items, host) {
+			await host.setState('good', 'persisted-value');
+			let caughtNewKey = '';
+			try {
+				await host.setState('oversized', 'x'.repeat(70000));
+			} catch (err) {
+				caughtNewKey = String(err?.message || err);
+			}
+			let caughtOverwrite = '';
+			try {
+				// Multi-byte UTF-8 payload (> 64 KiB in UTF-8 bytes even though < 64k UTF-16 code units)
+				await host.setState('good', '\\u{1F525}'.repeat(20000));
+			} catch (err) {
+				caughtOverwrite = String(err?.message || err);
+			}
+			const afterGood = await host.getState('good');
+			const afterOversized = await host.getState('oversized');
+			return [{
+				itemTitle: JSON.stringify({ caughtNewKey, caughtOverwrite, afterGood, afterOversized }),
+			}];
+		}
+	`;
+	const atomicOut = await runSandboxedWatcher(atomicCode, [], '', {});
+	const report = JSON.parse(atomicOut.results[0].itemTitle || '{}');
+	assert(report.caughtNewKey.includes('64KB'));
+	assert(report.caughtOverwrite.includes('64KB'));
+	assertEquals(report.afterGood, 'persisted-value');
+	assertEquals(report.afterOversized, undefined);
+	assertEquals(atomicOut.nextState.custom?.good, 'persisted-value');
+	assertEquals(atomicOut.nextState.custom?.oversized, undefined);
+	assert(utfenc.encode(JSON.stringify(atomicOut.nextState)).byteLength <= MAX_STATE_BYTES);
+
+	// 2. httpCache respects the same 64 KiB total UTF-8 budget, pruning oldest entries and ignoring oversized single entries
+	const cacheCode = `
+		export async function evaluate(_items, host) {
+			for (let i = 1; i <= 5; i++) {
+				await host.fetch('https://example.com/item/' + i, { cacheKey: 'k' + i });
+			}
+			// Single entry larger than 64 KiB alone must leave existing httpCache intact
+			await host.fetch('https://example.com/huge', { cacheKey: 'huge' });
+			return [];
+		}
+	`;
+	const cacheOut = await runSandboxedWatcher(
+		cacheCode,
+		[],
+		'example.com',
+		{ custom: { existing: 'keep-me' } },
+		{
+			resolveDnsFn: (_, t) => Promise.resolve(t === 'A' ? ['93.184.216.34'] : []),
+			fetchFn: (input) => {
+				const url = String(input);
+				if (url.endsWith('/huge')) {
+					return Promise.resolve(new Response('ok', { status: 200, headers: { etag: '"' + 'h'.repeat(70000) + '"' } }));
+				}
+				return Promise.resolve(new Response('ok', { status: 200, headers: { etag: '"' + 'e'.repeat(20000) + '"' } }));
+			},
+		},
+	);
+	const totalStateBytes = utfenc.encode(JSON.stringify(cacheOut.nextState)).byteLength;
+	assert(totalStateBytes <= MAX_STATE_BYTES, `expected state <= ${MAX_STATE_BYTES}, got ${totalStateBytes}`);
+	assertEquals(cacheOut.nextState.custom?.existing, 'keep-me');
+	assertEquals(cacheOut.nextState.httpCache?.huge, undefined);
+	// Oldest cache entries pruned while newest entries fit within 64 KiB
+	assertEquals(cacheOut.nextState.httpCache?.k1, undefined);
+	assert(cacheOut.nextState.httpCache?.k5 !== undefined);
+});
+
+Deno.test('M5: host.fetch() enforces per-run cap (10) and concurrent cap (2)', async () => {
+	assertEquals(MAX_WATCHER_FETCHES_PER_RUN, 10);
+	assertEquals(MAX_WATCHER_CONCURRENT_FETCHES, 2);
+
+	// 1. Per-run cap: 10 sequential fetches succeed, 11th rejects
+	let perRunFetchCount = 0;
+	const perRunCode = `
+		export async function evaluate(_items, host) {
+			let succeeded = 0;
+			let eleventhError = '';
+			for (let i = 0; i < 11; i++) {
+				try {
+					await host.fetch('https://example.com/page/' + i);
+					succeeded++;
+				} catch (err) {
+					eleventhError = String(err?.message || err);
+				}
+			}
+			return [{ itemTitle: JSON.stringify({ succeeded, eleventhError }) }];
+		}
+	`;
+	const perRunOut = await runSandboxedWatcher(perRunCode, [], 'example.com', {}, {
+		resolveDnsFn: (_, t) => Promise.resolve(t === 'A' ? ['93.184.216.34'] : []),
+		fetchFn: () => {
+			perRunFetchCount++;
+			return Promise.resolve(new Response('ok', { status: 200 }));
+		},
+	});
+	const perRunSummary = JSON.parse(perRunOut.results[0].itemTitle || '{}');
+	assertEquals(perRunSummary.succeeded, MAX_WATCHER_FETCHES_PER_RUN);
+	assertEquals(perRunFetchCount, MAX_WATCHER_FETCHES_PER_RUN);
+	assert(perRunSummary.eleventhError.includes('maximum host.fetch calls per run'));
+
+	// 2. Concurrent cap: 3 simultaneous fetches allow 2 in-flight and reject the 3rd
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const pendingResolvers: Array<() => void> = [];
+	const concurrentCode = `
+		export async function evaluate(_items, host) {
+			const settled = await Promise.allSettled([
+				host.fetch('https://example.com/c1'),
+				host.fetch('https://example.com/c2'),
+				host.fetch('https://example.com/c3'),
+			]);
+			return [{
+				itemTitle: JSON.stringify(settled.map((s) => ({
+					status: s.status,
+					reason: s.status === 'rejected' ? String(s.reason?.message || s.reason) : null,
+				}))),
+			}];
+		}
+	`;
+	const concurrentOut = await runSandboxedWatcher(concurrentCode, [], 'example.com', {}, {
+		resolveDnsFn: (_, t) => Promise.resolve(t === 'A' ? ['93.184.216.34'] : []),
+		fetchFn: () => {
+			inFlight++;
+			if (inFlight > maxInFlight) maxInFlight = inFlight;
+			return new Promise<Response>((resolve) => {
+				const finish = () => {
+					inFlight--;
+					resolve(new Response('ok', { status: 200 }));
+				};
+				pendingResolvers.push(finish);
+				if (pendingResolvers.length === MAX_WATCHER_CONCURRENT_FETCHES) {
+					setTimeout(() => {
+						while (pendingResolvers.length > 0) {
+							pendingResolvers.shift()!();
+						}
+					}, 30);
+				}
+			});
+		},
+	});
+	const settled = JSON.parse(concurrentOut.results[0].itemTitle || '[]') as Array<{
+		status: string;
+		reason: string | null;
+	}>;
+	assertEquals(maxInFlight, MAX_WATCHER_CONCURRENT_FETCHES);
+	const fulfilledCount = settled.filter((s) => s.status === 'fulfilled').length;
+	const rejected = settled.filter((s) => s.status === 'rejected');
+	assertEquals(fulfilledCount, MAX_WATCHER_CONCURRENT_FETCHES);
+	assertEquals(rejected.length, 1);
+	assert(rejected[0].reason?.includes('maximum concurrent host.fetch calls'));
+});
+
+Deno.test('M5: sanitizeWatcherError() and executeWatcherModule() redact internal/private IPs in run_watcher and list_watchers', async () => {
+	const privateIps = ['10.0.0.5', '169.254.169.254', '192.168.1.1', '::1'];
+
+	// 1. Direct sanitizeWatcherError unit checks
+	for (const ip of privateIps) {
+		const ssrfSanitized = sanitizeWatcherError(`SSRF blocked resolved IP "${ip}" for host "www.kobo.com"`);
+		assertEquals(ssrfSanitized, 'Blocked private or non-public network address');
+		assert(!ssrfSanitized.includes(ip));
+
+		const genericSanitized = sanitizeWatcherError(`connect ECONNREFUSED ${ip} while probing host`);
+		assert(!genericSanitized.includes(ip), `expected ${ip} to be redacted in "${genericSanitized}"`);
+		assert(genericSanitized.includes('[redacted-ip]'));
+	}
+	assert(!sanitizeWatcherError('failed connecting to [fc00::1] or ::ffff:127.0.0.1').includes('fc00::1'));
+	assert(!sanitizeWatcherError('failed connecting to [fc00::1] or ::ffff:127.0.0.1').includes('127.0.0.1'));
+	assert(sanitizeWatcherError('a'.repeat(500)).length <= 300);
+
+	// 2. End-to-end via executeWatcherModule, run_watcher, and list_watchers
+	const db = new SQLiteDatastore(':memory:');
+	const app = new TiddlyPWASyncApp(db, '', '');
+	const token = 'wiki-watcher-redact-1234567890123456';
+	const authcode = 'redact-auth-1';
+	db.createWiki(token, 'Redact Wiki');
+	const dev = await registerTestDevice(app, token, authcode);
+	const vapid = await app.ensureVapidKeys();
+
+	const { privateKey, publicKeyB64Url } = await generateEd25519TestKeyPair();
+	const fetchCode = `
+		export async function evaluate(_items, host) {
+			await host.fetch('https://www.kobo.com/internal');
+			return [];
+		}
+	`;
+	const fetchCodeHash = await computeCodeHash(fetchCode);
+	const fetchSig = await signWatcherPayload(privateKey, {
+		watcherId: 'w-ssrf',
+		codeHash: fetchCodeHash,
+		allowedHosts: 'www.kobo.com',
+		scheduleCron: '0 12 * * *',
+		timezone: 'UTC',
+		watchedItems: [],
+	});
+
+	const rawIpThrowCode = `
+		export async function evaluate() {
+			throw new Error('upstream 10.0.0.5 169.254.169.254 192.168.1.1 ::1 refused');
+		}
+	`;
+	const rawIpCodeHash = await computeCodeHash(rawIpThrowCode);
+	const rawIpSig = await signWatcherPayload(privateKey, {
+		watcherId: 'w-rawip',
+		codeHash: rawIpCodeHash,
+		allowedHosts: '',
+		scheduleCron: '0 12 * * *',
+		timezone: 'UTC',
+		watchedItems: [],
+	});
+
+	const syncResp = await postSignedRpc(app, dev, {
+		op: 'sync_watchers',
+		token,
+		authcode,
+		watcherPubKey: publicKeyB64Url,
+		watchers: [
+			{
+				watcherId: 'w-ssrf',
+				codeHash: fetchCodeHash,
+				codeSource: fetchCode,
+				allowedHosts: 'www.kobo.com',
+				scheduleCron: '0 12 * * *',
+				timezone: 'UTC',
+				watchedItems: [],
+				signature: fetchSig,
+			},
+			{
+				watcherId: 'w-rawip',
+				codeHash: rawIpCodeHash,
+				codeSource: rawIpThrowCode,
+				allowedHosts: '',
+				scheduleCron: '0 12 * * *',
+				timezone: 'UTC',
+				watchedItems: [],
+				signature: rawIpSig,
+			},
+		],
+	});
+	assertEquals(syncResp.status, 200);
+
+	// Test executeWatcherModule across each private IPv4 and IPv6 address
+	const ssrfRow = db.getWatcherModule(token, 'w-ssrf')!;
+	for (const ip of privateIps) {
+		const isV6 = ip.includes(':');
+		const summary = await executeWatcherModule(db, ssrfRow, vapid, {
+			resolveDnsFn: (_, recordType) => Promise.resolve(recordType === (isV6 ? 'AAAA' : 'A') ? [ip] : []),
+		});
+		assertEquals(summary.ok, false);
+		assertEquals(summary.error, 'Blocked private or non-public network address');
+		assert(!summary.error?.includes(ip));
+		const stored = db.getWatcherModule(token, 'w-ssrf')!;
+		assertEquals(stored.last_error, 'Blocked private or non-public network address');
+		assert(!stored.last_error?.includes(ip));
+	}
+
+	// Test run_watcher and list_watchers RPC responses for SSRF IP and raw IP error redaction
+	app.resolveDnsFn = (_, recordType) => Promise.resolve(recordType === 'A' ? ['169.254.169.254'] : []);
+	const runSsrfResp = await postSignedRpc(app, dev, {
+		op: 'run_watcher',
+		token,
+		authcode,
+		watcherId: 'w-ssrf',
+	});
+	assertEquals(runSsrfResp.status, 200);
+	const runSsrfJson = await runSsrfResp.json();
+	assertEquals(runSsrfJson.ok, false);
+	assertEquals(runSsrfJson.error, 'Blocked private or non-public network address');
+	for (const ip of privateIps) {
+		assert(!String(runSsrfJson.error).includes(ip));
+	}
+
+	const runRawIpResp = await postSignedRpc(app, dev, {
+		op: 'run_watcher',
+		token,
+		authcode,
+		watcherId: 'w-rawip',
+	});
+	assertEquals(runRawIpResp.status, 200);
+	const runRawIpJson = await runRawIpResp.json();
+	assertEquals(runRawIpJson.ok, false);
+	assert(String(runRawIpJson.error).includes('[redacted-ip]'));
+	for (const ip of privateIps) {
+		assert(!String(runRawIpJson.error).includes(ip));
+	}
+
+	const listResp = await postSignedRpc(app, dev, {
+		op: 'list_watchers',
+		token,
+		authcode,
+	});
+	assertEquals(listResp.status, 200);
+	const listJson = await listResp.json();
+	for (const w of listJson.watchers as Array<{ watcherId: string; lastError: string | null }>) {
+		assert(typeof w.lastError === 'string' && w.lastError.length > 0);
+		for (const ip of privateIps) {
+			assert(!w.lastError.includes(ip), `expected ${ip} absent from list_watchers lastError for ${w.watcherId}`);
+		}
+	}
+
+	db.close(true);
+});
+
+Deno.test('M5: run_watcher enforces per-wiki rate limit (>6 manual runs within 60s returns 429 ERATELIMIT with retry-after)', async () => {
+	const db = new SQLiteDatastore(':memory:');
+	const app = new TiddlyPWASyncApp(db, '', '');
+	const tokenA = 'wiki-watcher-rl-a-123456789012345678';
+	const tokenB = 'wiki-watcher-rl-b-123456789012345678';
+	const authcode = 'rl-auth-1';
+	db.createWiki(tokenA, 'Rate Limit Wiki A');
+	db.createWiki(tokenB, 'Rate Limit Wiki B');
+	const devA = await registerTestDevice(app, tokenA, authcode);
+	const devB = await registerTestDevice(app, tokenB, authcode);
+
+	const noopCode = `export async function evaluate() { return []; }`;
+	const codeHash = await computeCodeHash(noopCode);
+	const registerNoop = async (token: string, dev: Awaited<ReturnType<typeof registerTestDevice>>) => {
+		const { privateKey, publicKeyB64Url } = await generateEd25519TestKeyPair();
+		const signature = await signWatcherPayload(privateKey, {
+			watcherId: 'w-noop',
+			codeHash,
+			allowedHosts: '',
+			scheduleCron: '0 12 * * *',
+			timezone: 'UTC',
+			watchedItems: [],
+		});
+		const resp = await postSignedRpc(app, dev, {
+			op: 'sync_watchers',
+			token,
+			authcode,
+			watcherPubKey: publicKeyB64Url,
+			watchers: [{
+				watcherId: 'w-noop',
+				codeHash,
+				codeSource: noopCode,
+				allowedHosts: '',
+				scheduleCron: '0 12 * * *',
+				timezone: 'UTC',
+				watchedItems: [],
+				signature,
+			}],
+		});
+		assertEquals(resp.status, 200);
+	};
+
+	await registerNoop(tokenA, devA);
+	await registerNoop(tokenB, devB);
+
+	// First 6 manual runs within 60s succeed for wiki A
+	for (let i = 1; i <= 6; i++) {
+		const resp = await postSignedRpc(app, devA, {
+			op: 'run_watcher',
+			token: tokenA,
+			authcode,
+			watcherId: 'w-noop',
+		});
+		assertEquals(resp.status, 200, `expected 200 on manual run #${i}`);
+		const json = await resp.json();
+		assertEquals(json.ok, true);
+	}
+
+	// 7th manual run within 60s returns 429 ERATELIMIT with retry-after header
+	const limitedResp = await postSignedRpc(app, devA, {
+		op: 'run_watcher',
+		token: tokenA,
+		authcode,
+		watcherId: 'w-noop',
+	});
+	assertEquals(limitedResp.status, 429);
+	const retryAfter = Number(limitedResp.headers.get('retry-after'));
+	assert(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60);
+	const limitedJson = await limitedResp.json();
+	assertEquals(limitedJson.error, 'ERATELIMIT');
+
+	// Rate limit is scoped per wiki: wiki B is unaffected
+	const wikiBResp = await postSignedRpc(app, devB, {
+		op: 'run_watcher',
+		token: tokenB,
+		authcode,
+		watcherId: 'w-noop',
+	});
+	assertEquals(wikiBResp.status, 200);
+	assertEquals((await wikiBResp.json()).ok, true);
+
+	db.close(true);
 });

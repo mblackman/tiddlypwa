@@ -7,6 +7,14 @@ import { createZeroPermissionWorker } from './worker_sandbox.ts';
 const utfenc = new TextEncoder();
 const utfdec = new TextDecoder();
 
+export const MAX_WATCHER_FETCHES_PER_RUN = 10;
+export const MAX_WATCHER_CONCURRENT_FETCHES = 2;
+export const MAX_WATCHER_POOL_WAITERS = 32;
+export const WATCHER_POOL_WAIT_TIMEOUT_MS = 15_000;
+export const MAX_STATE_BYTES = 64 * 1024;
+const MAX_WATCHER_ERROR_LENGTH = 300;
+const FORBIDDEN_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export type WatchedItem = {
 	title: string;
 	fields: Record<string, string>;
@@ -62,6 +70,7 @@ export type DnsResolverFn = (hostname: string, recordType: 'A' | 'AAAA') => Prom
 
 export type WatcherRunnerOptions = {
 	timeoutMs?: number;
+	poolWaitTimeoutMs?: number;
 	maxResponseBytes?: number;
 	maxRedirects?: number;
 	fetchFn?: typeof fetch;
@@ -262,6 +271,77 @@ export function isBlockedIp(ip: string): boolean {
 	if (v6[0] === 0x0100 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0) return true;
 
 	return false;
+}
+
+const BRACKETED_IPV6_RE = /\[([0-9a-fA-F:]+(?:\d{1,3}(?:\.\d{1,3}){3})?(?:%[A-Za-z0-9_.-]+)?)\]/g;
+const UNBRACKETED_IPV6_RE =
+	/(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\.\d{1,3}){0,3}(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_])/g;
+const IPV4_LITERAL_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+
+export function sanitizeWatcherError(raw: string): string {
+	let sanitized = (typeof raw === 'string' ? raw : String(raw ?? ''))
+		.replace(/[\r\n\t]+/g, ' ')
+		.replace(/\s{2,}/g, ' ')
+		.trim();
+	if (!sanitized) return '';
+
+	if (/\bSSRF blocked\b/i.test(sanitized)) {
+		return 'Blocked private or non-public network address';
+	}
+
+	sanitized = sanitized
+		.replace(
+			/DNS resolution returned no A\/AAAA records(?:\s+for\s+host\s+"[^"]*")?/gi,
+			'DNS resolution failed for requested host',
+		)
+		.replace(
+			/(?:failed to lookup address information|dns error)[^,;\n]*/gi,
+			'DNS resolution failed',
+		);
+
+	// Redact bracketed IPv6 literals first (including IPv4-mapped IPv6 and zone IDs)
+	sanitized = sanitized.replace(
+		BRACKETED_IPV6_RE,
+		(full, inner: string) => parseIpv6Groups(inner) ? '[redacted-ip]' : full,
+	);
+	// Redact unbracketed IPv6 literals (e.g. ::1, fc00::1, fe80::1%eth0, ::ffff:127.0.0.1)
+	sanitized = sanitized.replace(UNBRACKETED_IPV6_RE, (match) => parseIpv6Groups(match) ? '[redacted-ip]' : match);
+	// Redact raw IPv4 literals (e.g. 10.x.x.x, 172.16-31.x.x, 192.168.x.x, 127.x.x.x, 169.254.x.x)
+	sanitized = sanitized.replace(IPV4_LITERAL_RE, (match) => parseIpv4(match) ? '[redacted-ip]' : match);
+
+	if (sanitized.length > MAX_WATCHER_ERROR_LENGTH) {
+		return sanitized.slice(0, MAX_WATCHER_ERROR_LENGTH - 3) + '...';
+	}
+	return sanitized;
+}
+
+function serializedStateByteLength(state: WatcherState): number {
+	return utfenc.encode(JSON.stringify(state)).byteLength;
+}
+
+function updateHttpCacheBounded(
+	nextState: WatcherState,
+	cacheKey: string,
+	entry: WatcherHttpCacheEntry,
+): void {
+	if (FORBIDDEN_STATE_KEYS.has(cacheKey)) return;
+	const candidateCache: Record<string, WatcherHttpCacheEntry> = {
+		...(nextState.httpCache ?? {}),
+	};
+	// Re-insert so updated key moves to the newest end
+	delete candidateCache[cacheKey];
+	candidateCache[cacheKey] = entry;
+
+	const customPart = nextState.custom ?? {};
+	while (serializedStateByteLength({ httpCache: candidateCache, custom: customPart }) > MAX_STATE_BYTES) {
+		const evictKey = Object.keys(candidateCache).find((k) => k !== cacheKey);
+		if (evictKey === undefined) {
+			// Single cache entry alone pushes total state over MAX_STATE_BYTES; leave existing httpCache untouched
+			return;
+		}
+		delete candidateCache[evictKey];
+	}
+	nextState.httpCache = candidateCache;
 }
 
 export function parseAllowedHosts(allowedHostsRaw: string): Set<string> {
@@ -503,11 +583,10 @@ export async function safeHostFetch(
 					const etag = resp.headers.get('etag') || undefined;
 					const lastModified = resp.headers.get('last-modified') || undefined;
 					if (etag || lastModified) {
-						if (!nextState.httpCache) nextState.httpCache = {};
-						nextState.httpCache[cacheKey] = {
+						updateHttpCacheBounded(nextState, cacheKey, {
 							...(etag ? { etag } : {}),
 							...(lastModified ? { lastModified } : {}),
-						};
+						});
 					}
 				}
 
@@ -951,18 +1030,43 @@ const hostParsers = new Function(
 
 export const { extractJsonLd, decodeHtmlEntities, queryHtml, parseXml } = hostParsers;
 
+type PoolWaiter = {
+	grant: () => void;
+};
+
 const MAX_CONCURRENT_WATCHERS = 2;
 let activeWatcherWorkers = 0;
-const workerWaiters: Array<() => void> = [];
+const workerWaiters: PoolWaiter[] = [];
 const activeWatchers = new Set<string>();
 
-async function acquireWatcherSlot(): Promise<void> {
+async function acquireWatcherSlot(waitTimeoutMs = WATCHER_POOL_WAIT_TIMEOUT_MS): Promise<void> {
 	if (activeWatcherWorkers < MAX_CONCURRENT_WATCHERS) {
 		activeWatcherWorkers++;
 		return;
 	}
-	await new Promise<void>((resolve) => {
-		workerWaiters.push(resolve);
+	if (workerWaiters.length >= MAX_WATCHER_POOL_WAITERS) {
+		throw new Error('Watcher pool saturated');
+	}
+	await new Promise<void>((resolve, reject) => {
+		let done = false;
+		const waiter: PoolWaiter = {
+			grant: () => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				resolve();
+			},
+		};
+		const timer = setTimeout(() => {
+			if (done) return;
+			done = true;
+			const idx = workerWaiters.indexOf(waiter);
+			if (idx !== -1) {
+				workerWaiters.splice(idx, 1);
+			}
+			reject(new Error(`Watcher pool wait timed out after ${waitTimeoutMs}ms`));
+		}, waitTimeoutMs);
+		workerWaiters.push(waiter);
 	});
 }
 
@@ -970,14 +1074,14 @@ function releaseWatcherSlot(): void {
 	const next = workerWaiters.shift();
 	if (next) {
 		// Transfer the active slot directly to the queued waiter so activeWatcherWorkers stays <= MAX_CONCURRENT_WATCHERS
-		next();
+		next.grant();
 	} else {
 		activeWatcherWorkers = Math.max(0, activeWatcherWorkers - 1);
 	}
 }
 
-async function runWatcherInPool<T>(fn: () => Promise<T>): Promise<T> {
-	await acquireWatcherSlot();
+async function runWatcherInPool<T>(fn: () => Promise<T>, waitTimeoutMs?: number): Promise<T> {
+	await acquireWatcherSlot(waitTimeoutMs ?? WATCHER_POOL_WAIT_TIMEOUT_MS);
 	try {
 		return await fn();
 	} finally {
@@ -1000,6 +1104,8 @@ export function runSandboxedWatcher(
 				httpCache: currentState?.httpCache ? structuredClone(currentState.httpCache) : {},
 				custom: currentState?.custom ? structuredClone(currentState.custom) : {},
 			};
+			let fetchCallCount = 0;
+			let inFlightFetches = 0;
 
 			const codeBase64 = encodeBase64(utfenc.encode(codeSource));
 			const moduleDataUrl = `data:application/javascript;base64,${codeBase64}`;
@@ -1131,24 +1237,57 @@ self.onmessage = async (evt) => {
 					try {
 						let result: unknown;
 						if (op === 'fetch') {
-							result = await safeHostFetch(
-								String(args[0] ?? ''),
-								args[1] as { cacheKey?: string; headers?: Record<string, string> } | undefined,
-								allowedHosts,
-								nextState,
-								fetchOptions,
-							);
+							if (fetchCallCount >= MAX_WATCHER_FETCHES_PER_RUN) {
+								throw new Error(`Watcher exceeded maximum host.fetch calls per run (${MAX_WATCHER_FETCHES_PER_RUN})`);
+							}
+							if (inFlightFetches >= MAX_WATCHER_CONCURRENT_FETCHES) {
+								throw new Error(
+									`Watcher exceeded maximum concurrent host.fetch calls (${MAX_WATCHER_CONCURRENT_FETCHES})`,
+								);
+							}
+							fetchCallCount++;
+							inFlightFetches++;
+							try {
+								result = await safeHostFetch(
+									String(args[0] ?? ''),
+									args[1] as { cacheKey?: string; headers?: Record<string, string> } | undefined,
+									allowedHosts,
+									nextState,
+									fetchOptions,
+								);
+							} finally {
+								inFlightFetches = Math.max(0, inFlightFetches - 1);
+							}
 						} else if (op === 'getState') {
 							const k = String(args[0] ?? '');
 							result = nextState.custom?.[k];
 						} else if (op === 'setState') {
 							const k = String(args[0] ?? '');
-							if (!nextState.custom) nextState.custom = {};
-							nextState.custom[k] = args[1];
-							const serialized = JSON.stringify(nextState);
-							if (serialized.length > 65536) {
+							if (FORBIDDEN_STATE_KEYS.has(k)) {
+								throw new Error('Invalid state key');
+							}
+							const candidateCustom: Record<string, unknown> = {
+								...(nextState.custom ?? {}),
+							};
+							if (args[1] === undefined) {
+								delete candidateCustom[k];
+							} else {
+								candidateCustom[k] = args[1];
+							}
+							const candidateState: WatcherState = {
+								httpCache: nextState.httpCache ?? {},
+								custom: candidateCustom,
+							};
+							let candidateBytes: number;
+							try {
+								candidateBytes = serializedStateByteLength(candidateState);
+							} catch (_e) {
+								throw new Error('Watcher state must be JSON-serializable');
+							}
+							if (candidateBytes > MAX_STATE_BYTES) {
 								throw new Error('Watcher state exceeds 64KB limit');
 							}
+							nextState.custom = candidateCustom;
 							result = true;
 						} else {
 							throw new Error(`Unknown host RPC operation: ${op}`);
@@ -1173,8 +1312,7 @@ self.onmessage = async (evt) => {
 				moduleDataUrl,
 				items: watchedItems,
 			});
-		})
-	);
+		}), options?.poolWaitTimeoutMs);
 }
 
 export async function computeDeterministicPatchId(
@@ -1256,7 +1394,8 @@ export async function executeWatcherModule(
 				options,
 			);
 		} catch (err) {
-			const errMsg = String((err as Error)?.message || err);
+			const rawErrMsg = String((err as Error)?.message || err);
+			const errMsg = sanitizeWatcherError(rawErrMsg) || 'Watcher execution failed';
 			// Preserve existing state_json so conditional HTTP cache (ETag/Last-Modified) is NOT advanced on failure
 			const currentRow = db.getWatcherModule(row.token, row.watcher_id);
 			const currentWiki = db.getWiki(row.token);

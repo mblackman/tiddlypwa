@@ -325,11 +325,25 @@ export function runDailyTombstoneMaintenance(db: Datastore, nowMs = Date.now()):
 }
 
 export function startSchedulerLoop(app: TiddlyPWASyncApp, intervalMs = 30_000): { stop: () => void } {
-	let running = false;
+	let notificationsRunning = false;
+	let watchersRunning = false;
 	let lastTombstonePruneMs = 0;
-	const timer = setInterval(async () => {
-		if (running) return;
-		running = true;
+	let stopped = false;
+	let vapidPromise: Promise<VapidKeys> | null = null;
+
+	const getVapid = (): Promise<VapidKeys> => {
+		if (!vapidPromise) {
+			vapidPromise = app.ensureVapidKeys().catch((err) => {
+				vapidPromise = null;
+				throw err;
+			});
+		}
+		return vapidPromise;
+	};
+
+	const runNotificationsTick = async () => {
+		if (stopped || notificationsRunning) return;
+		notificationsRunning = true;
 		try {
 			const nowMs = Date.now();
 			pruneExpiredShares(app.db, nowMs);
@@ -337,26 +351,47 @@ export function startSchedulerLoop(app: TiddlyPWASyncApp, intervalMs = 30_000): 
 				lastTombstonePruneMs = nowMs;
 				runDailyTombstoneMaintenance(app.db, nowMs);
 			}
-			const vapid = await app.ensureVapidKeys();
+			const vapid = await getVapid();
+			if (stopped) return;
 			await tickScheduledNotifications(app.db, vapid, {
 				subject: app.vapidSubject,
 				fetchFn: app.pushFetchFn,
 			});
+		} catch (e) {
+			console.error('Scheduler notification loop error:', e);
+		} finally {
+			notificationsRunning = false;
+		}
+	};
+
+	const runWatchersTick = async () => {
+		if (stopped || watchersRunning) return;
+		watchersRunning = true;
+		try {
+			const vapid = await getVapid();
+			if (stopped) return;
 			await tickWatchers(app.db, vapid, {
 				subject: app.vapidSubject,
 				fetchFn: app.pushFetchFn,
 				watcherFetchFn: app.watcherFetchFn,
 				resolveDnsFn: app.resolveDnsFn,
+				watcherTimeoutMs: app.watcherTimeoutMs,
 			});
 		} catch (e) {
-			console.error('Scheduler loop error:', e);
+			console.error('Scheduler watcher loop error:', e);
 		} finally {
-			running = false;
+			watchersRunning = false;
 		}
+	};
+
+	const timer = setInterval(() => {
+		void runNotificationsTick();
+		void runWatchersTick();
 	}, intervalMs);
 
 	return {
 		stop() {
+			stopped = true;
 			clearInterval(timer);
 		},
 	};

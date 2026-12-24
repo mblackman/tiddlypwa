@@ -16,7 +16,12 @@ import {
 	resolveRequestMeta,
 	sanitizeForwardedPrefix,
 } from './proxy.ts';
-import { resolveListenConfig } from './run.ts';
+import {
+	DEFAULT_SCHEDULER_INTERVAL_MS,
+	MAX_SCHEDULER_INTERVAL_MS,
+	MIN_SCHEDULER_INTERVAL_MS,
+	resolveListenConfig,
+} from './run.ts';
 
 Deno.test('proxy: parseForwardedHeader parses quoted IPv6, IPv4:port, host, proto, and ignores unknown/_obfuscated', () => {
 	const raw =
@@ -687,4 +692,81 @@ Deno.test('run: resolveListenConfig parses PROXY_MODE, TRUST_FORWARDED_*, TRUSTE
 	for (const badPort of ['0', '-5', '70000', 'abc']) {
 		assertThrows(() => resolveListenConfig({}, env({ ADMIN_PORT: badPort })), Error, 'Invalid ADMIN_PORT');
 	}
+});
+
+Deno.test('M7: resolveListenConfig validates PORT, ADMIN_PORT, and SCHEDULER_INTERVAL_MS clamping', () => {
+	const env = (map: Record<string, string>) => (k: string) => map[k];
+
+	// Invalid PORT values (env and CLI) throw clear errors
+	for (const badPort of ['0', '-1', '65536', 'NaN', '80.5', 'abc']) {
+		assertThrows(() => resolveListenConfig({}, env({ PORT: badPort })), Error, 'Invalid PORT');
+		assertThrows(() => resolveListenConfig({ port: badPort }, env({})), Error, 'Invalid PORT');
+	}
+	for (const badNumPort of [0, -1, 65536, Number.NaN, 80.5]) {
+		assertThrows(() => resolveListenConfig({ port: badNumPort }, env({})), Error, 'Invalid PORT');
+	}
+
+	// Invalid ADMIN_PORT values (env and CLI) throw clear errors
+	for (const badAdminPort of ['0', '-1', '65536', 'NaN', '80.5', 'abc']) {
+		assertThrows(() => resolveListenConfig({}, env({ ADMIN_PORT: badAdminPort })), Error, 'Invalid ADMIN_PORT');
+		assertThrows(() => resolveListenConfig({ adminport: badAdminPort }, env({})), Error, 'Invalid ADMIN_PORT');
+	}
+	for (const badNumAdminPort of [0, -1, 65536, Number.NaN, 80.5]) {
+		assertThrows(() => resolveListenConfig({ adminport: badNumAdminPort }, env({})), Error, 'Invalid ADMIN_PORT');
+	}
+
+	// Valid PORT and ADMIN_PORT boundaries succeed
+	assertEquals(resolveListenConfig({}, env({ PORT: '1', ADMIN_PORT: '65535' })).port, 1);
+	assertEquals(resolveListenConfig({}, env({ PORT: '1', ADMIN_PORT: '65535' })).adminPort, 65535);
+
+	// Invalid SCHEDULER_INTERVAL_MS values throw clear errors
+	for (const badInterval of ['0', '-100', 'NaN', 'abc']) {
+		assertThrows(
+			() => resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: badInterval })),
+			Error,
+			'Invalid SCHEDULER_INTERVAL_MS',
+		);
+		assertThrows(
+			() => resolveListenConfig({ schedulerinterval: badInterval }, env({})),
+			Error,
+			'Invalid SCHEDULER_INTERVAL_MS',
+		);
+	}
+	for (const badNumInterval of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+		assertThrows(
+			() => resolveListenConfig({ schedulerinterval: badNumInterval }, env({})),
+			Error,
+			'Invalid SCHEDULER_INTERVAL_MS',
+		);
+	}
+
+	// Default SCHEDULER_INTERVAL_MS and clamping to [MIN_SCHEDULER_INTERVAL_MS, MAX_SCHEDULER_INTERVAL_MS]
+	assertEquals(MIN_SCHEDULER_INTERVAL_MS, 5_000);
+	assertEquals(MAX_SCHEDULER_INTERVAL_MS, 3_600_000);
+	assertEquals(resolveListenConfig({}, env({})).schedulerIntervalMs, DEFAULT_SCHEDULER_INTERVAL_MS);
+	assertEquals(
+		resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '' })).schedulerIntervalMs,
+		DEFAULT_SCHEDULER_INTERVAL_MS,
+	);
+	assertEquals(
+		resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '1' })).schedulerIntervalMs,
+		MIN_SCHEDULER_INTERVAL_MS,
+	);
+	assertEquals(
+		resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '4999' })).schedulerIntervalMs,
+		MIN_SCHEDULER_INTERVAL_MS,
+	);
+	assertEquals(resolveListenConfig({ schedulerinterval: 500 }, env({})).schedulerIntervalMs, MIN_SCHEDULER_INTERVAL_MS);
+	assertEquals(resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '5000' })).schedulerIntervalMs, 5_000);
+	assertEquals(resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '45000' })).schedulerIntervalMs, 45_000);
+	assertEquals(resolveListenConfig({ schedulerinterval: 12345.9 }, env({})).schedulerIntervalMs, 12_345);
+	assertEquals(resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '3600000' })).schedulerIntervalMs, 3_600_000);
+	assertEquals(
+		resolveListenConfig({}, env({ SCHEDULER_INTERVAL_MS: '3600001' })).schedulerIntervalMs,
+		MAX_SCHEDULER_INTERVAL_MS,
+	);
+	assertEquals(
+		resolveListenConfig({ schedulerinterval: 99_999_999 }, env({})).schedulerIntervalMs,
+		MAX_SCHEDULER_INTERVAL_MS,
+	);
 });

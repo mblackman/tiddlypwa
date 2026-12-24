@@ -1,4 +1,4 @@
-import { brotliDecompressSync } from 'node:zlib';
+import { brotliDecompress } from 'node:zlib';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Tiddler } from '../data.d.ts';
@@ -26,6 +26,16 @@ export const DEFAULT_SYNC_PULL_MAX_BYTES = 8 * 1024 * 1024;
 export const MAX_SYNC_PULL_MAX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_INLINE_BLOB_MAX_BYTES = 64 * 1024;
 export const MAX_GET_TIDDLERS = 50;
+const MAX_LEGACY_PLUGINS_DECOMPRESSED_BYTES = 25 * 1024 * 1024;
+
+function brotliDecompressAsync(input: Uint8Array, maxOutputLength: number): Promise<Uint8Array> {
+	return new Promise<Uint8Array>((resolve, reject) => {
+		brotliDecompress(input, { maxOutputLength }, (err, out) => {
+			if (err) reject(err);
+			else resolve(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+		});
+	});
+}
 
 export interface SerializedTiddlerRow {
 	thash: string;
@@ -252,7 +262,7 @@ export async function handleSyncPush(
 				conflicts.push({
 					thash: b64hash,
 					serverRow: current
-						? serializeTiddlerRow(current, { includeBlobs: true, inlineBlobMaxBytes: Infinity })
+						? serializeTiddlerRow(current, { includeBlobs: false, inlineBlobMaxBytes: DEFAULT_INLINE_BLOB_MAX_BYTES })
 						: null,
 				});
 			} else if (res.success) {
@@ -459,8 +469,11 @@ export async function handleGetTiddlers(
 	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
 
-	const { thashes } = data;
-	if (!Array.isArray(thashes) || thashes.length < 1 || thashes.length > MAX_GET_TIDDLERS) {
+	const { thashes, maxBytes } = data;
+	if (
+		!Array.isArray(thashes) || thashes.length < 1 || thashes.length > MAX_GET_TIDDLERS ||
+		(maxBytes !== undefined && (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes < 1))
+	) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
 
@@ -484,9 +497,33 @@ export async function handleGetTiddlers(
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
 
+	const effectiveMaxBytes = Math.min(
+		Math.max(64 * 1024, maxBytes ?? MAX_SYNC_PULL_MAX_BYTES),
+		MAX_SYNC_PULL_MAX_BYTES,
+	);
+	const singleItemCapBytes = Math.ceil(MAX_SYNC_SINGLE_ITEM_DECODED_BYTES * 1.4);
+	const serializeOpts = { includeBlobs: true, inlineBlobMaxBytes: Infinity };
+
 	const rows = ctx.db.getTiddlersByThashes(auth.token, decodedThashes);
-	const tiddlers = rows.map((row) => serializeTiddlerRow(row, { includeBlobs: true, inlineBlobMaxBytes: Infinity }));
-	return Response.json({ tiddlers }, { headers: ctx.corsHeaders(), status: 200 });
+	const tiddlers: SerializedTiddlerRow[] = [];
+	let byteBudget = 0;
+	let truncated = false;
+	for (const row of rows) {
+		const est = estimateRowBytes(row, serializeOpts);
+		if (tiddlers.length === 0 && est > singleItemCapBytes) {
+			truncated = true;
+			break;
+		}
+		if (tiddlers.length > 0 && byteBudget + est > effectiveMaxBytes) {
+			truncated = true;
+			break;
+		}
+		tiddlers.push(serializeTiddlerRow(row, serializeOpts));
+		byteBudget += est;
+	}
+
+	const payload = truncated ? { tiddlers, hasMore: true, truncated: true } : { tiddlers };
+	return Response.json(payload, { headers: ctx.corsHeaders(), status: 200 });
 }
 
 export async function handleVerifyAuth(
@@ -603,7 +640,8 @@ export async function handleGetLegacyPlugins(
 		return Response.json({ plugins: [], count: 0 }, { headers: ctx.corsHeaders(), status: 200 });
 	}
 	try {
-		const rawJson = utfdec.decode(brotliDecompressSync(row.plugins_br));
+		const decompressed = await brotliDecompressAsync(row.plugins_br, MAX_LEGACY_PLUGINS_DECOMPRESSED_BYTES);
+		const rawJson = utfdec.decode(decompressed);
 		const parsed = JSON.parse(rawJson);
 		if (!Array.isArray(parsed)) {
 			return Response.json({ error: 'EINTERNAL' }, { headers: ctx.corsHeaders(), status: 500 });
@@ -649,7 +687,7 @@ export async function handleGetWikiSeed(
 		);
 	}
 	try {
-		const tiddlers = decompressTemplateSeed(seed.seed_br);
+		const tiddlers = await decompressTemplateSeed(seed.seed_br);
 		return Response.json(
 			{
 				hasSeed: true,

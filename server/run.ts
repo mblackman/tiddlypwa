@@ -101,6 +101,10 @@ function parseBoolOption(
 	return false;
 }
 
+export const MIN_SCHEDULER_INTERVAL_MS = 5_000;
+export const MAX_SCHEDULER_INTERVAL_MS = 3_600_000;
+export const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
+
 function parsePositiveNumber(raw: string | number | undefined): number | undefined {
 	if (raw === undefined || raw === null) return undefined;
 	const s = typeof raw === 'string' ? raw.trim() : raw;
@@ -112,6 +116,30 @@ function parsePositiveNumber(raw: string | number | undefined): number | undefin
 function parsePositiveInt(raw: string | number | undefined): number | undefined {
 	const n = parsePositiveNumber(raw);
 	return n !== undefined ? Math.floor(n) : undefined;
+}
+
+function parseValidPort(raw: string | number, name: string): number {
+	const s = typeof raw === 'string' ? raw.trim() : raw;
+	const n = typeof s === 'string' && s === '' ? Number.NaN : Number(s);
+	if (!Number.isInteger(n) || n < 1 || n > 65535) {
+		throw new Error(`Invalid ${name} (${String(raw)}). Must be an integer between 1 and 65535.`);
+	}
+	return n;
+}
+
+function parseSchedulerIntervalMs(raw: string | number | undefined): number {
+	if (raw === undefined || raw === null) return DEFAULT_SCHEDULER_INTERVAL_MS;
+	const s = typeof raw === 'string' ? raw.trim() : raw;
+	if (s === '') return DEFAULT_SCHEDULER_INTERVAL_MS;
+	const n = Number(s);
+	if (!Number.isFinite(n) || n <= 0) {
+		throw new Error(
+			`Invalid SCHEDULER_INTERVAL_MS (${
+				String(raw)
+			}). Must be a positive finite number (clamped to ${MIN_SCHEDULER_INTERVAL_MS}..${MAX_SCHEDULER_INTERVAL_MS} ms).`,
+		);
+	}
+	return Math.min(MAX_SCHEDULER_INTERVAL_MS, Math.max(MIN_SCHEDULER_INTERVAL_MS, Math.floor(n)));
 }
 
 function asTrimmedString(val: unknown): string {
@@ -183,14 +211,10 @@ export function resolveListenConfig(
 		envvar('ALLOW_UNRESTRICTED_ADMIN_PROXY'),
 	);
 
-	const rawAdminPort = args.adminport ?? envvar('ADMIN_PORT');
+	const rawAdminPort = args.adminport !== undefined ? args.adminport : envvar('ADMIN_PORT');
 	let adminPort: number | undefined;
 	if (rawAdminPort !== undefined && rawAdminPort !== null && String(rawAdminPort).trim() !== '') {
-		const parsedAdminPort = parsePositiveInt(rawAdminPort);
-		if (parsedAdminPort === undefined || parsedAdminPort > 65535) {
-			throw new Error(`Invalid ADMIN_PORT (${String(rawAdminPort)}). Must be an integer between 1 and 65535.`);
-		}
-		adminPort = parsedAdminPort;
+		adminPort = parseValidPort(rawAdminPort, 'ADMIN_PORT');
 	}
 	const adminBindHost = asTrimmedString(args.adminbindhost ?? envvar('ADMIN_BIND_HOST')) || '127.0.0.1';
 	const adminSocket = asTrimmedString(args.adminsocket ?? envvar('ADMIN_SOCKET')) || undefined;
@@ -213,9 +237,15 @@ export function resolveListenConfig(
 	const corsOrigin = args.corsorigin !== undefined ? String(args.corsorigin) : envvar('CORS_ORIGIN');
 	const defaultAppDir = asTrimmedString(args.defaultappdir ?? envvar('DEFAULT_APP_DIR')) || 'server/default_app';
 	const baseTemplatePath = asTrimmedString(args.basetemplate ?? envvar('BASE_TEMPLATE_PATH')) || undefined;
-	const schedulerIntervalMs = Number(args.schedulerinterval ?? envvar('SCHEDULER_INTERVAL_MS') ?? 30_000);
+	const rawSchedulerInterval = args.schedulerinterval !== undefined
+		? args.schedulerinterval
+		: envvar('SCHEDULER_INTERVAL_MS');
+	const schedulerIntervalMs = parseSchedulerIntervalMs(rawSchedulerInterval);
 	const socketPath = args.socket !== undefined ? String(args.socket) : envvar('SOCKET');
-	const port = Number(args.port ?? envvar('PORT') ?? 8000);
+	const rawPort = args.port !== undefined ? args.port : envvar('PORT');
+	const port = rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== ''
+		? parseValidPort(rawPort, 'PORT')
+		: 8000;
 	const hostname = args.host !== undefined ? String(args.host) : envvar('HOST');
 
 	return {

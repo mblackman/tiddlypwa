@@ -820,6 +820,8 @@ export async function revokeDevice(
 	const server = await host.getPrimarySyncServer();
 	if (!server || !targetDeviceId) return;
 	const wipeRequested = Boolean(opts.wipeRequested);
+	const currentId = (await ensureLocalDeviceIdentity(host)).deviceId;
+	const needsStepUp = wipeRequested || targetDeviceId !== currentId;
 	const doRevoke = async (stepUpDek?: Uint8Array<ArrayBuffer> | null) => {
 		await rpcToServer(
 			host,
@@ -831,7 +833,6 @@ export async function revokeDevice(
 			},
 			stepUpDek ? { stepUpDek } : {},
 		);
-		const currentId = (await ensureLocalDeviceIdentity(host)).deviceId;
 		if (targetDeviceId === currentId) {
 			await handleDeviceRevoked(host, { wipeRequested });
 			return;
@@ -845,22 +846,24 @@ export async function revokeDevice(
 		});
 	};
 	try {
-		if (wipeRequested) {
+		if (needsStepUp) {
 			if (!host.withStepUpBasebits) {
 				host.wiki.addTiddler({
 					title: '$:/status/TiddlyPWADevicesNotice',
-					text: 'Step-up verification is required for Revoke & Remote Wipe.',
+					text: wipeRequested
+						? 'Step-up verification is required for Revoke & Remote Wipe.'
+						: 'Step-up verification is required to revoke another device.',
 				});
 				return;
 			}
 			const ran = await host.withStepUpBasebits(
-				'revoke and remotely wipe this device',
+				wipeRequested ? 'revoke and remotely wipe this device' : 'revoke another device',
 				async (dek) => await doRevoke(dek),
 			);
 			if (ran === null) {
 				host.wiki.addTiddler({
 					title: '$:/status/TiddlyPWADevicesNotice',
-					text: 'Revoke & Remote Wipe cancelled.',
+					text: wipeRequested ? 'Revoke & Remote Wipe cancelled.' : 'Device revocation cancelled.',
 				});
 			}
 			return;

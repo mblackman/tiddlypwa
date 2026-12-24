@@ -331,12 +331,30 @@ export class AdminAuthGuard {
 		return normalizeRateLimitIp(trimmed) || trimmed || 'local';
 	}
 
-	checkRateLimit(ctx: ServerContext, clientIp: string): Response | null {
+	#isLoopbackIp(rawIp: string): boolean {
+		const trimmed = typeof rawIp === 'string' ? rawIp.trim().toLowerCase() : '';
+		if (!trimmed) return false;
+		if (trimmed === 'local') return true;
+		const bracketEnd = trimmed.startsWith('[') ? trimmed.indexOf(']') : -1;
+		const unwrapped = bracketEnd > 1 ? trimmed.slice(1, bracketEnd) : trimmed;
+		if (unwrapped === '::1' || unwrapped === '0:0:0:0:0:0:0:1' || unwrapped === '::ffff:127.0.0.1') {
+			return true;
+		}
+		const normalized = normalizeRateLimitIp(trimmed);
+		return normalized === '127.0.0.1' || normalized.startsWith('127.');
+	}
+
+	checkRateLimit(
+		ctx: ServerContext,
+		clientIp: string,
+		options?: { exemptFromGlobal?: boolean },
+	): Response | null {
 		const key = this.#rateLimitKey(clientIp);
 		const now = Date.now();
+		const exemptGlobal = options?.exemptFromGlobal === true || this.#isLoopbackIp(clientIp);
 		if (this.#globalFailures.resetAt <= now) {
 			this.#globalFailures = { count: 0, resetAt: 0 };
-		} else if (this.#globalFailures.count >= ADMIN_GLOBAL_RATE_LIMIT_MAX) {
+		} else if (!exemptGlobal && this.#globalFailures.count >= ADMIN_GLOBAL_RATE_LIMIT_MAX) {
 			const retryAfter = String(Math.max(1, Math.ceil((this.#globalFailures.resetAt - now) / 1000)));
 			return Response.json(
 				{ error: 'ERATELIMIT' },
@@ -476,6 +494,7 @@ export async function handleAdminRpc(
 	data: Record<string, unknown>,
 	req: Request,
 	info?: Deno.ServeHandlerInfo,
+	isAdminListener = false,
 ): Promise<Response> {
 	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
 	const proxyInfo = remote ? { remoteAddr: { hostname: remote.hostname } } : undefined;
@@ -491,12 +510,14 @@ export async function handleAdminRpc(
 		proxyMode: ctx.proxyMode,
 		trustedProxyIps: ctx.trustedProxyIps,
 	});
-	const blocked = guard.checkRateLimit(ctx, clientIp);
+	const blocked = guard.checkRateLimit(ctx, clientIp, { exemptFromGlobal: isAdminListener });
 	if (blocked) return blocked;
 
 	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
 
 	if (op === 'admin_passkey_status') {
+		const statusBlocked = guard.checkPasskeyOptionsRateLimit(ctx, clientIp);
+		if (statusBlocked) return statusBlocked;
 		return Response.json(
 			{ passkeyCount: ctx.db.countAdminPasskeys() },
 			{ headers: noStoreHeaders, status: 200 },
@@ -506,9 +527,23 @@ export async function handleAdminRpc(
 	if (op === 'admin_passkey_auth_options') {
 		const optBlocked = guard.checkPasskeyOptionsRateLimit(ctx, clientIp);
 		if (optBlocked) return optBlocked;
-		const res = await webauthn.createAuthenticationOptions(ctx.db, req, proxyConfig, ctx.trustProxyHops, proxyInfo);
+		const res = await webauthn.createAuthenticationOptions(
+			ctx.db,
+			req,
+			proxyConfig,
+			ctx.trustProxyHops,
+			proxyInfo,
+			ctx.adminHost,
+			clientIp,
+		);
 		if (!res.ok) {
-			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+			return Response.json(
+				{ error: res.error },
+				{
+					headers: res.status === 429 ? { ...noStoreHeaders, 'retry-after': '10' } : noStoreHeaders,
+					status: res.status,
+				},
+			);
 		}
 		return Response.json(
 			{ challengeId: res.challengeId, options: res.options },
@@ -524,7 +559,9 @@ export async function handleAdminRpc(
 		}
 		const res = await webauthn.verifyAuthentication(ctx.db, challengeId, response);
 		if (!res.ok) {
-			if (res.status === 401) guard.recordAttempt(clientIp, true);
+			if (res.status === 401 || res.error === 'ECHALLENGEEXPIRED') {
+				guard.recordAttempt(clientIp, true);
+			}
 			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
 		}
 		guard.recordAttempt(clientIp, false);
@@ -565,9 +602,23 @@ export async function handleAdminRpc(
 		const revokedCount = webauthn.sessions.revokeAllSessions(keepCurrent ? bearerToken : null);
 		resp = Response.json({ ok: true, revokedCount }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'admin_passkey_register_options') {
-		const res = await webauthn.createRegistrationOptions(ctx.db, req, proxyConfig, ctx.trustProxyHops, proxyInfo);
+		const res = await webauthn.createRegistrationOptions(
+			ctx.db,
+			req,
+			proxyConfig,
+			ctx.trustProxyHops,
+			proxyInfo,
+			ctx.adminHost,
+			clientIp,
+		);
 		if (!res.ok) {
-			resp = Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
+			resp = Response.json(
+				{ error: res.error },
+				{
+					headers: res.status === 429 ? { ...noStoreHeaders, 'retry-after': '10' } : noStoreHeaders,
+					status: res.status,
+				},
+			);
 		} else {
 			resp = Response.json(
 				{ challengeId: res.challengeId, options: res.options },
@@ -592,7 +643,7 @@ export async function handleAdminRpc(
 			}
 		}
 	} else if (op === 'admin_passkey_list') {
-		const webauthnCtx = resolveWebAuthnContext(req, proxyConfig, ctx.trustProxyHops, proxyInfo);
+		const webauthnCtx = resolveWebAuthnContext(req, proxyConfig, ctx.trustProxyHops, proxyInfo, ctx.adminHost);
 		const sessionExpiry = bearerToken ? webauthn.sessions.getSessionExpiry(bearerToken) : null;
 		const passkeys = ctx.db.listAdminPasskeys().map((p) => ({
 			credId: p.cred_id,
@@ -1172,6 +1223,7 @@ export async function handleAdminBackup(
 	webauthn: AdminWebAuthnManager,
 	req: Request,
 	info?: Deno.ServeHandlerInfo,
+	isAdminListener = false,
 ): Promise<Response> {
 	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
 	if (req.method === 'OPTIONS') {
@@ -1184,7 +1236,7 @@ export async function handleAdminBackup(
 		proxyMode: ctx.proxyMode,
 		trustedProxyIps: ctx.trustedProxyIps,
 	});
-	const blocked = guard.checkRateLimit(ctx, clientIp);
+	const blocked = guard.checkRateLimit(ctx, clientIp, { exemptFromGlobal: isAdminListener });
 	if (blocked) return blocked;
 
 	const bearerToken = parseBearerToken(req.headers);
@@ -1336,6 +1388,7 @@ export async function handleAdminTemplateUpload(
 	webauthn: AdminWebAuthnManager,
 	req: Request,
 	info?: Deno.ServeHandlerInfo,
+	isAdminListener = false,
 ): Promise<Response> {
 	const noStoreHeaders = { ...ctx.corsHeaders(), 'cache-control': 'no-store' };
 	if (req.method === 'OPTIONS') {
@@ -1348,7 +1401,7 @@ export async function handleAdminTemplateUpload(
 		proxyMode: ctx.proxyMode,
 		trustedProxyIps: ctx.trustedProxyIps,
 	});
-	const blocked = guard.checkRateLimit(ctx, clientIp);
+	const blocked = guard.checkRateLimit(ctx, clientIp, { exemptFromGlobal: isAdminListener });
 	if (blocked) {
 		await req.body?.cancel().catch(() => {});
 		return blocked;

@@ -90,6 +90,7 @@ import {
 	handlePairingInit,
 	handlePairingRequestCreate,
 	handlePairingStatus,
+	PAIRING_FLOW_B_IP_MAX_REQS,
 	PairingIpRateLimiter,
 } from './routes/pairing.ts';
 import {
@@ -278,8 +279,14 @@ export class TiddlyPWASyncApp implements ServerContext {
 	get jtiReplayCache(): JtiReplayCache {
 		return this.#jtiReplayCache;
 	}
+	get pairingJtiReplayCache(): JtiReplayCache {
+		return this.#pairingJtiReplayCache;
+	}
 	get pairingRateLimiter(): PairingIpRateLimiter {
 		return this.#pairingRateLimiter;
+	}
+	get pairingFlowBRateLimiter(): PairingIpRateLimiter {
+		return this.#pairingFlowBRateLimiter;
 	}
 	shareRoutes: ReturnType<typeof createShareRouteHandlers>;
 	defaultAppFiles: Map<string, DefaultAppFile> = new Map();
@@ -295,7 +302,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 	#adminWebAuthn: AdminWebAuthnManager;
 	#pairingTickets = new PairingTicketStore();
 	#jtiReplayCache = new JtiReplayCache();
+	#pairingJtiReplayCache = new JtiReplayCache();
 	#pairingRateLimiter = new PairingIpRateLimiter();
+	#pairingFlowBRateLimiter = new PairingIpRateLimiter(PAIRING_FLOW_B_IP_MAX_REQS, 60_000);
 	#wikiAuthFailureLimiter = new IpWindowRateLimiter(WIKI_AUTH_FAILURE_LIMIT, WIKI_AUTH_FAILURE_WINDOW_MS);
 	#halftokenMissLimiter = new IpWindowRateLimiter(HALFTOKEN_MISS_LIMIT, HALFTOKEN_MISS_WINDOW_MS);
 	#sseAuthFailureLimiter = new IpWindowRateLimiter(SSE_AUTH_FAILURE_LIMIT, SSE_AUTH_FAILURE_WINDOW_MS);
@@ -534,7 +543,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 		const corsHeaders = (extra?: Record<string, string>) =>
 			app.#corsHeadersForOrigin(reqOrigin, domainWiki, extra, allowCors);
 		const preflightResp = (methods: string) => app.#preflightRespForOrigin(reqOrigin, domainWiki, methods, allowCors);
-		return {
+		const boundCtx: ServerContext & {
+			pairingJtiReplayCache: JtiReplayCache;
+			pairingFlowBRateLimiter: PairingIpRateLimiter;
+		} = {
 			get db() {
 				return app.db;
 			},
@@ -607,8 +619,14 @@ export class TiddlyPWASyncApp implements ServerContext {
 			get jtiReplayCache() {
 				return app.jtiReplayCache;
 			},
+			get pairingJtiReplayCache() {
+				return app.pairingJtiReplayCache;
+			},
 			get pairingRateLimiter() {
 				return app.pairingRateLimiter;
+			},
+			get pairingFlowBRateLimiter() {
+				return app.pairingFlowBRateLimiter;
 			},
 			get defaultAppFiles() {
 				return app.defaultAppFiles;
@@ -648,6 +666,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			isAdminVerifySaturated: () => app.isAdminVerifySaturated(),
 			adminPasswordCorrect: (atoken) => app.adminPasswordCorrect(atoken),
 		};
+		return boundCtx;
 	}
 
 	async ensureVapidKeys(): Promise<VapidKeys> {
@@ -831,12 +850,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 			};
 		}
 
-		const expectedMeta = getRequestProofMeta(headers) || {
-			method: 'POST',
-			pathname: '/tid.dly',
-			op: typeof data?.op === 'string' ? data.op : '',
-			bodyHash: '',
-		};
+		const expectedMeta = getRequestProofMeta(headers);
+		if (!expectedMeta) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'EPROTO' }, { headers: corsHeadersFn(), status: 400 }),
+			};
+		}
 		const verified = await verifyDeviceProof(proofHeader, device.public_key, expectedMeta, this.#jtiReplayCache);
 		if (!verified.ok) {
 			if (verified.reason === 'ETIMESYNC') {
@@ -1098,6 +1118,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		ctx: ServerContext,
 		req: Request,
 		info?: Deno.ServeHandlerInfo,
+		isAdminListener = false,
 	): Promise<Response> {
 		if (req.method === 'OPTIONS') return ctx.preflightResp('POST, OPTIONS');
 		if (req.method !== 'POST') return this.#methodNotAllowed(ctx, 'POST, OPTIONS');
@@ -1124,7 +1145,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		if (data.tiddlypwa !== 1 || typeof data.op !== 'string' || !data.op || !ADMIN_OPS.has(data.op)) {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
-		return await handleAdminRpc(ctx, this.#adminGuard, this.#adminWebAuthn, data.op, data, req, info);
+		return await handleAdminRpc(ctx, this.#adminGuard, this.#adminWebAuthn, data.op, data, req, info, isAdminListener);
 	}
 
 	async #handleApiEndpoint(
@@ -1346,7 +1367,16 @@ export class TiddlyPWASyncApp implements ServerContext {
 			isAdminEndpoint = isAdminRoute;
 			reqCtx = this.#createRequestContext(reqOrigin, effectiveBasepath, meta, domainWiki, !isAdminRoute);
 
-			resp = await this.#dispatchRequest(reqCtx, effectiveReq, meta, domainWiki, isAdminAllowed, info, shareInfo);
+			resp = await this.#dispatchRequest(
+				reqCtx,
+				effectiveReq,
+				meta,
+				domainWiki,
+				isAdminAllowed,
+				isAdminListener,
+				info,
+				shareInfo,
+			);
 		} catch (err) {
 			const msg = String((err as Error)?.message || err);
 			if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg)) {
@@ -1372,6 +1402,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 		meta: RequestProxyMeta,
 		domainWiki: Wiki | null,
 		isAdminAllowed: boolean,
+		isAdminListener: boolean,
 		info?: Deno.ServeHandlerInfo,
 		shareInfo?: { remoteAddr?: { hostname?: string } },
 	): Promise<Response> {
@@ -1436,21 +1467,35 @@ export class TiddlyPWASyncApp implements ServerContext {
 			if (!isAdminAllowed) {
 				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
 			}
-			return await this.#handleAdminRpcEndpoint(reqCtx, effectiveReq, info);
+			return await this.#handleAdminRpcEndpoint(reqCtx, effectiveReq, info, isAdminListener);
 		}
 
 		if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
 			if (!isAdminAllowed) {
 				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
 			}
-			return await handleAdminBackup(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+			return await handleAdminBackup(
+				reqCtx,
+				this.#adminGuard,
+				this.#adminWebAuthn,
+				effectiveReq,
+				info,
+				isAdminListener,
+			);
 		}
 
 		if (PAT_ADMIN_TEMPLATES.test(effectiveReq.url)) {
 			if (!isAdminAllowed) {
 				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
 			}
-			return await handleAdminTemplateUpload(reqCtx, this.#adminGuard, this.#adminWebAuthn, effectiveReq, info);
+			return await handleAdminTemplateUpload(
+				reqCtx,
+				this.#adminGuard,
+				this.#adminWebAuthn,
+				effectiveReq,
+				info,
+				isAdminListener,
+			);
 		}
 
 		const adminAssetMatch = PAT_ADMIN_ASSET.exec(effectiveReq.url);

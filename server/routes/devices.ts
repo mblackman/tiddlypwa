@@ -1,5 +1,10 @@
 import { encodeBase64Url } from '@std/encoding/base64url';
-import { isValidP256SpkiPublicKey, isValidVaultAdminKeyB64 } from '../device_proof.ts';
+import {
+	getRequestProofMeta,
+	isValidP256SpkiPublicKey,
+	isValidVaultAdminKeyB64,
+	verifyDeviceProof,
+} from '../device_proof.ts';
 import { validatePublicEndpointUrl } from '../watcher_runner.ts';
 import {
 	constantTimeEqual,
@@ -60,6 +65,8 @@ export async function handleCreatePairingTicket(
 ): Promise<Response> {
 	const auth = await requireWikiAndDeviceAuth(ctx, data, headers);
 	if (!auth.ok) return auth.response;
+	const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
+	if (!stepUp.ok) return stepUp.response;
 	const { ticket, expiresAt } = ctx.mintPairingTicket(auth.token);
 	return Response.json(
 		{ ticket, expiresAt },
@@ -126,6 +133,50 @@ export async function handleDeviceRegister(
 		}
 	}
 
+	// Require valid device proof before mutating an existing non-revoked device
+	// (unless re-authenticating during needsReauth with a pairingTicket).
+	let verifiedExistingProof = false;
+	let verifiedExistingPubKey: string | null = null;
+	const existingBefore = ctx.db.getWikiDevice(token, deviceId);
+	if (existingBefore) {
+		if (existingBefore.revoked_at !== null && existingBefore.revoked_at !== undefined) {
+			return Response.json({ error: 'EDEVICEREVOKED' }, { headers: ctx.corsHeaders(), status: 403 });
+		}
+		if (!constantTimeEqual(publicKey, existingBefore.public_key)) {
+			return Response.json({ error: 'EDEVICEREVOKED' }, { headers: ctx.corsHeaders(), status: 403 });
+		}
+		const canSkipProofForReauthTicket = wiki.reauth_required === 1 &&
+			typeof pairingTicket === 'string' && pairingTicket.length > 0;
+		const proofHeader = headers?.get('x-tiddlypwa-device-proof')?.trim();
+		if (!canSkipProofForReauthTicket || proofHeader) {
+			const proofMeta = getRequestProofMeta(headers);
+			if (!proofHeader || !proofMeta) {
+				return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+			}
+			const proofRes = await verifyDeviceProof(
+				proofHeader,
+				existingBefore.public_key,
+				proofMeta,
+				ctx.jtiReplayCache,
+			);
+			if (!proofRes.ok) {
+				if (proofRes.reason === 'ETIMESYNC') {
+					return Response.json(
+						{ error: 'ETIMESYNC' },
+						{ headers: ctx.corsHeaders({ 'x-server-time': String(Date.now()) }), status: 401 },
+					);
+				}
+				const status = proofRes.reason === 'EPROTO' ? 400 : 401;
+				return Response.json({ error: proofRes.reason }, { headers: ctx.corsHeaders(), status });
+			}
+			if (proofRes.claims.dev !== deviceId) {
+				return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+			}
+			verifiedExistingProof = true;
+			verifiedExistingPubKey = existingBefore.public_key;
+		}
+	}
+
 	const nowMs = Date.now();
 	let authFailed = false;
 	let pairingRequired = false;
@@ -148,8 +199,20 @@ export async function handleDeviceRegister(
 				upsertRes = { ok: false, reason: 'revoked' };
 				return;
 			}
-			if (needsReauth && !ctx.consumePairingTicket(pairingTicket, token)) {
-				pairingRequired = true;
+			let usedReauthTicket = false;
+			if (needsReauth) {
+				if (!ctx.consumePairingTicket(pairingTicket, token)) {
+					pairingRequired = true;
+					return;
+				}
+				usedReauthTicket = true;
+			}
+			if (
+				!usedReauthTicket &&
+				(!verifiedExistingProof || !verifiedExistingPubKey ||
+					!constantTimeEqual(verifiedExistingPubKey, existing.public_key))
+			) {
+				authFailed = true;
 				return;
 			}
 		} else {
@@ -272,7 +335,7 @@ export async function handleDeviceRevoke(
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 	}
 	const wantWipe = wipeRequested === true;
-	if (wantWipe) {
+	if (wantWipe || targetDeviceId !== auth.deviceId) {
 		const stepUp = requireVaultAdminStepUp(ctx, auth.wiki, data, auth.proofClaims, headers);
 		if (!stepUp.ok) return stepUp.response;
 	}

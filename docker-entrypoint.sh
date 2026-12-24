@@ -1,6 +1,9 @@
 #!/bin/sh
 set -e
 
+SYNC_ALLOWED_ENV="PORT,HOST,SOCKET,DB_PATH,BASE_PATH,VAPID_SUBJECT,CORS_ORIGIN,TRUST_PROXY,TRUST_PROXY_HOPS,PROXY_MODE,TRUST_FORWARDED_HOST,TRUST_FORWARDED_PREFIX,TRUSTED_PROXY_IPS,ADMIN_HOST,ADMIN_PORT,ADMIN_BIND_HOST,ADMIN_SOCKET,STRICT_HOST_ROUTING,DISABLE_ADMIN,PUBLIC_ONLY,ALLOW_UNRESTRICTED_ADMIN_PROXY,MAX_BODY_BYTES,MAX_SSE_PER_WIKI,MAX_SSE_TOTAL,SCHEDULER_INTERVAL_MS,BASE_TEMPLATE_PATH,DEFAULT_APP_DIR,ADMIN_PASSWORD_HASH,ADMIN_PASSWORD_SALT,TMPDIR,DENO_DIR"
+OPS_ALLOWED_ENV="DB_PATH,TMPDIR,DENO_DIR"
+
 run_sync_server() {
 	DB_DIR=$(dirname "${DB_PATH:-/data/pwa.db}")
 	READ_DIRS="/app,/data,/deno-dir,${DB_DIR}"
@@ -10,11 +13,19 @@ run_sync_server() {
 		READ_DIRS="${READ_DIRS},${SOCK_DIR}"
 		WRITE_DIRS="${WRITE_DIRS},${SOCK_DIR}"
 	fi
+	if [ -n "${ADMIN_SOCKET:-}" ]; then
+		ADMIN_SOCK_DIR=$(dirname "${ADMIN_SOCKET}")
+		READ_DIRS="${READ_DIRS},${ADMIN_SOCK_DIR}"
+		WRITE_DIRS="${WRITE_DIRS},${ADMIN_SOCK_DIR}"
+	fi
 	if [ -n "${BASE_TEMPLATE_PATH:-}" ]; then
 		TPL_DIR=$(dirname "${BASE_TEMPLATE_PATH}")
 		READ_DIRS="${READ_DIRS},${TPL_DIR}"
 	fi
-	exec deno run --unstable-worker-options --allow-net --allow-env --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
+	if [ -n "${DEFAULT_APP_DIR:-}" ]; then
+		READ_DIRS="${READ_DIRS},${DEFAULT_APP_DIR}"
+	fi
+	exec deno run --unstable-worker-options --allow-net --allow-env="${SYNC_ALLOWED_ENV}" --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
 }
 
 run_ops_cli() {
@@ -50,7 +61,7 @@ run_ops_cli() {
 	if [ -n "$NEEDS_VACUUM" ]; then
 		exec deno run --allow-all server/run.ts "$@"
 	fi
-	exec deno run --allow-env --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
+	exec deno run --allow-env="${OPS_ALLOWED_ENV}" --allow-read="${READ_DIRS}" --allow-write="${WRITE_DIRS}" server/run.ts "$@"
 }
 
 # If no arguments or first argument is 'server/run.ts'

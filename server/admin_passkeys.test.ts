@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { assert, assertEquals } from '@std/assert';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import * as argon from 'argon2ian';
-import { resolveWebAuthnContext } from './admin_webauthn.ts';
+import { AdminSessionStore, CHALLENGE_MAX, CHALLENGE_MAX_PER_IP, resolveWebAuthnContext } from './admin_webauthn.ts';
 import { TiddlyPWASyncApp } from './app.ts';
 import { renderHomePage } from './pages.ts';
 import { b64urlToBuf, bufToB64url, formatBytes, isIpHost, maskToken, wikiLaunchUrl } from '../src/admin/pure.ts';
@@ -755,9 +756,9 @@ Deno.test('Admin Passkey: absolute max lifetime cap, duplicate/limit errors, and
 		assertEquals(overResp.status, 429);
 		assertEquals((await overResp.json()).error, 'ELIMIT');
 
-		// Per-IP rate limit on unauthenticated admin_passkey_auth_options
+		// Per-IP active challenge cap on unauthenticated admin_passkey_auth_options (CHALLENGE_MAX_PER_IP = 8)
 		const attackerHeaders = { 'x-forwarded-for': '203.0.113.77' };
-		for (let i = 0; i < 15; i++) {
+		for (let i = 0; i < CHALLENGE_MAX_PER_IP; i++) {
 			const r = await postAdmin(app, { op: 'admin_passkey_auth_options' }, { headers: attackerHeaders });
 			assertEquals(r.status, 200);
 		}
@@ -840,6 +841,338 @@ Deno.test('Admin Passkeys: rename, Signal API metadata in list, and admin_logout
 		assertEquals(logoutAllResp.status, 200);
 		assertEquals((await logoutAllResp.json()).ok, true);
 	} finally {
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('M6: WebAuthn rpID and expectedOrigin are strictly pinned to ADMIN_HOST', async () => {
+	// 1. Direct resolveWebAuthnContext pinning checks
+	const matchingHttpsReq = new Request('http://127.0.0.1:8000/api/admin/rpc', {
+		headers: {
+			'host': 'admin.example.com',
+			'x-forwarded-proto': 'https',
+		},
+	});
+	assertEquals(
+		resolveWebAuthnContext(
+			matchingHttpsReq,
+			{ trustProxy: true, trustProxyHops: 1 },
+			1,
+			undefined,
+			'admin.example.com',
+		),
+		{ ok: true, rpID: 'admin.example.com', expectedOrigin: 'https://admin.example.com' },
+	);
+
+	// Mismatched host rejected with EPROTO
+	const mismatchedHostReq = new Request('https://evil.example.com/api/admin/rpc', {
+		headers: {
+			'host': 'evil.example.com',
+			'x-forwarded-host': 'evil.example.com',
+			'x-forwarded-proto': 'https',
+		},
+	});
+	assertEquals(
+		resolveWebAuthnContext(
+			mismatchedHostReq,
+			{ trustProxy: true, trustProxyHops: 1, trustForwardedHost: true },
+			1,
+			undefined,
+			'admin.example.com',
+		),
+		{ ok: false, error: 'EPROTO' },
+	);
+
+	// Non-HTTPS on non-localhost ADMIN_HOST rejected with EWEBAUTHNINSECURE
+	const insecureReq = new Request('http://admin.example.com/api/admin/rpc', {
+		headers: { 'host': 'admin.example.com' },
+	});
+	assertEquals(
+		resolveWebAuthnContext(insecureReq, false, 1, undefined, 'admin.example.com'),
+		{ ok: false, error: 'EWEBAUTHNINSECURE' },
+	);
+
+	// Localhost ADMIN_HOST allowed over HTTP
+	const localhostReq = new Request('http://localhost:8000/api/admin/rpc', {
+		headers: { 'host': 'localhost:8000' },
+	});
+	assertEquals(
+		resolveWebAuthnContext(localhostReq, false, 1, undefined, 'localhost:8000'),
+		{ ok: true, rpID: 'localhost', expectedOrigin: 'http://localhost:8000' },
+	);
+
+	// 2. End-to-end admin RPC enforcement with adminHost configured
+	const { db, app, adminToken } = createAdminApp({
+		trustProxy: true,
+		adminHost: 'admin.example.com',
+	});
+	try {
+		// Insecure HTTP to admin.example.com fails closed with 400 EWEBAUTHNINSECURE
+		const insecureOpt = await postAdmin(
+			app,
+			{ op: 'admin_passkey_register_options', atoken: adminToken },
+			{ url: 'http://admin.example.com/api/admin/rpc', headers: { 'x-forwarded-proto': 'http' } },
+		);
+		assertEquals(insecureOpt.status, 400);
+		assertEquals((await insecureOpt.json()).error, 'EWEBAUTHNINSECURE');
+
+		// Valid HTTPS to pinned ADMIN_HOST succeeds with pinned rpID
+		const validOpt = await postAdmin(
+			app,
+			{ op: 'admin_passkey_register_options', atoken: adminToken },
+			{ url: 'https://admin.example.com/api/admin/rpc', headers: { 'x-forwarded-proto': 'https' } },
+		);
+		assertEquals(validOpt.status, 200);
+		assertEquals((await validOpt.json()).options.rp.id, 'admin.example.com');
+	} finally {
+		app.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('M6: live WebAuthn challenges are never FIFO-evicted at per-IP (8) or global (256) cap', async () => {
+	const { db, app, adminToken } = createAdminApp({
+		trustProxy: true,
+		adminHost: 'wiki.example.com',
+	});
+	try {
+		// Register a software authenticator passkey first
+		const regOptResp = await postAdmin(app, { op: 'admin_passkey_register_options', atoken: adminToken });
+		assertEquals(regOptResp.status, 200);
+		const regOpt = await regOptResp.json();
+		const authn = await createSoftwareAuthenticator();
+		const regResp = await authn.makeRegistrationResponse(
+			regOpt.options.challenge,
+			'wiki.example.com',
+			'https://wiki.example.com',
+		);
+		assertEquals(
+			(await postAdmin(app, {
+				op: 'admin_passkey_register_verify',
+				atoken: adminToken,
+				challengeId: regOpt.challengeId,
+				response: regResp,
+			})).status,
+			201,
+		);
+
+		// 1. Legitimate admin creates an active auth challenge from victim IP
+		const victimIp = '203.0.113.10';
+		const victimOptResp = await postAdmin(
+			app,
+			{ op: 'admin_passkey_auth_options' },
+			{ headers: { 'x-forwarded-for': victimIp } },
+		);
+		assertEquals(victimOptResp.status, 200);
+		const victimOpt = await victimOptResp.json();
+
+		// 2. Per-IP cap (CHALLENGE_MAX_PER_IP = 8): 7 more from same IP succeed, 9th fails closed with 429 ERATELIMIT
+		for (let i = 1; i < CHALLENGE_MAX_PER_IP; i++) {
+			const r = await postAdmin(
+				app,
+				{ op: 'admin_passkey_auth_options' },
+				{ headers: { 'x-forwarded-for': victimIp } },
+			);
+			assertEquals(r.status, 200);
+		}
+		const perIpBlocked = await postAdmin(
+			app,
+			{ op: 'admin_passkey_auth_options' },
+			{ headers: { 'x-forwarded-for': victimIp } },
+		);
+		assertEquals(perIpBlocked.status, 429);
+		assertEquals((await perIpBlocked.json()).error, 'ERATELIMIT');
+
+		// 3. Global cap (CHALLENGE_MAX = 256): fill remaining slots across distinct IPs
+		let filled = CHALLENGE_MAX_PER_IP;
+		for (let ipIdx = 0; filled < CHALLENGE_MAX; ipIdx++) {
+			const ip = `198.51.${Math.floor(ipIdx / 250)}.${(ipIdx % 250) + 1}`;
+			for (let j = 0; j < CHALLENGE_MAX_PER_IP && filled < CHALLENGE_MAX; j++) {
+				const r = await postAdmin(
+					app,
+					{ op: 'admin_passkey_auth_options' },
+					{ headers: { 'x-forwarded-for': ip } },
+				);
+				assertEquals(r.status, 200);
+				filled++;
+			}
+		}
+
+		// 257th active challenge from a fresh IP fails closed with 429 ERATELIMIT
+		const globalBlocked = await postAdmin(
+			app,
+			{ op: 'admin_passkey_auth_options' },
+			{ headers: { 'x-forwarded-for': '203.0.113.250' } },
+		);
+		assertEquals(globalBlocked.status, 429);
+		assertEquals((await globalBlocked.json()).error, 'ERATELIMIT');
+
+		// 4. Victim's original active challenge was NOT evicted and still verifies cleanly
+		const victimAssertion = await authn.makeAuthenticationResponse(
+			victimOpt.options.challenge,
+			'wiki.example.com',
+			'https://wiki.example.com',
+		);
+		const verifyResp = await postAdmin(
+			app,
+			{
+				op: 'admin_passkey_auth_verify',
+				challengeId: victimOpt.challengeId,
+				response: victimAssertion,
+			},
+			{ headers: { 'x-forwarded-for': victimIp } },
+		);
+		assertEquals(verifyResp.status, 200);
+		const verifyJson = await verifyResp.json();
+		assert(typeof verifyJson.bearerToken === 'string' && verifyJson.bearerToken.length > 20);
+	} finally {
+		app.shutdown();
+		db.checkpointAndClose();
+	}
+});
+
+Deno.test('L1: AdminSessionStore hashes bearer tokens and does not retain raw tokens', () => {
+	const store = new AdminSessionStore(60_000, 300_000);
+	const now = 1_700_000_000_000;
+	const s1 = store.mintSession('cred-hash-1', now);
+	const s2 = store.mintSession('cred-hash-2', now);
+
+	// Internal representation does not expose raw bearer tokens
+	const inspected = Deno.inspect(store, { showHidden: true, depth: 5 });
+	assertEquals(inspected.includes(s1.bearerToken), false);
+	assertEquals(inspected.includes(s2.bearerToken), false);
+
+	// Lookup hashes input rather than accepting raw SHA-256 hex digest directly
+	const s1Sha256Hex = createHash('sha256').update(s1.bearerToken, 'utf8').digest('hex');
+	assertEquals(store.verifyAndTouch(s1Sha256Hex, now + 100), false);
+	assertEquals(store.verifyAndTouch(s1.bearerToken, now + 100), true);
+	assert(store.getSessionExpiry(s1.bearerToken, now + 100) !== null);
+
+	// revokeAllSessions(exceptToken) keeps only the matching hashed token
+	const revoked = store.revokeAllSessions(s1.bearerToken);
+	assertEquals(revoked, 1);
+	assertEquals(store.verifyAndTouch(s2.bearerToken, now + 200), false);
+	assertEquals(store.verifyAndTouch(s1.bearerToken, now + 200), true);
+
+	// revokeSession invalidates via hash lookup
+	assertEquals(store.revokeSession(s1.bearerToken), true);
+	assertEquals(store.verifyAndTouch(s1.bearerToken, now + 300), false);
+	assertEquals(store.getActiveSessionCount(now + 300), 0);
+});
+
+Deno.test('M6: admin_passkey_status rate limit, ECHALLENGEEXPIRED failure tracking, and loopback/adminListener global lockout exemption', async () => {
+	const { db, app, adminToken } = createAdminApp({
+		trustProxy: true,
+		adminHost: 'wiki.example.com',
+	});
+	try {
+		// 1. admin_passkey_status is rate-limited per IP (15/min)
+		const statusIp = '203.0.113.40';
+		for (let i = 0; i < 15; i++) {
+			const r = await postAdmin(
+				app,
+				{ op: 'admin_passkey_status' },
+				{ headers: { 'x-forwarded-for': statusIp } },
+			);
+			assertEquals(r.status, 200);
+		}
+		const statusBlocked = await postAdmin(
+			app,
+			{ op: 'admin_passkey_status' },
+			{ headers: { 'x-forwarded-for': statusIp } },
+		);
+		assertEquals(statusBlocked.status, 429);
+		assertEquals((await statusBlocked.json()).error, 'ERATELIMIT');
+		assert(Number(statusBlocked.headers.get('retry-after')) >= 1);
+
+		// Separate IP is unaffected by statusIp's rate limit
+		const otherIpStatus = await postAdmin(
+			app,
+			{ op: 'admin_passkey_status' },
+			{ headers: { 'x-forwarded-for': '203.0.113.41' } },
+		);
+		assertEquals(otherIpStatus.status, 200);
+
+		// 2. admin_passkey_auth_verify 400 ECHALLENGEEXPIRED increments per-IP failure tracking
+		const expiredProbeIp = '203.0.113.42';
+		for (let i = 0; i < 5; i++) {
+			const r = await postAdmin(
+				app,
+				{
+					op: 'admin_passkey_auth_verify',
+					challengeId: `expired-or-missing-challenge-${i}`,
+					response: { id: 'cred-1' },
+				},
+				{ headers: { 'x-forwarded-for': expiredProbeIp } },
+			);
+			assertEquals(r.status, 400);
+			assertEquals((await r.json()).error, 'ECHALLENGEEXPIRED');
+		}
+		const lockedAfterExpired = await postAdmin(
+			app,
+			{
+				op: 'admin_passkey_auth_verify',
+				challengeId: 'expired-or-missing-challenge-6',
+				response: { id: 'cred-1' },
+			},
+			{ headers: { 'x-forwarded-for': expiredProbeIp } },
+		);
+		assertEquals(lockedAfterExpired.status, 429);
+		assertEquals((await lockedAfterExpired.json()).error, 'ERATELIMIT');
+
+		// 3. Trigger global failure lockout (30 total failures: 5 from expiredProbeIp above + 25 across 5 remote IPs)
+		for (let ip = 1; ip <= 5; ip++) {
+			const attackerIp = `198.51.100.${ip}`;
+			for (let attempt = 0; attempt < 5; attempt++) {
+				const r = await postAdmin(
+					app,
+					{ op: 'list' },
+					{ bearerToken: 'invalid-bearer-token', headers: { 'x-forwarded-for': attackerIp } },
+				);
+				assertEquals(r.status, 401);
+			}
+		}
+
+		// Fresh remote IP is blocked by global lockout
+		const remoteBlocked = await postAdmin(
+			app,
+			{ op: 'list', atoken: adminToken },
+			{ headers: { 'x-forwarded-for': '198.51.100.99' } },
+		);
+		assertEquals(remoteBlocked.status, 429);
+		assertEquals((await remoteBlocked.json()).error, 'ERATELIMIT');
+
+		// Loopback IPs (127.0.0.1 and ::1) are exempted from global lockout
+		const loopbackV4Ok = await postAdmin(
+			app,
+			{ op: 'list', atoken: adminToken },
+			{ headers: { 'x-forwarded-for': '127.0.0.1' } },
+		);
+		assertEquals(loopbackV4Ok.status, 200);
+
+		const loopbackV6Ok = await postAdmin(
+			app,
+			{ op: 'list', atoken: adminToken },
+			{ headers: { 'x-forwarded-for': '::1' } },
+		);
+		assertEquals(loopbackV6Ok.status, 200);
+
+		// Dedicated adminListener is also exempted from global lockout even for remote IPs
+		const adminListenerOk = await app.handle(
+			new Request('https://wiki.example.com/api/admin/rpc', {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'x-forwarded-for': '198.51.100.99',
+				},
+				body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: adminToken }),
+			}),
+			undefined,
+			{ adminListener: true },
+		);
+		assertEquals(adminListenerOk.status, 200);
+	} finally {
+		app.shutdown();
 		db.checkpointAndClose();
 	}
 });

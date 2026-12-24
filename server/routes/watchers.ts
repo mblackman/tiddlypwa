@@ -1,12 +1,96 @@
 import { decodeBase64Url } from '@std/encoding/base64url';
+import type { Datastore } from '../data.d.ts';
 import {
 	canonicalizeWatchedItems,
 	computeCodeHash,
 	executeWatcherModule,
+	sanitizeWatcherError,
 	verifyWatcherSignature,
 	type WatchedItem,
 } from '../watcher_runner.ts';
 import { constantTimeEqual, requireWikiAndDeviceAuth, type ServerContext } from './context.ts';
+
+export const WATCHER_RUN_RATE_LIMIT_MAX = 6;
+export const WATCHER_RUN_RATE_LIMIT_WINDOW_MS = 60_000;
+export const WATCHER_RUN_RATE_LIMIT_MAX_KEYS = 4096;
+
+export class WatcherRunRateLimiter {
+	#buckets = new Map<string, { count: number; resetAt: number }>();
+	readonly maxRequests: number;
+	readonly windowMs: number;
+	readonly maxKeys: number;
+
+	constructor(
+		maxRequests = WATCHER_RUN_RATE_LIMIT_MAX,
+		windowMs = WATCHER_RUN_RATE_LIMIT_WINDOW_MS,
+		maxKeys = WATCHER_RUN_RATE_LIMIT_MAX_KEYS,
+	) {
+		this.maxRequests = Math.max(1, Math.floor(maxRequests));
+		this.windowMs = Math.max(1, Math.floor(windowMs));
+		this.maxKeys = Math.max(1, Math.floor(maxKeys));
+	}
+
+	#ensureCapacity(nowMs: number): void {
+		if (this.#buckets.size < this.maxKeys) return;
+		for (const [k, bucket] of this.#buckets) {
+			if (bucket.resetAt <= nowMs) {
+				this.#buckets.delete(k);
+			}
+		}
+		while (this.#buckets.size >= this.maxKeys) {
+			let evictKey: string | undefined;
+			for (const [k, bucket] of this.#buckets) {
+				if (bucket.count < this.maxRequests) {
+					evictKey = k;
+					break;
+				}
+			}
+			if (evictKey === undefined) {
+				evictKey = this.#buckets.keys().next().value;
+			}
+			if (evictKey === undefined) break;
+			this.#buckets.delete(evictKey);
+		}
+	}
+
+	check(wikiToken: string, nowMs = Date.now()): { allowed: boolean; retryAfterSeconds: number } {
+		const existing = this.#buckets.get(wikiToken);
+		if (existing) {
+			// Refresh LRU position via delete + re-insert
+			this.#buckets.delete(wikiToken);
+			if (existing.resetAt <= nowMs) {
+				this.#buckets.set(wikiToken, { count: 1, resetAt: nowMs + this.windowMs });
+				return { allowed: true, retryAfterSeconds: 0 };
+			}
+			if (existing.count >= this.maxRequests) {
+				this.#buckets.set(wikiToken, existing);
+				const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000));
+				return { allowed: false, retryAfterSeconds };
+			}
+			existing.count++;
+			this.#buckets.set(wikiToken, existing);
+			return { allowed: true, retryAfterSeconds: 0 };
+		}
+		this.#ensureCapacity(nowMs);
+		this.#buckets.set(wikiToken, { count: 1, resetAt: nowMs + this.windowMs });
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+
+	get size(): number {
+		return this.#buckets.size;
+	}
+}
+
+const watcherRunLimiters = new WeakMap<Datastore, WatcherRunRateLimiter>();
+
+function getWatcherRunRateLimiter(db: Datastore): WatcherRunRateLimiter {
+	let limiter = watcherRunLimiters.get(db);
+	if (!limiter) {
+		limiter = new WatcherRunRateLimiter();
+		watcherRunLimiters.set(db, limiter);
+	}
+	return limiter;
+}
 
 export async function handleSyncWatchers(
 	ctx: ServerContext,
@@ -221,7 +305,7 @@ export async function handleListWatchers(
 				scheduleCron: r.schedule_cron,
 				timezone: r.timezone,
 				lastRunAt: r.last_run_at,
-				lastError: r.last_error || null,
+				lastError: r.last_error ? sanitizeWatcherError(r.last_error) : null,
 			})),
 		},
 		{ headers: ctx.corsHeaders(), status: 200 },
@@ -238,6 +322,14 @@ export async function handleRunWatcher(
 	const { watcherId } = data;
 	if (typeof watcherId !== 'string' || watcherId.length === 0) {
 		return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+	}
+
+	const rateCheck = getWatcherRunRateLimiter(ctx.db).check(auth.token);
+	if (!rateCheck.allowed) {
+		return Response.json(
+			{ error: 'ERATELIMIT' },
+			{ headers: ctx.corsHeaders({ 'retry-after': String(rateCheck.retryAfterSeconds) }), status: 429 },
+		);
 	}
 
 	const rows = ctx.db.listWatcherModules(auth.token);
@@ -292,7 +384,7 @@ export async function handleRunWatcher(
 	return Response.json(
 		{
 			ok: summary.ok,
-			error: summary.error,
+			error: summary.error ? sanitizeWatcherError(summary.error) : null,
 			results: summary.results,
 			notificationsSent: summary.notificationsSent,
 			patchesStaged: summary.patchesStaged,
