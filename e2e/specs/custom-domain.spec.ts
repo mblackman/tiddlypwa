@@ -106,16 +106,24 @@ test.describe('Custom Notebook Domains & Reverse Proxy Diagnostics', () => {
 					body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: adminPassword }),
 				});
 				await adminRpc.text();
+				const dedicatedAdminRpc = await fetch('/api/admin/rpc', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: adminPassword }),
+				});
+				await dedicatedAdminRpc.text();
 				const healthz = await fetch('/healthz');
 				await healthz.text();
 				return {
 					adminAssetStatus: adminAsset.status,
 					adminRpcStatus: adminRpc.status,
+					dedicatedAdminRpcStatus: dedicatedAdminRpc.status,
 					healthzStatus: healthz.status,
 				};
 			}, server.adminPassword);
 			expect(customDomainChecks.adminAssetStatus).toBe(404);
 			expect(customDomainChecks.adminRpcStatus).toBe(404);
+			expect(customDomainChecks.dedicatedAdminRpcStatus).toBe(404);
 			expect(customDomainChecks.healthzStatus).toBe(200);
 
 			expect(await waitForSyncIdle(wikiPage)).toBe('synced');

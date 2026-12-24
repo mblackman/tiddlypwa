@@ -170,7 +170,7 @@ Deno.test('App RPC: push_info, push_subscribe, push_test, push_unsubscribe, and 
 	};
 
 	const adminCreate = await app.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
@@ -341,7 +341,6 @@ Deno.test('WebPush SSRF: push_subscribe and sendWebPushNotification reject http,
 
 	const tok = 'wiki-push-ssrf-token-1234567890123456';
 	db.createWiki(tok);
-	db.updateWikiAuthcode(tok, 'valid-auth');
 	const dev = await registerTestDevice(app, tok, 'valid-auth');
 	const sub = await createMockBrowserSubscription();
 

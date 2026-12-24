@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { backup as sqliteBackup, DatabaseSync, type SQLInputValue, StatementSync } from 'node:sqlite';
 import {
 	AdminDeviceInfo,
@@ -58,6 +59,21 @@ function normalizeParams(params?: Record<string, unknown>): BindParams | undefin
 		out[k] = (v === undefined ? null : v) as SQLInputValue;
 	}
 	return out;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+	const da = createHash('sha256').update(a).digest();
+	const db = createHash('sha256').update(b).digest();
+	return timingSafeEqual(da, db) && a.length === b.length;
+}
+
+export function isExactHalftokenForWiki(halftoken: string, wikiToken: string): boolean {
+	if (typeof halftoken !== 'string' || typeof wikiToken !== 'string' || !halftoken || !wikiToken) {
+		return false;
+	}
+	const halfLen = Math.floor(wikiToken.length / 2);
+	if (halfLen <= 0) return false;
+	return constantTimeStringEqual(halftoken, wikiToken.slice(0, halfLen));
 }
 
 function computePrefixUpperBound(prefix: string): string | null {
@@ -169,7 +185,7 @@ export class SQLiteDatastore implements Datastore {
 			FROM wikis
 			WHERE token >= :halftoken AND token < :upperBound
 			ORDER BY token ASC
-			LIMIT 1
+			LIMIT 16
 		`);
 		this.#wikiDomainStmt = this.#prep(sql`
 			SELECT token, authcode, salt, note, watcher_pubkey, tombstone_horizon, last_mtime, next_seq, min_retained_seq, key_envelope, key_envelope_version, require_device_auth, vault_admin_key, reauth_required, custom_domain
@@ -885,11 +901,22 @@ export class SQLiteDatastore implements Datastore {
 		return row ? { ...row } : undefined;
 	}
 
+	getWikiByHalftoken(halftoken: string): Wiki | undefined {
+		return this.getWikiByPrefix(halftoken);
+	}
+
 	getWikiByPrefix(halftoken: string): Wiki | undefined {
+		if (!halftoken) return undefined;
 		const upperBound = computePrefixUpperBound(halftoken);
 		if (!upperBound) return undefined;
-		const row = this.#wikiPrefixStmt.get({ halftoken, upperBound }) as Wiki | undefined;
-		return row ? { ...row } : undefined;
+		const rows = this.#wikiPrefixStmt.all({ halftoken, upperBound }) as Wiki[];
+		let matched: Wiki | undefined;
+		for (const row of rows) {
+			if (isExactHalftokenForWiki(halftoken, row.token) && !matched) {
+				matched = row;
+			}
+		}
+		return matched ? { ...matched } : undefined;
 	}
 
 	getWikiByDomain(domain: string): Wiki | undefined {

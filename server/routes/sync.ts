@@ -496,12 +496,13 @@ export async function handleVerifyAuth(
 ): Promise<Response> {
 	const auth = await requireWikiAndDeviceAuth(ctx, data, headers, { allowUnregistered: true });
 	if (!auth.ok) return auth.response;
-	const activeDevices = ctx.db.listWikiDevices(auth.token).filter((d) => d.revoked_at === null);
+	const allDevices = ctx.db.listWikiDevices(auth.token);
 	const deviceRegistered = Boolean(
 		auth.proofClaims && auth.deviceId && !auth.deviceRevoked &&
-			activeDevices.some((d) => d.device_id === auth.deviceId),
+			allDevices.some((d) => d.revoked_at == null && d.device_id === auth.deviceId),
 	);
-	const pairingRequired = !deviceRegistered && (activeDevices.length > 0 || auth.wiki.reauth_required === 1);
+	const pairingRequired = !deviceRegistered &&
+		(Boolean(auth.wiki.authcode) || allDevices.length > 0 || auth.wiki.reauth_required === 1);
 	return Response.json(
 		{
 			ok: true,

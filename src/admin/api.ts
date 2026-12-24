@@ -45,7 +45,7 @@ export class AdminApiClient {
 	}
 
 	get apiUrl(): string {
-		return `${this.basePath}/tid.dly`;
+		return `${this.basePath}/api/admin/rpc`;
 	}
 
 	get backupUrl(): string {

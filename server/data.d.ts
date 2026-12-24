@@ -332,6 +332,7 @@ export interface Datastore {
 	setServerConfig(key: string, value: string): void;
 	deleteServerConfig(key: string): boolean;
 	getWiki(token: string): Wiki | undefined;
+	getWikiByHalftoken(halftoken: string): Wiki | undefined;
 	getWikiByPrefix(halftoken: string): Wiki | undefined;
 	getWikiByDomain(domain: string): Wiki | undefined;
 	listWikis(): Array<WikiSummary>;

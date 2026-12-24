@@ -33,7 +33,7 @@ async function adminRpc(
 	payload: Record<string, unknown> = {},
 	opts: { url?: string; headers?: Record<string, string> } = {},
 ): Promise<Response> {
-	const url = opts.url || 'http://admin.example.com/tid.dly';
+	const url = opts.url || 'http://admin.example.com/api/admin/rpc';
 	return await app.handle(
 		new Request(url, {
 			method: 'POST',
@@ -88,7 +88,7 @@ Deno.test('SQLite v14->v15 migration adds custom_domain unique index and clearWi
 });
 
 Deno.test('Custom domain host routing: root scope, bootstrap halftoken, device proof htu, SSE, tenant & share isolation', async () => {
-	const { db, app } = await makeApp({ trustProxy: true, adminHost: 'admin.example.com' });
+	const { db, app } = await makeApp({ trustProxy: true, trustForwardedHost: true, adminHost: 'admin.example.com' });
 	try {
 		// Create two wikis via Admin RPC on admin.example.com
 		const r1 = await adminRpc(app, 'create', { note: 'Personal', customDomain: 'Notes.Example.COM' });
@@ -183,11 +183,18 @@ Deno.test('Custom domain host routing: root scope, bootstrap halftoken, device p
 		// 5. Admin RPCs are blocked with 404 on custom notebook domains AND unmapped hosts when ADMIN_HOST is set
 		const adminOnNotebook = await adminRpc(app, 'list', {}, { url: 'http://notes.example.com/tid.dly' });
 		assertEquals(adminOnNotebook.status, 404);
+		const dedicatedAdminOnNotebook = await adminRpc(
+			app,
+			'list',
+			{},
+			{ url: 'http://notes.example.com/api/admin/rpc' },
+		);
+		assertEquals(dedicatedAdminOnNotebook.status, 404);
 		const passkeyOnNotebook = await adminRpc(
 			app,
 			'admin_passkey_status',
 			{},
-			{ url: 'http://notes.example.com/tid.dly' },
+			{ url: 'http://notes.example.com/api/admin/rpc' },
 		);
 		assertEquals(passkeyOnNotebook.status, 404);
 		const adminOnOtherHost = await app.handle(new Request('http://other.example.com/'));
@@ -316,13 +323,17 @@ Deno.test('Custom domain host routing: root scope, bootstrap halftoken, device p
 });
 
 Deno.test('Scoped BASE_PATH + X-Forwarded-Prefix: subpath admin coexists cleanly with root custom notebook domain', async () => {
-	const { db, app } = await makeApp({ trustProxy: true }, '/tiddlypwa');
+	const { db, app } = await makeApp({
+		trustProxy: true,
+		trustForwardedPrefix: true,
+		adminHost: 'home.example.com',
+	}, '/tiddlypwa');
 	try {
 		const created = await adminRpc(
 			app,
 			'create',
 			{ note: 'RootDomain', customDomain: 'notes.example.com' },
-			{ url: 'http://home.example.com/tiddlypwa/tid.dly' },
+			{ url: 'http://home.example.com/tiddlypwa/api/admin/rpc' },
 		);
 		assertEquals(created.status, 201);
 		const { token } = await created.json();
@@ -405,7 +416,7 @@ Deno.test('Scoped BASE_PATH + X-Forwarded-Prefix: subpath admin coexists cleanly
 
 		// Diagnostics: BASE_PATH without X-Forwarded-Prefix reports source = 'base-path'
 		const statusRes = await adminRpc(app, 'admin_server_status', {}, {
-			url: 'http://home.example.com/tiddlypwa/tid.dly',
+			url: 'http://home.example.com/tiddlypwa/api/admin/rpc',
 		});
 		assertEquals(statusRes.status, 200);
 		const statusJson = await statusRes.json();
@@ -508,7 +519,12 @@ Deno.test('Multi-origin CORS_ORIGIN allowlist, custom domain auto-allow, share R
 });
 
 Deno.test('Share rate limiter anti-spoofing uses rightmost trusted hop and admin_server_status emits proxyDiagnostics', async () => {
-	const { db, app } = await makeApp({ trustProxy: true, trustProxyHops: 2 });
+	const { db, app } = await makeApp({
+		trustProxy: true,
+		trustProxyHops: 2,
+		trustForwardedHost: true,
+		allowUnrestrictedAdminProxy: true,
+	});
 	try {
 		const created = await adminRpc(app, 'create', { note: 'DiagWiki', customDomain: 'notes.example.com' });
 		assertEquals(created.status, 201);
@@ -519,7 +535,7 @@ Deno.test('Share rate limiter anti-spoofing uses rightmost trusted hop and admin
 			'admin_server_status',
 			{},
 			{
-				url: 'http://127.0.0.1:8000/tid.dly',
+				url: 'http://127.0.0.1:8000/api/admin/rpc',
 				headers: {
 					'x-forwarded-host': 'outer.example.com, admin.example.com',
 					'x-forwarded-proto': 'https, https',

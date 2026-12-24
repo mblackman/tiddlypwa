@@ -2,8 +2,9 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore, Wiki, WikiTemplateRow } from '../data.d.ts';
-import type { RequestProxyMeta } from '../proxy.ts';
+import type { ProxyMode, RequestProxyMeta } from '../proxy.ts';
 import { resolveClientIpFromHeaders } from '../proxy.ts';
+import type { PairingIpRateLimiter } from './pairing.ts';
 import {
 	computeBodySha256B64Url,
 	type DeviceProofClaims,
@@ -49,6 +50,12 @@ export interface ServerContext {
 	readonly vapidSubject: string;
 	readonly trustProxy: boolean;
 	readonly trustProxyHops: number;
+	readonly proxyMode: ProxyMode;
+	readonly trustForwardedHost: boolean;
+	readonly trustForwardedPrefix: boolean;
+	readonly trustedProxyIps: readonly string[];
+	readonly strictHostRouting: boolean;
+	readonly disableAdmin: boolean;
 	readonly adminHost: string | null;
 	readonly maxBodyBytes: number;
 	readonly corsOrigin: string;
@@ -59,6 +66,7 @@ export interface ServerContext {
 	readonly domainWiki?: Wiki | null;
 	readonly sseBroker: SseBroker;
 	readonly jtiReplayCache: JtiReplayCache;
+	readonly pairingRateLimiter: PairingIpRateLimiter;
 	readonly defaultAppFiles: Map<string, DefaultAppFile>;
 	defaultAppVersion: string;
 	envBaseTemplate: WikiTemplateRow | null;
@@ -96,6 +104,7 @@ export function getClientIp(
 	trustProxy: boolean,
 	info?: Deno.ServeHandlerInfo,
 	trustProxyHops = 1,
+	options?: { proxyMode?: ProxyMode; trustedProxyIps?: readonly string[] },
 ): string {
 	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
 	return resolveClientIpFromHeaders(
@@ -103,6 +112,7 @@ export function getClientIp(
 		trustProxy,
 		remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
 		trustProxyHops,
+		options,
 	).ip;
 }
 

@@ -10,7 +10,12 @@ import { SQLiteDatastore } from './sqlite.ts';
 const enc = new TextEncoder();
 
 function createAdminApp(
-	options?: { adminSessionIdleTtlMs?: number; adminSessionMaxLifetimeMs?: number; trustProxy?: boolean },
+	options?: {
+		adminSessionIdleTtlMs?: number;
+		adminSessionMaxLifetimeMs?: number;
+		trustProxy?: boolean;
+		adminHost?: string;
+	},
 ) {
 	const db = new SQLiteDatastore(':memory:');
 	const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -198,7 +203,7 @@ async function postAdmin(
 		headers['Authorization'] = `Bearer ${options.bearerToken}`;
 	}
 	return await app.handle(
-		new Request(options?.url || 'https://wiki.example.com/tid.dly', {
+		new Request(options?.url || 'https://wiki.example.com/api/admin/rpc', {
 			method: 'POST',
 			headers,
 			body: JSON.stringify({ tiddlypwa: 1, ...body }),
@@ -315,7 +320,7 @@ Deno.test('Admin Passkey: registration, authentication, 30m bearer session, zero
 		const ipAtokenResp = await postAdmin(
 			app,
 			{ op: 'list', atoken: adminToken },
-			{ url: 'http://192.168.1.50:8080/tid.dly' },
+			{ url: 'http://192.168.1.50:8080/api/admin/rpc' },
 		);
 		assertEquals(ipAtokenResp.status, 200);
 		assertEquals((await ipAtokenResp.json()).wikis.length, 1);
@@ -324,7 +329,7 @@ Deno.test('Admin Passkey: registration, authentication, 30m bearer session, zero
 		const ipWebAuthnResp = await postAdmin(
 			app,
 			{ op: 'admin_passkey_auth_options' },
-			{ url: 'http://192.168.1.50:8080/tid.dly' },
+			{ url: 'http://192.168.1.50:8080/api/admin/rpc' },
 		);
 		assertEquals(ipWebAuthnResp.status, 400);
 		assertEquals((await ipWebAuthnResp.json()).error, 'EWEBAUTHNIP');
@@ -439,15 +444,15 @@ Deno.test('resolveWebAuthnContext: proxy headers, Host injection, IPv6, localhos
 	);
 	assertEquals(direct, { ok: true, rpID: 'wiki.example.com', expectedOrigin: 'https://wiki.example.com' });
 
-	// trustProxy=true reads rightmost X-Forwarded-Host / X-Forwarded-Proto
+	// trustProxy=true + trustForwardedHost=true reads rightmost X-Forwarded-Host / X-Forwarded-Proto
 	const proxied = resolveWebAuthnContext(
-		new Request('http://127.0.0.1:8000/tid.dly', {
+		new Request('http://127.0.0.1:8000/api/admin/rpc', {
 			headers: {
 				'x-forwarded-host': 'spoof.example.com, real.example.com',
 				'x-forwarded-proto': 'http, https',
 			},
 		}),
-		true,
+		{ trustProxy: true, trustProxyHops: 1, trustForwardedHost: true },
 	);
 	assertEquals(proxied, { ok: true, rpID: 'real.example.com', expectedOrigin: 'https://real.example.com' });
 
@@ -661,6 +666,7 @@ Deno.test('Admin Passkey: absolute max lifetime cap, duplicate/limit errors, and
 		adminSessionIdleTtlMs: 40,
 		adminSessionMaxLifetimeMs: 80,
 		trustProxy: true,
+		adminHost: 'wiki.example.com',
 	});
 	try {
 		// Unauthenticated protected op rejected

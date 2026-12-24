@@ -3,7 +3,14 @@ import { parseArgs } from '@std/cli/parse-args';
 import { decodeBase64Url } from '@std/encoding/base64url';
 import { SQLiteDatastore } from './sqlite.ts';
 import { TiddlyPWASyncApp } from './app.ts';
-import { clampProxyHops, normalizeAdminHost } from './proxy.ts';
+import {
+	clampProxyHops,
+	DEFAULT_TRUSTED_PROXY_IPS,
+	normalizeAdminHost,
+	parseProxyMode,
+	parseTrustedProxyIps,
+	type ProxyMode,
+} from './proxy.ts';
 import { startSchedulerLoop } from './scheduler.ts';
 import { isOpsSubcommand, runCliOps } from './cli_ops.ts';
 
@@ -23,6 +30,23 @@ export interface ListenArgs {
 	trustproxy?: boolean | string;
 	'no-trustproxy'?: boolean;
 	trustproxyhops?: string | number;
+	proxymode?: string;
+	trustforwardedhost?: boolean | string;
+	'no-trustforwardedhost'?: boolean;
+	trustforwardedprefix?: boolean | string;
+	'no-trustforwardedprefix'?: boolean;
+	trustedproxyips?: string;
+	stricthostrouting?: boolean | string;
+	'no-stricthostrouting'?: boolean;
+	disableadmin?: boolean | string;
+	'no-disableadmin'?: boolean;
+	publiconly?: boolean | string;
+	'no-publiconly'?: boolean;
+	allowunrestrictedadminproxy?: boolean | string;
+	'no-allowunrestrictedadminproxy'?: boolean;
+	adminport?: string | number;
+	adminbindhost?: string;
+	adminsocket?: string;
 	adminhost?: string;
 	maxbodybytes?: string | number;
 	maxsseperwiki?: string | number;
@@ -36,7 +60,17 @@ export interface ResolvedListenConfig {
 	dbPath: string;
 	trustProxy: boolean;
 	trustProxyHops: number;
+	proxyMode: ProxyMode;
+	trustForwardedHost: boolean;
+	trustForwardedPrefix: boolean;
+	trustedProxyIps: string[];
+	strictHostRouting: boolean;
+	disableAdmin: boolean;
+	allowUnrestrictedAdminProxy: boolean;
 	adminHost: string | null;
+	adminPort: number | undefined;
+	adminBindHost: string;
+	adminSocket: string | undefined;
 	maxBodyBytes: number | undefined;
 	maxSsePerWiki: number | undefined;
 	maxSseTotal: number | undefined;
@@ -99,6 +133,68 @@ export function resolveListenConfig(
 	const parsedHops = parsePositiveInt(rawHops);
 	const trustProxyHops = clampProxyHops(parsedHops ?? 1);
 
+	const rawProxyMode = args.proxymode !== undefined ? args.proxymode : envvar('PROXY_MODE');
+	const proxyMode = parseProxyMode(rawProxyMode);
+	if (!proxyMode) {
+		throw new Error(`Invalid PROXY_MODE (${String(rawProxyMode)}). Must be "standard" or "cloudflare".`);
+	}
+
+	const trustForwardedHost = parseBoolOption(
+		args.trustforwardedhost,
+		args['no-trustforwardedhost'],
+		envvar('TRUST_FORWARDED_HOST'),
+	);
+	const trustForwardedPrefix = parseBoolOption(
+		args.trustforwardedprefix,
+		args['no-trustforwardedprefix'],
+		envvar('TRUST_FORWARDED_PREFIX'),
+	);
+
+	const rawTrustedProxyIps = asTrimmedString(args.trustedproxyips ?? envvar('TRUSTED_PROXY_IPS'));
+	let trustedProxyIps: string[];
+	if (rawTrustedProxyIps) {
+		trustedProxyIps = parseTrustedProxyIps(rawTrustedProxyIps);
+		if (trustedProxyIps.length === 0) {
+			throw new Error(`Invalid TRUSTED_PROXY_IPS (${rawTrustedProxyIps}). Must be a CSV list of IPs or CIDRs.`);
+		}
+	} else {
+		trustedProxyIps = [...DEFAULT_TRUSTED_PROXY_IPS];
+	}
+
+	const strictHostRouting = parseBoolOption(
+		args.stricthostrouting,
+		args['no-stricthostrouting'],
+		envvar('STRICT_HOST_ROUTING'),
+	);
+	const disableAdminFlag = parseBoolOption(
+		args.disableadmin,
+		args['no-disableadmin'],
+		envvar('DISABLE_ADMIN'),
+	);
+	const publicOnlyFlag = parseBoolOption(
+		args.publiconly,
+		args['no-publiconly'],
+		envvar('PUBLIC_ONLY'),
+	);
+	const disableAdmin = disableAdminFlag || publicOnlyFlag;
+	const allowUnrestrictedAdminProxy = parseBoolOption(
+		args.allowunrestrictedadminproxy,
+		args['no-allowunrestrictedadminproxy'],
+		envvar('ALLOW_UNRESTRICTED_ADMIN_PROXY'),
+	);
+
+	const rawAdminPort = args.adminport ?? envvar('ADMIN_PORT');
+	let adminPort: number | undefined;
+	if (rawAdminPort !== undefined && rawAdminPort !== null && String(rawAdminPort).trim() !== '') {
+		const parsedAdminPort = parsePositiveInt(rawAdminPort);
+		if (parsedAdminPort === undefined || parsedAdminPort > 65535) {
+			throw new Error(`Invalid ADMIN_PORT (${String(rawAdminPort)}). Must be an integer between 1 and 65535.`);
+		}
+		adminPort = parsedAdminPort;
+	}
+	const adminBindHost = asTrimmedString(args.adminbindhost ?? envvar('ADMIN_BIND_HOST')) || '127.0.0.1';
+	const adminSocket = asTrimmedString(args.adminsocket ?? envvar('ADMIN_SOCKET')) || undefined;
+
 	const rawAdminHost = asTrimmedString(args.adminhost ?? envvar('ADMIN_HOST'));
 	let adminHost: string | null = null;
 	if (rawAdminHost) {
@@ -128,7 +224,17 @@ export function resolveListenConfig(
 		dbPath,
 		trustProxy,
 		trustProxyHops,
+		proxyMode,
+		trustForwardedHost,
+		trustForwardedPrefix,
+		trustedProxyIps,
+		strictHostRouting,
+		disableAdmin,
+		allowUnrestrictedAdminProxy,
 		adminHost,
+		adminPort,
+		adminBindHost,
+		adminSocket,
 		maxBodyBytes,
 		maxSsePerWiki,
 		maxSseTotal,
@@ -180,7 +286,17 @@ export async function listen(args: ListenArgs) {
 		dbPath,
 		trustProxy,
 		trustProxyHops,
+		proxyMode,
+		trustForwardedHost,
+		trustForwardedPrefix,
+		trustedProxyIps,
+		strictHostRouting,
+		disableAdmin,
+		allowUnrestrictedAdminProxy,
 		adminHost,
+		adminPort,
+		adminBindHost,
+		adminSocket,
 		maxBodyBytes,
 		maxSsePerWiki,
 		maxSseTotal,
@@ -192,6 +308,7 @@ export async function listen(args: ListenArgs) {
 		port,
 		hostname,
 	} = config;
+	const hasDedicatedAdminListener = Boolean(adminSocket || adminPort !== undefined);
 	const lastSlash = dbPath.lastIndexOf('/');
 	if (lastSlash > 0) {
 		try {
@@ -204,6 +321,13 @@ export async function listen(args: ListenArgs) {
 	const app = new TiddlyPWASyncApp(db, adminpwsalt, adminpwhash, basepath, vapidSubject, {
 		trustProxy,
 		trustProxyHops,
+		proxyMode,
+		trustForwardedHost,
+		trustForwardedPrefix,
+		trustedProxyIps,
+		strictHostRouting,
+		disableAdmin: disableAdmin || hasDedicatedAdminListener,
+		allowUnrestrictedAdminProxy,
 		adminHost,
 		maxBodyBytes,
 		corsOrigin,
@@ -243,6 +367,26 @@ export async function listen(args: ListenArgs) {
 		? Deno.serve({ path: socketPath, signal: serveAbort.signal }, (req, info) => app.handle(req, info))
 		: Deno.serve({ port, hostname, signal: serveAbort.signal }, (req, info) => app.handle(req, info));
 
+	let adminServer: Deno.HttpServer<Deno.Addr> | null = null;
+	if (adminSocket) {
+		try {
+			await Deno.remove(adminSocket);
+		} catch (e) {
+			if (!(e instanceof Deno.errors.NotFound)) throw e;
+		}
+		console.log('Listening (admin) on socket:', adminSocket);
+		adminServer = Deno.serve(
+			{ path: adminSocket, signal: serveAbort.signal },
+			(req, info) => app.handle(req, info, { adminListener: true }),
+		);
+	} else if (adminPort !== undefined) {
+		console.log(`Listening (admin) on http://${adminBindHost}:${adminPort}`);
+		adminServer = Deno.serve(
+			{ port: adminPort, hostname: adminBindHost, signal: serveAbort.signal },
+			(req, info) => app.handle(req, info, { adminListener: true }),
+		);
+	}
+
 	let shuttingDown = false;
 	const onSignal = async () => {
 		if (shuttingDown) return;
@@ -253,7 +397,10 @@ export async function listen(args: ListenArgs) {
 		app.shutdown();
 		let drainTimer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
-			server.shutdown().catch(() => {}),
+			Promise.all([
+				server.shutdown().catch(() => {}),
+				adminServer ? adminServer.shutdown().catch(() => {}) : Promise.resolve(),
+			]),
 			new Promise<void>((resolve) => {
 				drainTimer = setTimeout(() => {
 					serveAbort.abort();
@@ -270,13 +417,20 @@ export async function listen(args: ListenArgs) {
 				// ignore if already removed
 			}
 		}
+		if (adminSocket) {
+			try {
+				await Deno.remove(adminSocket);
+			} catch (_e) {
+				// ignore if already removed
+			}
+		}
 		Deno.exit(0);
 	};
 
 	Deno.addSignalListener('SIGTERM', onSignal);
 	Deno.addSignalListener('SIGINT', onSignal);
 	try {
-		await server.finished;
+		await Promise.all(adminServer ? [server.finished, adminServer.finished] : [server.finished]);
 	} finally {
 		Deno.removeSignalListener('SIGTERM', onSignal);
 		Deno.removeSignalListener('SIGINT', onSignal);
@@ -306,6 +460,10 @@ if (import.meta.main) {
 				'basetemplate',
 				'adminhost',
 				'defaultappdir',
+				'proxymode',
+				'trustedproxyips',
+				'adminbindhost',
+				'adminsocket',
 			],
 		}),
 	);

@@ -77,8 +77,27 @@ Deno.test('proxy: resolveRequestMeta honors X-Forwarded-* over Forwarded, respec
 	assertEquals(untrusted.sources.host, 'host');
 	assertEquals(untrusted.sources.clientIp, 'remote');
 
+	// Untrusted remote peer (10.0.0.1 not in default trustedProxyIps): ignores all forwarded headers
+	const untrustedPeer = resolveRequestMeta(reqWithBoth, {
+		trustProxy: true,
+		trustProxyHops: 1,
+		trustForwardedHost: true,
+		trustForwardedPrefix: true,
+	}, {
+		remoteAddr: { hostname: '10.0.0.1' },
+	});
+	assertEquals(untrustedPeer.host, 'internal.local:8000');
+	assertEquals(untrustedPeer.clientIp, '10.0.0.1');
+	assertEquals(untrustedPeer.prefix, '');
+
 	// Trusted 1 hop: X-Forwarded-* wins over Forwarded, rightmost entry selected
-	const hop1 = resolveRequestMeta(reqWithBoth, { trustProxy: true, trustProxyHops: 1 }, {
+	const hop1 = resolveRequestMeta(reqWithBoth, {
+		trustProxy: true,
+		trustProxyHops: 1,
+		trustForwardedHost: true,
+		trustForwardedPrefix: true,
+		trustedProxyIps: ['10.0.0.1'],
+	}, {
 		remoteAddr: { hostname: '10.0.0.1' },
 	});
 	assertEquals(hop1.host, 'notes.example.com');
@@ -93,7 +112,13 @@ Deno.test('proxy: resolveRequestMeta honors X-Forwarded-* over Forwarded, respec
 	assertEquals(hop1.sources.prefix, 'x-forwarded-prefix');
 
 	// Trusted 2 hops: selects 2nd from right (chained proxy e.g. Cloudflare -> Nginx)
-	const hop2 = resolveRequestMeta(reqWithBoth, { trustProxy: true, trustProxyHops: 2 }, {
+	const hop2 = resolveRequestMeta(reqWithBoth, {
+		trustProxy: true,
+		trustProxyHops: 2,
+		trustForwardedHost: true,
+		trustForwardedPrefix: true,
+		trustedProxyIps: ['10.0.0.1'],
+	}, {
 		remoteAddr: { hostname: '10.0.0.1' },
 	});
 	assertEquals(hop2.host, 'spoof.example.com');
@@ -106,7 +131,11 @@ Deno.test('proxy: resolveRequestMeta honors X-Forwarded-* over Forwarded, respec
 			forwarded: 'for=198.51.100.77;proto=https;host="notes.example.com"',
 		},
 	});
-	const fwdMeta = resolveRequestMeta(reqFwdOnly, { trustProxy: true, trustProxyHops: 1 });
+	const fwdMeta = resolveRequestMeta(reqFwdOnly, {
+		trustProxy: true,
+		trustProxyHops: 1,
+		trustForwardedHost: true,
+	});
 	assertEquals(fwdMeta.host, 'notes.example.com');
 	assertEquals(fwdMeta.proto, 'https');
 	assertEquals(fwdMeta.clientIp, '198.51.100.77');
@@ -163,7 +192,7 @@ Deno.test('proxy: normalizeCustomDomain, normalizeAdminHost, and hostMatchesConf
 		new Request('http://notes.localhost:8000/'),
 		{ trustProxy: false, trustProxyHops: 1 },
 	);
-	assertEquals(hostMatchesConfigured(reqWithPort, 'notes.localhost'), true);
+	assertEquals(hostMatchesConfigured(reqWithPort, 'notes.localhost'), false);
 	assertEquals(hostMatchesConfigured(reqWithPort, 'notes.localhost:8000'), true);
 	assertEquals(hostMatchesConfigured(reqWithPort, 'notes.localhost:9000'), false);
 });

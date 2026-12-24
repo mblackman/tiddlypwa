@@ -9,7 +9,7 @@ import {
 } from '@simplewebauthn/server';
 import { decodeBase64Url, encodeBase64Url } from '@std/encoding/base64url';
 import type { Datastore } from './data.d.ts';
-import { isIpHostname as isIpHostnameProxy, resolveRequestMeta } from './proxy.ts';
+import { isIpHostname as isIpHostnameProxy, type ProxyConfig, resolveRequestMeta } from './proxy.ts';
 
 export const ADMIN_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 export const ADMIN_SESSION_MAX_LIFETIME_MS = 8 * 60 * 60 * 1000;
@@ -41,8 +41,9 @@ export type WebAuthnContextError = 'EWEBAUTHNIP' | 'EWEBAUTHNINSECURE' | 'EPROTO
 
 export function resolveWebAuthnContext(
 	req: Request,
-	trustProxy: boolean,
+	trustProxyOrConfig: boolean | ProxyConfig,
 	trustProxyHops = 1,
+	info?: { remoteAddr?: { hostname?: string } },
 ): { ok: true; rpID: string; expectedOrigin: string } | { ok: false; error: WebAuthnContextError } {
 	try {
 		new URL(req.url);
@@ -50,7 +51,10 @@ export function resolveWebAuthnContext(
 		return { ok: false, error: 'EPROTO' };
 	}
 
-	const meta = resolveRequestMeta(req, { trustProxy, trustProxyHops });
+	const config: ProxyConfig = typeof trustProxyOrConfig === 'boolean'
+		? { trustProxy: trustProxyOrConfig, trustProxyHops }
+		: trustProxyOrConfig;
+	const meta = resolveRequestMeta(req, config, info);
 	if (meta.hostInvalid || meta.protoInvalid || !meta.hostname || !meta.origin) {
 		return { ok: false, error: 'EPROTO' };
 	}
@@ -250,13 +254,14 @@ export class AdminWebAuthnManager {
 	async createRegistrationOptions(
 		db: Datastore,
 		req: Request,
-		trustProxy: boolean,
+		trustProxyOrConfig: boolean | ProxyConfig,
 		trustProxyHops = 1,
+		info?: { remoteAddr?: { hostname?: string } },
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateRegistrationOptions>> }
 		| { ok: false; error: WebAuthnContextError; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxy, trustProxyHops);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
 		}
@@ -343,13 +348,14 @@ export class AdminWebAuthnManager {
 	async createAuthenticationOptions(
 		db: Datastore,
 		req: Request,
-		trustProxy: boolean,
+		trustProxyOrConfig: boolean | ProxyConfig,
 		trustProxyHops = 1,
+		info?: { remoteAddr?: { hostname?: string } },
 	): Promise<
 		| { ok: true; challengeId: string; options: Awaited<ReturnType<typeof generateAuthenticationOptions>> }
 		| { ok: false; error: WebAuthnContextError | 'ENOPASSKEYS'; status: number }
 	> {
-		const webauthnCtx = resolveWebAuthnContext(req, trustProxy, trustProxyHops);
+		const webauthnCtx = resolveWebAuthnContext(req, trustProxyOrConfig, trustProxyHops, info);
 		if (!webauthnCtx.ok) {
 			return { ok: false, error: webauthnCtx.error, status: 400 };
 		}

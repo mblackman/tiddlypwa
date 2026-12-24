@@ -297,23 +297,20 @@ for (const spec of FIXTURES) {
 			}
 
 			// 3. Verify live read/write operations through current TiddlyPWASyncApp
-			let pairingTicket: string | undefined;
-			if (spec.hasModernDevicesPreserved) {
-				// Existing P-256 device must enforce EPAIRINGREQUIRED for a new ticketless device
-				const blockedDev = await createTestDeviceIdentity(`blocked-${spec.tag.replace(/\./g, '-')}`);
-				const blockedResp = await postSignedRpc(app, blockedDev, {
-					op: 'device_register',
-					token: TOKEN_A,
-					authcode: AUTHCODE_A,
-					deviceId: blockedDev.deviceId,
-					publicKey: blockedDev.publicKey,
-					vaultAdminKey: blockedDev.vaultAdminKey,
-				});
-				assertEquals(blockedResp.status, 403);
-				assertEquals((await blockedResp.json()).error, 'EPAIRINGREQUIRED');
+			// Migrated wiki has authcode bound -> must enforce EPAIRINGREQUIRED for a new ticketless device
+			const blockedDev = await createTestDeviceIdentity(`blocked-${spec.tag.replace(/\./g, '-')}`);
+			const blockedResp = await postSignedRpc(app, blockedDev, {
+				op: 'device_register',
+				token: TOKEN_A,
+				authcode: AUTHCODE_A,
+				deviceId: blockedDev.deviceId,
+				publicKey: blockedDev.publicKey,
+				vaultAdminKey: blockedDev.vaultAdminKey,
+			});
+			assertEquals(blockedResp.status, 403);
+			assertEquals((await blockedResp.json()).error, 'EPAIRINGREQUIRED');
 
-				pairingTicket = app.mintPairingTicket(TOKEN_A).ticket;
-			}
+			const pairingTicket = app.mintPairingTicket(TOKEN_A).ticket;
 
 			const devA = await registerTestDevice(app, TOKEN_A, AUTHCODE_A, undefined, { pairingTicket });
 

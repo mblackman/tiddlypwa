@@ -199,6 +199,11 @@ export interface AdminServerStatus {
 	corsOrigins?: string[];
 	trustProxy: boolean;
 	trustProxyHops?: number;
+	proxyMode?: 'standard' | 'cloudflare';
+	trustForwardedHost?: boolean;
+	trustForwardedPrefix?: boolean;
+	strictHostRouting?: boolean;
+	disableAdmin?: boolean;
 	adminHost?: string | null;
 	customDomainCount?: number;
 	proxyDiagnostics?: AdminProxyDiagnostics;

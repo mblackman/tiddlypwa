@@ -23,7 +23,7 @@ async function adminRpc(
 	extra: Record<string, unknown> = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
 	const resp = await app.handle(
-		new Request('http://localhost/tid.dly', {
+		new Request('http://localhost/api/admin/rpc', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ tiddlypwa: 1, op, atoken: ADMIN_PASSWORD, ...extra }),

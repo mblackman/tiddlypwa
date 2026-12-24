@@ -1,6 +1,6 @@
 import { decodeBase64, encodeBase64 } from '@std/encoding/base64';
 import { buildShareViewerCsp, renderShareViewerPage } from './pages.ts';
-import { resolveClientIpFromHeaders } from './proxy.ts';
+import { normalizeRateLimitIp, type ProxyMode, resolveClientIpFromHeaders } from './proxy.ts';
 
 export const SHARE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 export const SHARE_IV_BYTES = 12;
@@ -91,6 +91,8 @@ export type ShareRouteContext = {
 	rateLimiter?: ShareRateLimiter;
 	trustProxyHeaders?: boolean;
 	trustProxyHops?: number;
+	proxyMode?: ProxyMode;
+	trustedProxyIps?: readonly string[];
 	expectedWikiToken?: string;
 	clientIp?: string;
 };
@@ -127,7 +129,9 @@ export class ShareRateLimiter {
 	}
 
 	check(key: string, nowMs = Date.now()): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
-		const existing = this.#buckets.get(key);
+		const trimmed = typeof key === 'string' ? key.trim() : '';
+		const normKey = normalizeRateLimitIp(trimmed) || trimmed || 'unknown';
+		const existing = this.#buckets.get(normKey);
 		if (!existing || existing.resetAt <= nowMs) {
 			if (this.#buckets.size >= this.maxKeys) {
 				this.#pruneExpired(nowMs);
@@ -136,7 +140,7 @@ export class ShareRateLimiter {
 					if (oldestKey !== undefined) this.#buckets.delete(oldestKey);
 				}
 			}
-			this.#buckets.set(key, { count: 1, resetAt: nowMs + this.windowMs });
+			this.#buckets.set(normKey, { count: 1, resetAt: nowMs + this.windowMs });
 			return {
 				allowed: true,
 				remaining: Math.max(0, this.maxRequests - 1),
@@ -212,8 +216,9 @@ export function extractClientIp(
 	info?: { remoteAddr?: { hostname?: string } },
 	trustProxyHeaders = false,
 	trustProxyHops = 1,
+	options?: { proxyMode?: ProxyMode; trustedProxyIps?: readonly string[] },
 ): string {
-	const resolved = resolveClientIpFromHeaders(req.headers, trustProxyHeaders, info, trustProxyHops);
+	const resolved = resolveClientIpFromHeaders(req.headers, trustProxyHeaders, info, trustProxyHops, options);
 	if (resolved.source === 'local' && !info?.remoteAddr?.hostname) {
 		return 'unknown';
 	}
@@ -475,7 +480,10 @@ export function handleShareApiRequest(
 	const nowMs = getNow(ctx);
 	if (ctx.rateLimiter) {
 		const clientIp = ctx.clientIp ??
-			extractClientIp(req, info, Boolean(ctx.trustProxyHeaders), ctx.trustProxyHops ?? 1);
+			extractClientIp(req, info, Boolean(ctx.trustProxyHeaders), ctx.trustProxyHops ?? 1, {
+				proxyMode: ctx.proxyMode,
+				trustedProxyIps: ctx.trustedProxyIps,
+			});
 		const check = ctx.rateLimiter.check(clientIp, nowMs);
 		if (!check.allowed) {
 			return Response.json(

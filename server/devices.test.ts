@@ -162,7 +162,6 @@ Deno.test('Device RPCs: register (ECDSA P-256), list, rename, zero-knowledge enf
 		const token = 'wiki-device-crud-123456789012345';
 		const authcode = 'wiki-authcode-secret';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		// Legacy deviceSecret without PoP returns 426 EUPGRADEREQUIRED
 		const legacyReg = await rpc(app, {
@@ -310,7 +309,6 @@ Deno.test('Device revoke: kills target SSE stream, deletes push sub, enforces ED
 		const token = 'wiki-device-revoke-1234567890123';
 		const authcode = 'wiki-authcode-revoke';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		const dev1 = await createTestDeviceIdentity('dev_phone_lost01');
 		const dev2 = await createTestDeviceIdentity('dev_laptop_keep1', dev1.vaultAdminKey);
@@ -492,7 +490,6 @@ Deno.test('Device auth splits EDEVICEUNREGISTERED from EDEVICEREVOKED and reject
 		const token = 'wiki-device-policy-1234567890123';
 		const authcode = 'wiki-authcode-policy';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		// Unregistered client without device proof gets 403 EDEVICEUNREGISTERED
 		const unregSync = await rpc(app, {
@@ -563,10 +560,9 @@ Deno.test('Deploy 2 E2EE ECDH Pairing: Flow A (QR/Code) and Flow B (pull-only), 
 	const { db, app } = makeApp();
 	try {
 		const token = 'wiki-ecdh-pair-1234567890123456789012345678';
-		const halftoken = token.slice(0, 22);
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		const authcode = 'ecdh-authcode';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		const devA = await createTestDeviceIdentity('dev_trusted_a_01');
 		assertEquals(
@@ -917,7 +913,6 @@ Deno.test('verify_auth reports deviceRevoked instead of 403 EDEVICEREVOKED and p
 		const token = 'wiki-verify-revoked-1234567890123456789012';
 		const authcode = 'verify-revoked-authcode';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		const devA = await createTestDeviceIdentity('dev_verify_a_001');
 		const devB = await createTestDeviceIdentity('dev_verify_b_002');
@@ -1020,7 +1015,6 @@ Deno.test('GET bootstrap.json signed device probe reports active/revoked/timesyn
 		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		const authcode = 'bootstrap-probe-authcode';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		const devA = await createTestDeviceIdentity('dev_probe_a_0001');
 		const devB = await createTestDeviceIdentity('dev_probe_b_0002');
@@ -1116,7 +1110,6 @@ Deno.test('Pairing rejects revoked target deviceIdB with 409 ETARGETDEVICEREVOKE
 		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		const authcode = 'pair-target-authcode';
 		db.createWiki(token);
-		db.updateWikiAuthcode(token, authcode);
 
 		const devA = await createTestDeviceIdentity('dev_approver_a01');
 		const devB = await createTestDeviceIdentity('dev_revoked_b002');

@@ -11,7 +11,7 @@ const app = new TiddlyPWASyncApp(
 
 const adminApi = (data: Record<string, unknown>) =>
 	app.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, ...data }),
 		}),

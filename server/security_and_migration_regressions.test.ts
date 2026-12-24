@@ -43,7 +43,7 @@ Deno.test('Bug #1: vault_admin_key is persisted and read back, blocking attacker
 		// Verify DB returns vault_admin_key via getWiki and getWikiByPrefix
 		const wikiByToken = db.getWiki(token);
 		assertEquals(wikiByToken?.vault_admin_key, legitimateDev.vaultAdminKey);
-		const wikiByPrefix = db.getWikiByPrefix(token.slice(0, 24));
+		const wikiByPrefix = db.getWikiByPrefix(token.slice(0, Math.floor(token.length / 2)));
 		assertEquals(wikiByPrefix?.vault_admin_key, legitimateDev.vaultAdminKey);
 
 		// Register a second device (compromised) with a DIFFERENT vaultAdminKey
@@ -102,7 +102,7 @@ Deno.test('Bug #4: pairing IP rate limiter ignores spoofed X-Forwarded-For when 
 	const { db, app } = makeApp({ trustProxy: false });
 	try {
 		const token = 'bug4-pairing-rate-limit-token-123456789012345';
-		const halftoken = token.slice(0, 24);
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		db.createWiki(token, 'RateLimitTest');
 		const devB = await createTestDeviceIdentity('pairing-dev-b-12345678');
 		const ephPubB = await createEcdhPubB64Url();
@@ -233,8 +233,10 @@ Deno.test('Bug #5: v8->v12 migration preserves wiki_plugins and authenticated ge
 			);
 			assertEquals(unauthResp.status, 403);
 
-			// Authenticated device can fetch legacy plugins
-			const dev = await registerTestDevice(app, token, authcode);
+			// Authenticated device can fetch legacy plugins (migrated wiki with existing authcode requires a pairing ticket)
+			const dev = await registerTestDevice(app, token, authcode, undefined, {
+				pairingTicket: app.mintPairingTicket(token).ticket,
+			});
 			const getResp = await postSignedRpc(app, dev, {
 				op: 'get_legacy_plugins',
 				token,

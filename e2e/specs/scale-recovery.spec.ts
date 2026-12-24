@@ -210,7 +210,7 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 			await waitForHealthzUrl(baseUrl, child);
 
 			// Provision a wiki directly against the killable server
-			const createResp = await fetch(`${baseUrl}/tid.dly`, {
+			const createResp = await fetch(`${baseUrl}/api/admin/rpc`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({
@@ -312,7 +312,7 @@ test.describe('Scale Recovery, 413 Bisection, Lazy Blob Recovery & Stripped Tras
 			).toBe('0');
 
 			// Pair Device B against the restarted server and confirm 100% of all 40 notes converged intact
-			const ticketResp = await fetch(`${baseUrl}/tid.dly`, {
+			const ticketResp = await fetch(`${baseUrl}/api/admin/rpc`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({

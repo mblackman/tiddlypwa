@@ -5,6 +5,7 @@ import {
 	isValidP256SpkiPublicKey,
 	verifyDeviceProof,
 } from '../device_proof.ts';
+import { normalizeRateLimitIp, type ProxyMode, resolveClientIpFromHeaders } from '../proxy.ts';
 import {
 	constantTimeEqual,
 	DEVICE_ID_RE,
@@ -27,34 +28,104 @@ const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
 
 const PAIRING_IP_WINDOW_MS = 60_000;
 const PAIRING_IP_MAX_REQS = 25;
-const ipRateBuckets = new Map<string, number[]>();
+const PAIRING_IP_MAX_KEYS = 4096;
 
-function checkPairingIpRateLimit(
+export class PairingIpRateLimiter {
+	#buckets = new Map<string, number[]>();
+	#maxReqs: number;
+	#windowMs: number;
+	#maxKeys: number;
+
+	constructor(
+		maxReqs = PAIRING_IP_MAX_REQS,
+		windowMs = PAIRING_IP_WINDOW_MS,
+		maxKeys = PAIRING_IP_MAX_KEYS,
+	) {
+		this.#maxReqs = Math.max(1, Math.floor(maxReqs));
+		this.#windowMs = Math.max(1, Math.floor(windowMs));
+		this.#maxKeys = Math.max(1, Math.floor(maxKeys));
+	}
+
+	/**
+	 * Normalizes the client IP key and records a request if under the window limit.
+	 * Uses prune-expired-first followed by true LRU eviction (via Map delete/re-insert).
+	 */
+	allow(rawIp: string, now = Date.now()): boolean {
+		const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+		const key = normalizeRateLimitIp(trimmed) || (trimmed === 'local' ? 'local' : 'invalid');
+		const cutoff = now - this.#windowMs;
+		const existing = this.#buckets.get(key);
+		if (existing) {
+			// Refresh LRU position via delete + re-insert
+			this.#buckets.delete(key);
+			const filtered = existing.filter((ts) => ts > cutoff);
+			if (filtered.length >= this.#maxReqs) {
+				this.#buckets.set(key, filtered);
+				return false;
+			}
+			filtered.push(now);
+			this.#buckets.set(key, filtered);
+			return true;
+		}
+		if (this.#buckets.size >= this.#maxKeys) {
+			// Prune expired buckets first without perturbing LRU order of active keys
+			for (const [k, timestamps] of this.#buckets) {
+				const active = timestamps.filter((ts) => ts > cutoff);
+				if (active.length === 0) {
+					this.#buckets.delete(k);
+				} else if (active.length !== timestamps.length) {
+					timestamps.length = 0;
+					timestamps.push(...active);
+				}
+			}
+			// True LRU eviction: oldest entry in Map iteration order
+			while (this.#buckets.size >= this.#maxKeys) {
+				const lruKey = this.#buckets.keys().next().value;
+				if (lruKey === undefined) break;
+				this.#buckets.delete(lruKey);
+			}
+		}
+		this.#buckets.set(key, [now]);
+		return true;
+	}
+
+	clear(): void {
+		this.#buckets.clear();
+	}
+
+	get size(): number {
+		return this.#buckets.size;
+	}
+}
+
+const defaultPairingRateLimiter = new PairingIpRateLimiter();
+
+export function checkPairingIpRateLimit(
 	ctx: ServerContext,
 	headers?: Headers,
 	info?: Deno.ServeHandlerInfo,
 ): boolean {
-	const rawIp = getClientIp(headers, ctx.trustProxy, info, ctx.trustProxyHops);
-	const now = Date.now();
-	const cutoff = now - PAIRING_IP_WINDOW_MS;
-	let list = ipRateBuckets.get(rawIp);
-	if (!list) {
-		if (ipRateBuckets.size > 4096) ipRateBuckets.clear();
-		list = [];
-		ipRateBuckets.set(rawIp, list);
-	}
-	const filtered = list.filter((ts) => ts > cutoff);
-	if (filtered.length >= PAIRING_IP_MAX_REQS) {
-		ipRateBuckets.set(rawIp, filtered);
-		return false;
-	}
-	filtered.push(now);
-	ipRateBuckets.set(rawIp, filtered);
-	return true;
+	const limiter = (ctx as { pairingRateLimiter?: PairingIpRateLimiter }).pairingRateLimiter ??
+		defaultPairingRateLimiter;
+	const proxyCtx = ctx as ServerContext & {
+		proxyMode?: ProxyMode;
+		trustedProxyIps?: readonly string[];
+	};
+	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
+	const rawIp = proxyCtx.proxyMode !== undefined || proxyCtx.trustedProxyIps !== undefined
+		? resolveClientIpFromHeaders(
+			headers,
+			ctx.trustProxy,
+			remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
+			ctx.trustProxyHops,
+			{ proxyMode: proxyCtx.proxyMode, trustedProxyIps: proxyCtx.trustedProxyIps },
+		).ip
+		: getClientIp(headers, ctx.trustProxy, info, ctx.trustProxyHops);
+	return limiter.allow(rawIp);
 }
 
 export function resetPairingRateLimiterForTest(): void {
-	ipRateBuckets.clear();
+	defaultPairingRateLimiter.clear();
 }
 
 function generateShortCode(): string {
@@ -78,7 +149,11 @@ export function formatShortCode(code: string): string {
 
 function lookupWikiByHalftoken(ctx: ServerContext, halftoken: unknown) {
 	if (typeof halftoken !== 'string' || !HALFTOKEN_RE.test(halftoken)) return null;
-	return ctx.db.getWikiByPrefix(halftoken) || null;
+	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	if (!wiki) return null;
+	const expectedHalf = wiki.token.slice(0, Math.floor(wiki.token.length / 2));
+	if (!constantTimeEqual(halftoken, expectedHalf)) return null;
+	return wiki;
 }
 
 function isTargetDeviceConflict(

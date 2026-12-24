@@ -27,16 +27,24 @@ const api = (data: any) =>
 		}),
 	).then((x) => x.json());
 
+const adminApi = (data: any) =>
+	app.handle(
+		new Request('http://example.com/api/admin/rpc', {
+			method: 'POST',
+			body: JSON.stringify({ tiddlypwa: 1, ...data }),
+		}),
+	).then((x) => x.json());
+
 const apiWithDev = (data: any) => postSignedRpc(app, TEST_DEV, data).then((x) => x.json());
 
 const _page = (path: string) => app.handle(new Request('http://example.com/' + path));
 
 const createWiki = async (authcode = 'test') => {
-	const token = (await api({ op: 'create', atoken: 'test' }).then((x) => x.token)) as string;
+	const token = (await adminApi({ op: 'create', atoken: 'test' }).then((x) => x.token)) as string;
 	await registerTestDevice(app, token, authcode, TEST_DEV);
 	return token;
 };
-const deleteWiki = (token: string) => api({ op: 'delete', atoken: 'test', token });
+const deleteWiki = (token: string) => adminApi({ op: 'delete', atoken: 'test', token });
 
 type tidjson = {
 	thash: string;
@@ -273,8 +281,8 @@ Deno.test('exact token prefix matching and wildcard rejection', async () => {
 	const tok = 'ABCdef_ghi_jkl_mno_pqr_stu_vwx_yz_1234567890';
 	ds.createWiki(tok, 'Test Wiki');
 
-	// Substring match with exact casing matches
-	const exactPrefix = tok.slice(0, 21);
+	// Substring match with exact halftoken casing matches
+	const exactPrefix = tok.slice(0, Math.floor(tok.length / 2));
 	const matchExact = await testApp.handle(new Request(`http://example.com/${exactPrefix}/bootstrap.json`));
 	assertEquals(matchExact.status, 200);
 
@@ -348,9 +356,9 @@ Deno.test('basepath routing works with sub-paths', async () => {
 	const homeNoSlashResp = await baseApp.handle(new Request('http://example.com/mywiki'));
 	assertEquals(homeNoSlashResp.status, 200);
 
-	// API endpoint under /mywiki/tid.dly
+	// Admin API endpoint under /mywiki/api/admin/rpc
 	const apiResp = await baseApp.handle(
-		new Request('http://example.com/mywiki/tid.dly', {
+		new Request('http://example.com/mywiki/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'test' }),
 		}),
@@ -496,7 +504,7 @@ Deno.test('wiki asset serving: unseeded wiki falls back to bundled default app',
 });
 
 Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', async () => {
-	const tok = await api({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
+	const tok = await adminApi({ op: 'create', atoken: 'test' }).then((x) => x.token as string);
 
 	// Before any authcode is stored on server, verify_auth reports hasAuthcode: false, pairingRequired: false
 	const freshRes = await app.handle(
@@ -527,7 +535,7 @@ Deno.test('P0-2: op verify_auth validates authcode without creating tiddlers', a
 	const activeBoot = await app.handle(new Request(`http://example.com/${halftoken}/bootstrap.json`));
 	assertEquals(activeBoot.status, 200);
 	assertEquals((await activeBoot.json()).pairingRequired, true);
-	const listRes = await api({ op: 'list', atoken: 'test' });
+	const listRes = await adminApi({ op: 'list', atoken: 'test' });
 	const listedWiki = (listRes.wikis as Array<{ token: string; activeDeviceCount?: number }>).find((w) =>
 		w.token === tok
 	);
@@ -614,11 +622,11 @@ Deno.test('P1-6: admin authentication rate-limits repeated failed attempts per I
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 		'',
 		undefined,
-		{ trustProxy: true },
+		{ trustProxy: true, adminHost: 'example.com' },
 	);
 	const badReq = (ip: string, atoken = 'wrong') =>
 		rlApp.handle(
-			new Request('http://example.com/tid.dly', {
+			new Request('http://example.com/api/admin/rpc', {
 				method: 'POST',
 				headers: { 'x-forwarded-for': ip },
 				body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken }),
@@ -646,7 +654,7 @@ Deno.test('Batch 1 security: retired uploadapp/uploadplugins return EPROTO, COOP
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 	);
 	const { token: tok1 } = await defaultApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
@@ -691,7 +699,7 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 	);
 	const { token } = await testApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
@@ -760,7 +768,7 @@ Deno.test('Batch 2 reauth & auth validation: reauth clears salt/watcher_pubkey/w
 	// Reauth clears authcode, salt, watcher_pubkey, and watcher_modules (and wiki_devices)
 	// and mints a one-time re-enrollment pairing ticket
 	const reauthResp = await testApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'reauth', atoken: 'test', token }),
 		}),
@@ -816,7 +824,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 	);
 	for (let i = 0; i < 5; i++) {
 		const res = await directApp.handle(
-			new Request('http://example.com/tid.dly', {
+			new Request('http://example.com/api/admin/rpc', {
 				method: 'POST',
 				headers: { 'x-forwarded-for': `203.0.113.${i + 1}` },
 				body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'wrong' }),
@@ -825,7 +833,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 		assertEquals(res.status, 401);
 	}
 	const directBlocked = await directApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			headers: { 'x-forwarded-for': '203.0.113.99' },
 			body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'wrong' }),
@@ -840,11 +848,11 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 		'',
 		undefined,
-		{ trustProxy: true },
+		{ trustProxy: true, adminHost: 'example.com' },
 	);
 	for (let i = 0; i < 5; i++) {
 		const res = await proxyApp.handle(
-			new Request('http://example.com/tid.dly', {
+			new Request('http://example.com/api/admin/rpc', {
 				method: 'POST',
 				headers: { 'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.50` },
 				body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'wrong' }),
@@ -853,7 +861,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 		assertEquals(res.status, 401);
 	}
 	const proxyBlocked = await proxyApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			headers: { 'x-forwarded-for': '198.51.100.250, 203.0.113.50' },
 			body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'wrong' }),
@@ -864,7 +872,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 	// 3. Malformed admin hash length fails cleanly with 401 instead of throwing
 	const badHashApp = new TiddlyPWASyncApp(new SQLiteDatastore(), 'dGVzdHNhbHQ=', 'AQID');
 	const badHashRes = await badHashApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'test' }),
 		}),
@@ -878,7 +886,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 	);
 	const { token } = await listApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
@@ -893,7 +901,7 @@ Deno.test('Batch 3 auth & proxy: trustProxy rightmost XFF, malformed hash safety
 	}).then((r) => r.json());
 
 	const listRes = await listApp.handle(
-		new Request('http://example.com/tid.dly', {
+		new Request('http://example.com/api/admin/rpc', {
 			method: 'POST',
 			body: JSON.stringify({ tiddlypwa: 1, op: 'list', atoken: 'test' }),
 		}),
@@ -943,7 +951,7 @@ Deno.test('Batch 4 limits & streaming: pre-auth 413 body limit, payload bounds, 
 
 	// 2. Payload validation bounds (note, thash, iv, ackPatches, push_test)
 	const tok = await createWiki();
-	const longNote = await api({ op: 'create', atoken: 'test', note: 'n'.repeat(1025) });
+	const longNote = await adminApi({ op: 'create', atoken: 'test', note: 'n'.repeat(1025) });
 	assertEquals(longNote.error, 'EPROTO');
 
 	const tooManyChanges = await api({
@@ -1168,7 +1176,7 @@ Deno.test('Admin Console RPCs: note edit, wiki detail ZK redaction, device/share
 
 	const rpc = (body: Record<string, unknown>) =>
 		adminApp.handle(
-			new Request('http://example.com/tid.dly', {
+			new Request('http://example.com/api/admin/rpc', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ tiddlypwa: 1, atoken: 'test', ...body }),

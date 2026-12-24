@@ -21,11 +21,15 @@ import { getOrCreateVapidKeys, type VapidKeys } from './webpush.ts';
 import type { DnsResolverFn } from './watcher_runner.ts';
 import {
 	clampProxyHops,
+	DEFAULT_TRUSTED_PROXY_IPS,
 	hostMatchesConfigured,
 	normalizeAdminHost,
+	parseProxyMode,
+	type ProxyMode,
 	type RequestProxyMeta,
 	resolveRequestMeta,
 } from './proxy.ts';
+import { isExactHalftokenForWiki } from './sqlite.ts';
 import {
 	BodyTooLargeError,
 	constantTimeEqual,
@@ -76,12 +80,14 @@ import {
 	PairingTicketStore,
 } from './routes/devices.ts';
 import {
+	checkPairingIpRateLimit,
 	handlePairingApprove,
 	handlePairingClaim,
 	handlePairingComplete,
 	handlePairingInit,
 	handlePairingRequestCreate,
 	handlePairingStatus,
+	PairingIpRateLimiter,
 } from './routes/pairing.ts';
 import {
 	handlePushInfo,
@@ -101,6 +107,7 @@ const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,64}$/;
 
 const PAT_HEALTHZ = new URLPattern({ pathname: '/healthz' });
 const PAT_EVENTS = new URLPattern({ pathname: '/api/events' });
+const PAT_ADMIN_RPC = new URLPattern({ pathname: '/api/admin/rpc' });
 const PAT_ADMIN_BACKUP = new URLPattern({ pathname: '/api/admin/backup' });
 const PAT_ADMIN_TEMPLATES = new URLPattern({ pathname: '/api/admin/templates' });
 const PAT_ADMIN_ASSET = new URLPattern({ pathname: '/admin/:asset' });
@@ -226,6 +233,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 	vapidSubject: string;
 	trustProxy: boolean;
 	trustProxyHops: number;
+	proxyMode: ProxyMode;
+	trustForwardedHost: boolean;
+	trustForwardedPrefix: boolean;
+	trustedProxyIps: readonly string[];
+	strictHostRouting: boolean;
+	disableAdmin: boolean;
+	allowUnrestrictedAdminProxy: boolean;
 	adminHost: string | null;
 	maxBodyBytes: number;
 	corsOrigin: string;
@@ -237,6 +251,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 	sseBroker: SseBroker;
 	get jtiReplayCache(): JtiReplayCache {
 		return this.#jtiReplayCache;
+	}
+	get pairingRateLimiter(): PairingIpRateLimiter {
+		return this.#pairingRateLimiter;
 	}
 	shareRoutes: ReturnType<typeof createShareRouteHandlers>;
 	defaultAppFiles: Map<string, DefaultAppFile> = new Map();
@@ -252,6 +269,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 	#adminWebAuthn: AdminWebAuthnManager;
 	#pairingTickets = new PairingTicketStore();
 	#jtiReplayCache = new JtiReplayCache();
+	#pairingRateLimiter = new PairingIpRateLimiter();
 	#shutdownCtrl = new AbortController();
 	#corsAllowedOriginSet: Set<string>;
 
@@ -264,6 +282,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 		options?: {
 			trustProxy?: boolean;
 			trustProxyHops?: number;
+			proxyMode?: ProxyMode;
+			trustForwardedHost?: boolean;
+			trustForwardedPrefix?: boolean;
+			trustedProxyIps?: readonly string[];
+			strictHostRouting?: boolean;
+			disableAdmin?: boolean;
+			allowUnrestrictedAdminProxy?: boolean;
 			adminHost?: string | null;
 			maxBodyBytes?: number;
 			corsOrigin?: string;
@@ -281,6 +306,19 @@ export class TiddlyPWASyncApp implements ServerContext {
 		this.vapidSubject = vapidSubject;
 		this.trustProxy = options?.trustProxy ?? false;
 		this.trustProxyHops = clampProxyHops(options?.trustProxyHops);
+		const parsedMode = parseProxyMode(options?.proxyMode);
+		if (!parsedMode) {
+			throw new Error(`Invalid proxyMode (${String(options?.proxyMode)}). Must be "standard" or "cloudflare".`);
+		}
+		this.proxyMode = parsedMode;
+		this.trustForwardedHost = options?.trustForwardedHost ?? false;
+		this.trustForwardedPrefix = options?.trustForwardedPrefix ?? false;
+		this.trustedProxyIps = options?.trustedProxyIps !== undefined
+			? [...options.trustedProxyIps]
+			: [...DEFAULT_TRUSTED_PROXY_IPS];
+		this.strictHostRouting = options?.strictHostRouting ?? false;
+		this.disableAdmin = options?.disableAdmin ?? false;
+		this.allowUnrestrictedAdminProxy = options?.allowUnrestrictedAdminProxy ?? false;
 		const rawAdminHost = options?.adminHost?.trim() || '';
 		if (rawAdminHost) {
 			const normalizedAdminHost = normalizeAdminHost(rawAdminHost);
@@ -313,6 +351,8 @@ export class TiddlyPWASyncApp implements ServerContext {
 			basePath: this.basepath,
 			trustProxyHeaders: this.trustProxy,
 			trustProxyHops: this.trustProxyHops,
+			proxyMode: this.proxyMode,
+			trustedProxyIps: this.trustedProxyIps,
 		});
 	}
 
@@ -462,6 +502,24 @@ export class TiddlyPWASyncApp implements ServerContext {
 			get trustProxyHops() {
 				return app.trustProxyHops;
 			},
+			get proxyMode() {
+				return app.proxyMode;
+			},
+			get trustForwardedHost() {
+				return app.trustForwardedHost;
+			},
+			get trustForwardedPrefix() {
+				return app.trustForwardedPrefix;
+			},
+			get trustedProxyIps() {
+				return app.trustedProxyIps;
+			},
+			get strictHostRouting() {
+				return app.strictHostRouting;
+			},
+			get disableAdmin() {
+				return app.disableAdmin;
+			},
 			get adminHost() {
 				return app.adminHost;
 			},
@@ -487,6 +545,9 @@ export class TiddlyPWASyncApp implements ServerContext {
 			},
 			get jtiReplayCache() {
 				return app.jtiReplayCache;
+			},
+			get pairingRateLimiter() {
+				return app.pairingRateLimiter;
 			},
 			get defaultAppFiles() {
 				return app.defaultAppFiles;
@@ -660,6 +721,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 			};
 		}
 
+		if (!allowUnregistered && wiki.reauth_required === 1) {
+			return {
+				ok: false,
+				response: Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: corsHeadersFn(), status: 403 }),
+			};
+		}
+
 		if (!proofHeader) {
 			if (allowUnregistered) return { ok: true };
 			return {
@@ -815,6 +883,10 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
 		}
 
+		if (wiki.reauth_required === 1) {
+			return Response.json({ error: 'EDEVICEUNREGISTERED' }, { headers: ctx.corsHeaders(), status: 403 });
+		}
+
 		attachRequestProofMeta(req.headers, {
 			method: 'GET',
 			pathname: `${ctx.effectiveBasepath}${url.pathname}`,
@@ -852,10 +924,37 @@ export class TiddlyPWASyncApp implements ServerContext {
 		});
 	}
 
+	async #handleAdminRpcEndpoint(
+		ctx: ServerContext,
+		req: Request,
+		info?: Deno.ServeHandlerInfo,
+	): Promise<Response> {
+		if (req.method === 'OPTIONS') return ctx.preflightResp('POST, OPTIONS');
+		if (req.method !== 'POST') return this.#methodNotAllowed(ctx, 'POST, OPTIONS');
+		let rawData: unknown;
+		try {
+			const parsed = await readRawAndJsonBounded(req, this.maxBodyBytes);
+			rawData = parsed.data;
+		} catch (e) {
+			if (e instanceof BodyTooLargeError) {
+				return Response.json({ error: 'ETOOLARGE' }, { headers: ctx.corsHeaders(), status: 413 });
+			}
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
+		if (typeof rawData !== 'object' || rawData === null || Array.isArray(rawData)) {
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
+		const data = rawData as Record<string, unknown>;
+		if (data.tiddlypwa !== 1 || typeof data.op !== 'string' || !data.op || !ADMIN_OPS.has(data.op)) {
+			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+		}
+		return await handleAdminRpc(ctx, this.#adminGuard, this.#adminWebAuthn, data.op, data, req, info);
+	}
+
 	async #handleApiEndpoint(
 		ctx: ServerContext,
 		req: Request,
-		isAdminAllowed: boolean,
+		urlHalftoken: string,
 		info?: Deno.ServeHandlerInfo,
 	): Promise<Response> {
 		if (req.method === 'OPTIONS') return ctx.preflightResp('POST, GET, OPTIONS');
@@ -889,10 +988,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 			bodyHash,
 		});
 		if (ADMIN_OPS.has(data.op)) {
-			if (!isAdminAllowed) {
-				return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
-			}
-			return await handleAdminRpc(ctx, this.#adminGuard, this.#adminWebAuthn, data.op, data, req, info);
+			return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 		}
 		const isShareOp = data.op === 'share_create' || data.op === 'share_list' || data.op === 'share_revoke';
 		const handler = Object.hasOwn(RPC_HANDLERS, data.op) ? RPC_HANDLERS[data.op] : undefined;
@@ -900,13 +996,42 @@ export class TiddlyPWASyncApp implements ServerContext {
 			return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
 		}
 
+		// Validate /:halftoken/tid.dly path segment matches payload halftoken / wiki token
+		if (urlHalftoken) {
+			if (HALFTOKEN_PAIRING_OPS.has(data.op)) {
+				const ht = typeof data.halftoken === 'string' ? data.halftoken : '';
+				if (!HALFTOKEN_RE.test(urlHalftoken) || !constantTimeEqual(urlHalftoken, ht)) {
+					return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
+				}
+			} else {
+				const tok = typeof data.token === 'string' ? data.token : '';
+				if (!tok) {
+					return Response.json({ error: 'EPROTO' }, { headers: ctx.corsHeaders(), status: 400 });
+				}
+				if (!HALFTOKEN_RE.test(urlHalftoken) || !isExactHalftokenForWiki(urlHalftoken, tok)) {
+					return Response.json({ error: 'EAUTH' }, { headers: ctx.corsHeaders(), status: 401 });
+				}
+			}
+		}
+
 		// Tenant isolation on custom notebook domains
 		if (ctx.domainWiki) {
 			if (HALFTOKEN_PAIRING_OPS.has(data.op)) {
+				if (!checkPairingIpRateLimit(ctx, req.headers, info)) {
+					return Response.json(
+						{ error: 'ERATELIMIT' },
+						{ headers: ctx.corsHeaders({ 'retry-after': '10' }), status: 429 },
+					);
+				}
 				const ht = typeof data.halftoken === 'string' ? data.halftoken : '';
-				if (!HALFTOKEN_RE.test(ht) || !ctx.domainWiki.token.startsWith(ht)) {
+				if (!HALFTOKEN_RE.test(ht) || !isExactHalftokenForWiki(ht, ctx.domainWiki.token)) {
 					return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 				}
+				// Already rate-limit counted above; pass a context that avoids double-counting in handlePairing*
+				const countedCtx: ServerContext = Object.create(ctx, {
+					pairingRateLimiter: { value: { allow: () => true } },
+				});
+				return await handler!(countedCtx, data, req.headers, info);
 			} else {
 				const tok = typeof data.token === 'string' ? data.token : '';
 				if (!tok) {
@@ -929,7 +1054,11 @@ export class TiddlyPWASyncApp implements ServerContext {
 		return await handler!(ctx, data, req.headers, info);
 	}
 
-	async handle(req: Request, info?: Deno.ServeHandlerInfo): Promise<Response> {
+	async handle(
+		req: Request,
+		info?: Deno.ServeHandlerInfo,
+		override?: { adminListener?: boolean },
+	): Promise<Response> {
 		const reqOrigin = req.headers.get('origin');
 		const shareInfo = info?.remoteAddr && 'hostname' in info.remoteAddr
 			? { remoteAddr: { hostname: info.remoteAddr.hostname } }
@@ -938,12 +1067,32 @@ export class TiddlyPWASyncApp implements ServerContext {
 		try {
 			const meta = resolveRequestMeta(
 				req,
-				{ trustProxy: this.trustProxy, trustProxyHops: this.trustProxyHops },
+				{
+					trustProxy: this.trustProxy,
+					trustProxyHops: this.trustProxyHops,
+					proxyMode: this.proxyMode,
+					trustForwardedHost: this.trustForwardedHost,
+					trustForwardedPrefix: this.trustForwardedPrefix,
+					trustedProxyIps: this.trustedProxyIps,
+				},
 				shareInfo,
 			);
+			const isAdminListener = override?.adminListener === true;
+			const effectiveDisableAdmin = isAdminListener ? false : this.disableAdmin;
 			const isAdminHost = this.adminHost ? hostMatchesConfigured(meta, this.adminHost) : false;
 			const domainWiki = isAdminHost ? null : this.#matchDomainWiki(meta);
-			const isAdminAllowed = !domainWiki && !meta.hostInvalid && (this.adminHost ? isAdminHost : true);
+			let isAdminAllowed: boolean;
+			if (effectiveDisableAdmin) {
+				isAdminAllowed = false;
+			} else if (domainWiki || meta.hostInvalid) {
+				isAdminAllowed = false;
+			} else if (this.adminHost) {
+				isAdminAllowed = isAdminHost;
+			} else if (!isAdminListener && this.trustProxy && !this.allowUnrestrictedAdminProxy) {
+				isAdminAllowed = false;
+			} else {
+				isAdminAllowed = true;
+			}
 
 			// Scoped BASE_PATH / X-Forwarded-Prefix resolution
 			let effectiveBasepath = '';
@@ -981,12 +1130,17 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 			reqCtx = this.#createRequestContext(reqOrigin, effectiveBasepath, meta, domainWiki);
 
-			// /healthz is always reachable on every host (exempt from ADMIN_HOST and custom-domain restrictions)
+			// /healthz is always reachable on every host (exempt from ADMIN_HOST, STRICT_HOST_ROUTING, and custom-domain restrictions)
 			if (PAT_HEALTHZ.test(effectiveReq.url)) {
 				if (effectiveReq.method !== 'GET' && effectiveReq.method !== 'HEAD') {
 					return this.#methodNotAllowed(reqCtx, 'GET, HEAD');
 				}
 				return handleHealthz(reqCtx, effectiveReq);
+			}
+
+			// Strict host routing: reject unmapped hostnames unless serving a registered custom domain or allowed admin host
+			if (this.strictHostRouting && !domainWiki && !isAdminAllowed) {
+				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
 			}
 
 			const shareResp = this.shareRoutes.handleHttp(effectiveReq, shareInfo, {
@@ -1002,7 +1156,7 @@ export class TiddlyPWASyncApp implements ServerContext {
 
 			if (domainWiki) {
 				if (PAT_API_ROOT.test(effectiveReq.url)) {
-					return await this.#handleApiEndpoint(reqCtx, effectiveReq, false, info);
+					return await this.#handleApiEndpoint(reqCtx, effectiveReq, '', info);
 				}
 				if (PAT_HOME.test(effectiveReq.url)) {
 					if (
@@ -1029,6 +1183,13 @@ export class TiddlyPWASyncApp implements ServerContext {
 					return await handleAppFileForWiki(reqCtx, effectiveReq, domainWiki, filename);
 				}
 				return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+			}
+
+			if (PAT_ADMIN_RPC.test(effectiveReq.url)) {
+				if (!isAdminAllowed) {
+					return Response.json({ error: 'EEXIST' }, { headers: reqCtx.corsHeaders(), status: 404 });
+				}
+				return await this.#handleAdminRpcEndpoint(reqCtx, effectiveReq, info);
 			}
 
 			if (PAT_ADMIN_BACKUP.test(effectiveReq.url)) {
@@ -1081,8 +1242,14 @@ export class TiddlyPWASyncApp implements ServerContext {
 				);
 			}
 
-			if (PAT_API.test(effectiveReq.url)) {
-				return await this.#handleApiEndpoint(reqCtx, effectiveReq, isAdminAllowed, info);
+			const apiMatch = PAT_API.exec(effectiveReq.url);
+			if (apiMatch) {
+				return await this.#handleApiEndpoint(
+					reqCtx,
+					effectiveReq,
+					apiMatch.pathname.groups.halftoken || '',
+					info,
+				);
 			}
 
 			if (PAT_HOME.test(effectiveReq.url)) {

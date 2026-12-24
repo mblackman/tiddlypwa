@@ -10,6 +10,9 @@ import type { WikiTemplateRow, WikiTemplateSummary } from '../data.d.ts';
 import {
 	hostMatchesConfigured,
 	normalizeCustomDomain,
+	normalizeRateLimitIp,
+	type ProxyConfig,
+	type ProxyMode,
 	resolveClientIpFromHeaders,
 	resolveRequestMeta,
 } from '../proxy.ts';
@@ -248,17 +251,30 @@ export class AdminAuthGuard {
 		}
 	}
 
-	getClientIp(req: Request, trustProxy: boolean, info?: Deno.ServeHandlerInfo, trustProxyHops = 1): string {
+	getClientIp(
+		req: Request,
+		trustProxy: boolean,
+		info?: Deno.ServeHandlerInfo,
+		trustProxyHops = 1,
+		options?: { proxyMode?: ProxyMode; trustedProxyIps?: readonly string[] },
+	): string {
 		const remote = info?.remoteAddr as Deno.NetAddr | undefined;
 		return resolveClientIpFromHeaders(
 			req.headers,
 			trustProxy,
 			remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
 			trustProxyHops,
+			options,
 		).ip;
 	}
 
+	#rateLimitKey(rawIp: string): string {
+		const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+		return normalizeRateLimitIp(trimmed) || trimmed || 'local';
+	}
+
 	checkRateLimit(ctx: ServerContext, clientIp: string): Response | null {
+		const key = this.#rateLimitKey(clientIp);
 		const now = Date.now();
 		if (this.#globalFailures.resetAt <= now) {
 			this.#globalFailures = { count: 0, resetAt: 0 };
@@ -269,10 +285,10 @@ export class AdminAuthGuard {
 				{ headers: { ...ctx.corsHeaders(), 'cache-control': 'no-store', 'retry-after': retryAfter }, status: 429 },
 			);
 		}
-		const entry = this.#failures.get(clientIp);
+		const entry = this.#failures.get(key);
 		if (!entry) return null;
 		if (entry.resetAt <= now) {
-			this.#failures.delete(clientIp);
+			this.#failures.delete(key);
 			return null;
 		}
 		if (entry.count >= ADMIN_RATE_LIMIT_MAX) {
@@ -286,9 +302,10 @@ export class AdminAuthGuard {
 	}
 
 	recordAttempt(clientIp: string, failedAuth: boolean): void {
+		const key = this.#rateLimitKey(clientIp);
 		const now = Date.now();
 		if (!failedAuth) {
-			this.#failures.delete(clientIp);
+			this.#failures.delete(key);
 			return;
 		}
 		if (this.#globalFailures.resetAt <= now) {
@@ -296,7 +313,7 @@ export class AdminAuthGuard {
 		} else {
 			this.#globalFailures.count++;
 		}
-		if (!this.#failures.has(clientIp) && this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
+		if (!this.#failures.has(key) && this.#failures.size >= ADMIN_FAILURES_MAX_KEYS) {
 			for (const [k, v] of this.#failures) {
 				if (v.resetAt <= now) this.#failures.delete(k);
 			}
@@ -305,17 +322,18 @@ export class AdminAuthGuard {
 				if (oldest !== undefined) this.#failures.delete(oldest);
 			}
 		}
-		const prev = this.#failures.get(clientIp);
+		const prev = this.#failures.get(key);
 		if (!prev || prev.resetAt <= now) {
-			this.#failures.set(clientIp, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
+			this.#failures.set(key, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
 		} else {
 			prev.count++;
 		}
 	}
 
 	checkPasskeyOptionsRateLimit(ctx: ServerContext, clientIp: string): Response | null {
+		const key = this.#rateLimitKey(clientIp);
 		const now = Date.now();
-		if (!this.#passkeyOptHits.has(clientIp) && this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
+		if (!this.#passkeyOptHits.has(key) && this.#passkeyOptHits.size >= ADMIN_FAILURES_MAX_KEYS) {
 			for (const [k, v] of this.#passkeyOptHits) {
 				if (v.resetAt <= now) this.#passkeyOptHits.delete(k);
 			}
@@ -324,9 +342,9 @@ export class AdminAuthGuard {
 				if (oldest !== undefined) this.#passkeyOptHits.delete(oldest);
 			}
 		}
-		const prev = this.#passkeyOptHits.get(clientIp);
+		const prev = this.#passkeyOptHits.get(key);
 		if (!prev || prev.resetAt <= now) {
-			this.#passkeyOptHits.set(clientIp, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
+			this.#passkeyOptHits.set(key, { count: 1, resetAt: now + ADMIN_RATE_LIMIT_WINDOW_MS });
 			return null;
 		}
 		if (prev.count >= ADMIN_PASSKEY_OPT_RATE_LIMIT_MAX) {
@@ -381,7 +399,20 @@ export async function handleAdminRpc(
 	req: Request,
 	info?: Deno.ServeHandlerInfo,
 ): Promise<Response> {
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
+	const remote = info?.remoteAddr as Deno.NetAddr | undefined;
+	const proxyInfo = remote ? { remoteAddr: { hostname: remote.hostname } } : undefined;
+	const proxyConfig: ProxyConfig = {
+		trustProxy: ctx.trustProxy,
+		trustProxyHops: ctx.trustProxyHops,
+		proxyMode: ctx.proxyMode,
+		trustForwardedHost: ctx.trustForwardedHost,
+		trustForwardedPrefix: ctx.trustForwardedPrefix,
+		trustedProxyIps: ctx.trustedProxyIps,
+	};
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops, {
+		proxyMode: ctx.proxyMode,
+		trustedProxyIps: ctx.trustedProxyIps,
+	});
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 
@@ -397,7 +428,7 @@ export async function handleAdminRpc(
 	if (op === 'admin_passkey_auth_options') {
 		const optBlocked = guard.checkPasskeyOptionsRateLimit(ctx, clientIp);
 		if (optBlocked) return optBlocked;
-		const res = await webauthn.createAuthenticationOptions(ctx.db, req, ctx.trustProxy, ctx.trustProxyHops);
+		const res = await webauthn.createAuthenticationOptions(ctx.db, req, proxyConfig, ctx.trustProxyHops, proxyInfo);
 		if (!res.ok) {
 			return Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
 		}
@@ -456,7 +487,7 @@ export async function handleAdminRpc(
 		const revokedCount = webauthn.sessions.revokeAllSessions(keepCurrent ? bearerToken : null);
 		resp = Response.json({ ok: true, revokedCount }, { headers: noStoreHeaders, status: 200 });
 	} else if (op === 'admin_passkey_register_options') {
-		const res = await webauthn.createRegistrationOptions(ctx.db, req, ctx.trustProxy, ctx.trustProxyHops);
+		const res = await webauthn.createRegistrationOptions(ctx.db, req, proxyConfig, ctx.trustProxyHops, proxyInfo);
 		if (!res.ok) {
 			resp = Response.json({ error: res.error }, { headers: noStoreHeaders, status: res.status });
 		} else {
@@ -483,7 +514,7 @@ export async function handleAdminRpc(
 			}
 		}
 	} else if (op === 'admin_passkey_list') {
-		const webauthnCtx = resolveWebAuthnContext(req, ctx.trustProxy, ctx.trustProxyHops);
+		const webauthnCtx = resolveWebAuthnContext(req, proxyConfig, ctx.trustProxyHops, proxyInfo);
 		const sessionExpiry = bearerToken ? webauthn.sessions.getSessionExpiry(bearerToken) : null;
 		const passkeys = ctx.db.listAdminPasskeys().map((p) => ({
 			credId: p.cred_id,
@@ -862,14 +893,10 @@ export async function handleAdminRpc(
 			appFiles[name] = { rawBytes: file.rawsize, brotliBytes: file.body.byteLength };
 		}
 		const vapidPublicKey = ctx.db.getServerConfig('vapid_public_key') ?? null;
-		const remote = info?.remoteAddr as Deno.NetAddr | undefined;
-		const reqMeta = ctx.requestMeta ?? resolveRequestMeta(
-			req,
-			{ trustProxy: ctx.trustProxy, trustProxyHops: ctx.trustProxyHops },
-			remote ? { remoteAddr: { hostname: remote.hostname } } : undefined,
-		);
+		const reqMeta = ctx.requestMeta ?? resolveRequestMeta(req, proxyConfig, proxyInfo);
 		const customDomains = ctx.db.listCustomDomains();
 		const proxyWarnings: string[] = [];
+		const hasCloudflareHeader = Boolean(reqMeta.rawHeaders.cfConnectingIp);
 		const hasAnyProxyHeader = Boolean(
 			reqMeta.rawHeaders.xForwardedHost ||
 				reqMeta.rawHeaders.xForwardedProto ||
@@ -880,14 +907,27 @@ export async function handleAdminRpc(
 				reqMeta.rawHeaders.forwarded,
 		);
 		if (!ctx.trustProxy && hasAnyProxyHeader) {
+			if (hasCloudflareHeader) {
+				proxyWarnings.push(
+					'Cloudflare proxy headers (CF-Connecting-IP / X-Forwarded-*) were detected, but TRUST_PROXY is disabled. Set TRUST_PROXY=true, PROXY_MODE=cloudflare, and ADMIN_HOST (or a dedicated ADMIN_PORT) so client IPs and HTTPS are resolved safely.',
+				);
+			} else {
+				proxyWarnings.push(
+					'Reverse proxy headers (X-Forwarded-* / Forwarded) were detected, but TRUST_PROXY is disabled. Set TRUST_PROXY=true and ADMIN_HOST (or a dedicated ADMIN_PORT) if this server is only reachable through your reverse proxy.',
+				);
+			}
+		}
+		if (ctx.trustProxy && ctx.proxyMode !== 'cloudflare' && hasCloudflareHeader) {
 			proxyWarnings.push(
-				'Reverse proxy headers (X-Forwarded-* / Forwarded) were detected, but TRUST_PROXY is disabled. Set TRUST_PROXY=true if this server is only reachable through your reverse proxy.',
+				'CF-Connecting-IP header was detected while PROXY_MODE is "standard". For Cloudflare Tunnel / Cloudflare proxy deployments, set PROXY_MODE=cloudflare so spoofed X-Forwarded-* headers are ignored.',
 			);
 		}
 		const isLocalhost = reqMeta.hostname === 'localhost' || reqMeta.hostname.endsWith('.localhost');
 		if (ctx.trustProxy && reqMeta.proto !== 'https' && !isLocalhost) {
 			proxyWarnings.push(
-				'Effective protocol is http:// behind TRUST_PROXY=true. Configure your reverse proxy to forward X-Forwarded-Proto: https (or Forwarded: proto=https) so WebAuthn passkeys and Secure Context APIs work.',
+				ctx.proxyMode === 'cloudflare'
+					? 'Effective protocol is http:// behind PROXY_MODE=cloudflare. Ensure Cloudflare forwards X-Forwarded-Proto: https so WebAuthn passkeys and Secure Context APIs work.'
+					: 'Effective protocol is http:// behind TRUST_PROXY=true. Configure your reverse proxy to forward X-Forwarded-Proto: https (or Forwarded: proto=https) so WebAuthn passkeys and Secure Context APIs work.',
 			);
 		}
 		if (customDomains.length > 0 && !ctx.adminHost) {
@@ -907,7 +947,8 @@ export async function handleAdminRpc(
 				);
 			}
 		}
-		const effectivePrefixSource = ctx.trustProxy && reqMeta.prefix && ctx.effectiveBasepath === reqMeta.prefix
+		const effectivePrefixSource = ctx.trustProxy && ctx.trustForwardedPrefix && ctx.proxyMode === 'standard' &&
+				reqMeta.prefix && ctx.effectiveBasepath === reqMeta.prefix
 			? 'x-forwarded-prefix'
 			: (ctx.effectiveBasepath && ctx.effectiveBasepath === ctx.basepath ? 'base-path' : 'none');
 		resp = Response.json(
@@ -924,6 +965,11 @@ export async function handleAdminRpc(
 				corsOrigins: [...ctx.corsAllowedOrigins],
 				trustProxy: ctx.trustProxy,
 				trustProxyHops: ctx.trustProxyHops,
+				proxyMode: ctx.proxyMode,
+				trustForwardedHost: ctx.trustForwardedHost,
+				trustForwardedPrefix: ctx.trustForwardedPrefix,
+				strictHostRouting: ctx.strictHostRouting,
+				disableAdmin: ctx.disableAdmin,
 				adminHost: ctx.adminHost,
 				customDomainCount: customDomains.length,
 				proxyDiagnostics: {
@@ -1056,7 +1102,10 @@ export async function handleAdminBackup(
 	if (req.method !== 'POST') {
 		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
 	}
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops, {
+		proxyMode: ctx.proxyMode,
+		trustedProxyIps: ctx.trustedProxyIps,
+	});
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 
@@ -1153,7 +1202,10 @@ export async function handleAdminTemplateUpload(
 	if (req.method !== 'POST') {
 		return new Response(null, { status: 405, headers: { ...noStoreHeaders, allow: 'POST, OPTIONS' } });
 	}
-	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops);
+	const clientIp = guard.getClientIp(req, ctx.trustProxy, info, ctx.trustProxyHops, {
+		proxyMode: ctx.proxyMode,
+		trustedProxyIps: ctx.trustedProxyIps,
+	});
 	const blocked = guard.checkRateLimit(ctx, clientIp);
 	if (blocked) return blocked;
 

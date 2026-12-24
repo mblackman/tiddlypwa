@@ -146,8 +146,11 @@ export async function handleDeviceRegister(
 				return;
 			}
 		} else {
-			const activeCount = ctx.db.listWikiDevices(token).filter((d) => d.revoked_at === null).length;
-			if ((activeCount > 0 || needsReauth) && !ctx.consumePairingTicket(pairingTicket, token)) {
+			const allDevices = ctx.db.listWikiDevices(token);
+			if (
+				(Boolean(freshWiki.authcode) || allDevices.length > 0 || needsReauth) &&
+				!ctx.consumePairingTicket(pairingTicket, token)
+			) {
 				pairingRequired = true;
 				return;
 			}

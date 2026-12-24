@@ -565,8 +565,10 @@ Deno.test('migration v0.4.1 -> v0.5.0: migrated v1 tiddlers, blobs, and tombston
 		assertEquals(bootstrapJson.keyEnvelope, null);
 		assertEquals(bootstrapJson.keyEnvelopeVersion, 0);
 
-		// Register device for migrated wiki before syncing
-		const dev = await registerTestDevice(app, fx.tokenA, fx.authcodeA);
+		// Register device for migrated wiki (already has authcode bound -> requires pairing ticket) before syncing
+		const dev = await registerTestDevice(app, fx.tokenA, fx.authcodeA, undefined, {
+			pairingTicket: app.mintPairingTicket(fx.tokenA).ticket,
+		});
 
 		// 2. Full sync_pull from sinceSeq: 0 returns all existing v1 tiddlers, separate-body blobs, and tombstones.
 		const syncReadResp = await postSignedRpc(app, dev, {

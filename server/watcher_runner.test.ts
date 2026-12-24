@@ -327,7 +327,6 @@ Deno.test('End-to-end sync_watchers, Ed25519 TOFU & tamper defense, run_watcher,
 	const token = 'wiki-watcher-e2e-token-12345678901234567890';
 	const authcode = 'wiki-auth-1';
 	db.createWiki(token, 'Watcher E2E Wiki');
-	db.updateWikiAuthcode(token, authcode);
 	const dev = await registerTestDevice(app, token, authcode);
 
 	await getOrCreateVapidKeys(db);

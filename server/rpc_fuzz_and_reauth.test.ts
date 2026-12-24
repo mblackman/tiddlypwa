@@ -35,7 +35,7 @@ function makeApp(opts?: { trustProxy?: boolean; resolveDnsFn?: DnsResolverFn }) 
 
 async function adminRpc(app: TiddlyPWASyncApp, payload: Record<string, unknown>): Promise<Response> {
 	return await app.handle(
-		new Request('http://localhost/tid.dly', {
+		new Request('http://localhost/api/admin/rpc', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ tiddlypwa: 1, atoken: ADMIN_PASSWORD, ...payload }),
@@ -485,8 +485,8 @@ Deno.test('QA-17: 3x unauthenticated pairing_request_create does NOT block authe
 	resetPairingRateLimiterForTest();
 	const { db, app } = makeApp();
 	try {
-		const token = 'qa17-pairing-dos-token-0123456789abcdef';
-		const halftoken = token.slice(0, 24);
+		const token = 'qa17-pairing-dos-token-0123456789abcdef0123';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		const authcode = 'qa17-authcode';
 		db.createWiki(token, 'QA17');
 		const devA = await registerTestDevice(app, token, authcode);
@@ -613,8 +613,8 @@ Deno.test('QA-34: device_register rejects SSRF pushEndpoint URLs and accepts val
 Deno.test('QA-35: GET /<halftoken>/ returns 302 redirect to ./app.html preserving query string', async () => {
 	const { db, app } = makeApp();
 	try {
-		const token = 'qa35-scope-redirect-token-0123456789abcd';
-		const halftoken = token.slice(0, 24);
+		const token = 'qa35-scope-redirect-token-0123456789abcdef0';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		db.createWiki(token, 'QA35');
 
 		const r1 = await app.handle(new Request(`http://localhost/${halftoken}/`));
@@ -747,7 +747,7 @@ Deno.test('get_key_envelope and admin_pairing_ticket RPC contracts', async () =>
 
 		// admin_pairing_ticket rejects bad admin password (401) and nonexistent wiki (404)
 		const badAdmin = await app.handle(
-			new Request('http://localhost/tid.dly', {
+			new Request('http://localhost/api/admin/rpc', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ tiddlypwa: 1, op: 'admin_pairing_ticket', atoken: 'wrong', token }),
@@ -771,8 +771,8 @@ Deno.test('HTTP security-header contract matrix across all public and API endpoi
 	const { db, app } = makeApp();
 	await app.loadDefaultApp();
 	try {
-		const token = 'sec-headers-matrix-token-0123456789abc';
-		const halftoken = token.slice(0, 24);
+		const token = 'sec-headers-matrix-token-0123456789abcdef01';
+		const halftoken = token.slice(0, Math.floor(token.length / 2));
 		const authcode = 'sec-headers-auth';
 		db.createWiki(token, 'SecurityHeaders');
 		const dev = await registerTestDevice(app, token, authcode);

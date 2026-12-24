@@ -1166,6 +1166,7 @@ export async function runScaleBenchmark(options: {
 				authcode: seeded.summary.authcode,
 				deviceId: benchDev.deviceId,
 				publicKey: benchDev.publicKey,
+				pairingTicket: app.mintPairingTicket(seeded.summary.wikiToken).ticket,
 			}),
 		);
 		if (!regResp.ok) {

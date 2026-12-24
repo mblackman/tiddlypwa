@@ -41,7 +41,6 @@ Deno.test('sync_schedules and tickScheduledNotifications: E2E encrypted broadcas
 
 	const token = 'wiki_sched_token_12345678901234567890';
 	db.createWiki(token, 'Schedule Wiki');
-	db.updateWikiAuthcode(token, 'valid_auth');
 	const dev = await registerTestDevice(app, token, 'valid_auth');
 
 	const subA = await generateMockBrowserSubscription();
@@ -172,7 +171,6 @@ Deno.test('sync_schedules: rejects wrong authcode or malformed payloads', async 
 
 	const token = 'wiki_sched_err_12345678901234567890';
 	db.createWiki(token, 'Schedule Error Wiki');
-	db.updateWikiAuthcode(token, 'correct_auth');
 	const dev = await registerTestDevice(app, token, 'correct_auth');
 
 	// Wrong authcode
@@ -297,7 +295,6 @@ Deno.test('Batch 5 scheduler: concurrent reschedule during slow push delivery pr
 	);
 	const token = 'wiki_sched_race_12345678901234567890';
 	db.createWiki(token);
-	db.updateWikiAuthcode(token, 'auth1');
 	const dev = await registerTestDevice(app, token, 'auth1');
 	const sub = await generateMockBrowserSubscription();
 	db.upsertPushSubscription({

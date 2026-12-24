@@ -6,6 +6,8 @@ const utfdec = new TextDecoder();
 
 export const DEVICE_PROOF_MAX_SKEW_SEC = 60;
 export const DEVICE_PROOF_MAX_JTI_ENTRIES = 10_000;
+export const DEVICE_PROOF_MAX_JTI_PER_SCOPE = 256;
+export const DEVICE_PROOF_DEFAULT_JTI_TTL_SEC = DEVICE_PROOF_MAX_SKEW_SEC * 2 + 5;
 const MAX_PUBKEY_CACHE_ENTRIES = 1024;
 const JTI_RE = /^[A-Za-z0-9_-]{12,64}$/;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -43,35 +45,98 @@ export function computeBodySha256B64Url(rawBody: Uint8Array | string): string {
 }
 
 export class JtiReplayCache {
-	#entries = new Map<string, number>();
+	#entries = new Map<string, { exp: number; scope: string | undefined }>();
+	#scopeEntries = new Map<string, Set<string>>();
 	#maxEntries: number;
+	#maxEntriesPerScope: number;
 
-	constructor(maxEntries = DEVICE_PROOF_MAX_JTI_ENTRIES) {
-		this.#maxEntries = maxEntries;
+	constructor(
+		maxEntries = DEVICE_PROOF_MAX_JTI_ENTRIES,
+		maxEntriesPerScope = DEVICE_PROOF_MAX_JTI_PER_SCOPE,
+	) {
+		this.#maxEntries = Math.max(1, Math.floor(maxEntries));
+		this.#maxEntriesPerScope = Math.max(1, Math.floor(maxEntriesPerScope));
+	}
+
+	#deleteKey(key: string, scope: string | undefined): void {
+		this.#entries.delete(key);
+		if (scope !== undefined) {
+			const scopeSet = this.#scopeEntries.get(scope);
+			if (scopeSet) {
+				scopeSet.delete(key);
+				if (scopeSet.size === 0) {
+					this.#scopeEntries.delete(scope);
+				}
+			}
+		}
 	}
 
 	/** Returns true if jti is fresh and recorded; false if already seen (replay). */
-	checkAndRecord(key: string, nowSec: number, ttlSec = DEVICE_PROOF_MAX_SKEW_SEC + 5): boolean {
-		const exp = this.#entries.get(key);
-		if (exp !== undefined && exp > nowSec) {
-			return false;
+	checkAndRecord(
+		key: string,
+		nowSec: number,
+		ttlSec = DEVICE_PROOF_DEFAULT_JTI_TTL_SEC,
+		scopeKey?: string,
+	): boolean {
+		const existing = this.#entries.get(key);
+		if (existing !== undefined) {
+			if (existing.exp > nowSec) {
+				return false;
+			}
+			this.#deleteKey(key, existing.scope);
 		}
+
+		const effectiveScope = scopeKey || undefined;
+
+		// Enforce per-scope cap first so one noisy device/wiki cannot evict other devices' entries
+		if (effectiveScope !== undefined) {
+			let scopeSet = this.#scopeEntries.get(effectiveScope);
+			if (scopeSet && scopeSet.size >= this.#maxEntriesPerScope) {
+				for (const k of scopeSet) {
+					const ent = this.#entries.get(k);
+					if (!ent || ent.exp <= nowSec) {
+						this.#deleteKey(k, effectiveScope);
+					}
+				}
+				scopeSet = this.#scopeEntries.get(effectiveScope);
+				while (scopeSet && scopeSet.size >= this.#maxEntriesPerScope) {
+					const oldestInScope = scopeSet.values().next().value;
+					if (oldestInScope === undefined) break;
+					this.#deleteKey(oldestInScope, effectiveScope);
+					scopeSet = this.#scopeEntries.get(effectiveScope);
+				}
+			}
+		}
+
+		// Enforce global cap: prune expired entries first, then evict oldest
 		if (this.#entries.size >= this.#maxEntries) {
-			for (const [k, v] of this.#entries) {
-				if (v <= nowSec) this.#entries.delete(k);
+			for (const [k, ent] of this.#entries) {
+				if (ent.exp <= nowSec) {
+					this.#deleteKey(k, ent.scope);
+				}
 			}
 			while (this.#entries.size >= this.#maxEntries) {
-				const oldest = this.#entries.keys().next().value;
+				const oldest = this.#entries.entries().next().value;
 				if (oldest === undefined) break;
-				this.#entries.delete(oldest);
+				this.#deleteKey(oldest[0], oldest[1].scope);
 			}
 		}
-		this.#entries.set(key, nowSec + ttlSec);
+
+		this.#entries.set(key, { exp: nowSec + ttlSec, scope: effectiveScope });
+		if (effectiveScope !== undefined) {
+			let scopeSet = this.#scopeEntries.get(effectiveScope);
+			if (!scopeSet) {
+				scopeSet = new Set<string>();
+				this.#scopeEntries.set(effectiveScope, scopeSet);
+			}
+			scopeSet.add(key);
+		}
 		return true;
 	}
 
 	clear(): void {
 		this.#entries.clear();
+		this.#scopeEntries.clear();
 	}
 }
 
@@ -210,7 +275,8 @@ export async function verifyDeviceProof(
 	}
 	if (!sigOk) return { ok: false, reason: 'EAUTH' };
 
-	if (!jtiCache.checkAndRecord(`${claims.dev}:${claims.jti}`, nowSec)) {
+	const jtiTtlSec = Math.max(5, claims.iat + DEVICE_PROOF_MAX_SKEW_SEC + 5 - nowSec);
+	if (!jtiCache.checkAndRecord(`${claims.dev}:${claims.jti}`, nowSec, jtiTtlSec, claims.dev)) {
 		return { ok: false, reason: 'EREPLAY' };
 	}
 

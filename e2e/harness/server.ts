@@ -391,7 +391,7 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
 		op: string,
 		payload: Record<string, unknown> = {},
 	): Promise<{ status: number; body: T }> => {
-		const resp = await fetch(`${backendBaseUrl}/tid.dly`, {
+		const resp = await fetch(`${backendBaseUrl}/api/admin/rpc`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({

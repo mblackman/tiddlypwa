@@ -403,7 +403,7 @@ Deno.test('SQLite v6 & Server API: bootstrap.json, update_key_envelope OCC, get_
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 	);
 	const token = 'abcdefghijklmnopqrstuvwxyz1234567890ABCDEFG';
-	const halftoken = token.slice(0, 22);
+	const halftoken = token.slice(0, Math.floor(token.length / 2));
 	db.createWiki(token, 'envelope-test');
 
 	// Verify user_version is 14 and initial bootstrap.json is fresh with null envelope
@@ -903,7 +903,7 @@ Deno.test('Server validation: validateKeyEnvelopeV2 accepts synced prfSlots (up 
 		'ZnPOVo2E_oWm71aQ-eOX9U3-gIE2hR6nfksboNcLNPQ',
 	);
 	const token = 'prfSlotsTestToken1234567890ABCDEFGHIJKLMNOP';
-	const halftoken = token.slice(0, 22);
+	const halftoken = token.slice(0, Math.floor(token.length / 2));
 	db.createWiki(token, 'prf-envelope-test');
 
 	// Verify SQLite schema version is 14

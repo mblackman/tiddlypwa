@@ -3,9 +3,11 @@ import { decodeBase64Url } from '@std/encoding/base64url';
 import type { Wiki } from '../data.d.ts';
 import { DEVICE_PROOF_MAX_SKEW_SEC, parseDeviceProofHeader, verifyDeviceProof } from '../device_proof.ts';
 import { buildAdminPageCsp, renderHomePage } from '../pages.ts';
+import { isExactHalftokenForWiki } from '../sqlite.ts';
 import { parseStoredKeyEnvelope, processEtag, type ServerContext, stripWeak, utfenc } from './context.ts';
 
 const MAX_DECOMPRESS_BYTES = 50 * 1024 * 1024;
+const HALFTOKEN_RE = /^[A-Za-z0-9_-]{21,32}$/;
 export const ALLOWED_APP_FILES = new Set(['app.html', 'sw.js', 'bootstrap.json', 'manifest.webmanifest']);
 
 const DEFAULT_MANIFEST_ICON_DATA_URI = 'data:image/svg+xml;charset=utf-8,' +
@@ -126,15 +128,25 @@ export function handleAppScopeRedirectForWiki(
 	});
 }
 
+function lookupWikiByHalftoken(ctx: ServerContext, halftoken: string): Wiki | undefined {
+	if (!halftoken || !HALFTOKEN_RE.test(halftoken)) {
+		return undefined;
+	}
+	const wiki = typeof ctx.db.getWikiByHalftoken === 'function'
+		? ctx.db.getWikiByHalftoken(halftoken)
+		: ctx.db.getWikiByPrefix(halftoken);
+	if (!wiki || !isExactHalftokenForWiki(halftoken, wiki.token)) {
+		return undefined;
+	}
+	return wiki;
+}
+
 export function handleAppScopeRedirect(
 	ctx: ServerContext,
 	req: Request,
 	halftoken: string,
 ): Response {
-	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
-		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
-	}
-	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	const wiki = lookupWikiByHalftoken(ctx, halftoken);
 	if (!wiki) {
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}
@@ -154,7 +166,7 @@ export async function handleAppFileForWiki(
 		return ctx.preflightResp('GET, HEAD, OPTIONS');
 	}
 	if (filename === 'bootstrap.json') {
-		const activeDeviceCount = ctx.db.listWikiDevices(wiki.token).filter((d) => d.revoked_at === null).length;
+		const allDevices = ctx.db.listWikiDevices(wiki.token);
 		const state = (wiki.salt || wiki.key_envelope) ? 'existing' : 'fresh';
 		const seedMeta = state === 'fresh' && wiki.reauth_required !== 1
 			? ctx.db.getPendingWikiSeedMeta(wiki.token)
@@ -211,7 +223,7 @@ export async function handleAppFileForWiki(
 			salt: wiki.salt,
 			keyEnvelope: parseStoredKeyEnvelope(wiki.key_envelope),
 			keyEnvelopeVersion: wiki.key_envelope_version ?? 0,
-			pairingRequired: activeDeviceCount > 0 || wiki.reauth_required === 1,
+			pairingRequired: Boolean(wiki.authcode) || allDevices.length > 0 || wiki.reauth_required === 1,
 			hasPendingSeed: Boolean(seedMeta),
 			pendingSeedMeta: seedMeta
 				? {
@@ -286,10 +298,7 @@ export async function handleAppFile(
 	halftoken: string,
 	filename: string,
 ): Promise<Response> {
-	if (!halftoken || halftoken.length < 21 || !/^[A-Za-z0-9_-]+$/.test(halftoken)) {
-		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
-	}
-	const wiki = ctx.db.getWikiByPrefix(halftoken);
+	const wiki = lookupWikiByHalftoken(ctx, halftoken);
 	if (!wiki) {
 		return Response.json({ error: 'EEXIST' }, { headers: ctx.corsHeaders(), status: 404 });
 	}

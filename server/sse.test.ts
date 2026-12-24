@@ -38,26 +38,14 @@ function createApp(
 	);
 }
 
-async function apiPost(
-	app: TiddlyPWASyncApp,
-	data: Record<string, unknown>,
-	extraHeaders?: Record<string, string>,
-	basepath = '',
-): Promise<Response> {
-	return await app.handle(
-		new Request(`http://example.com${basepath}/tid.dly`, {
+async function createWiki(app: TiddlyPWASyncApp, basepath = ''): Promise<string> {
+	const resp = await app.handle(
+		new Request(`http://example.com${basepath}/api/admin/rpc`, {
 			method: 'POST',
-			headers: {
-				'content-type': 'application/json',
-				...extraHeaders,
-			},
-			body: JSON.stringify({ tiddlypwa: 1, ...data }),
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ tiddlypwa: 1, op: 'create', atoken: 'test' }),
 		}),
 	);
-}
-
-async function createWiki(app: TiddlyPWASyncApp, basepath = ''): Promise<string> {
-	const resp = await apiPost(app, { op: 'create', atoken: 'test' }, undefined, basepath);
 	assertEquals(resp.status, 201);
 	const json = (await resp.json()) as { token: string };
 	return json.token;
