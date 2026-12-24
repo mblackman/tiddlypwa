@@ -40,10 +40,10 @@ test.describe('IndexedDB Persistence & Durability', () => {
 
 			// Cut network completely (page + TCP proxy so WebKit SW cannot hit server either)
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|ERR_INCOMPLETE_CHUNKED_ENCODING|offline|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 			await session.context.setOffline(true);
 			server.setNetworkCut(true);
@@ -154,10 +154,10 @@ test.describe('IndexedDB Persistence & Durability', () => {
 
 			// Cut network, close the ENTIRE browser context, and relaunch against the same profile dir
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_SOCKET_NOT_CONNECTED|ERR_EMPTY_RESPONSE|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_SOCKET_NOT_CONNECTED|ERR_EMPTY_RESPONSE|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 			diagnostics.allowRequestFailed(
-				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_SOCKET_NOT_CONNECTED|ERR_EMPTY_RESPONSE|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error/i,
+				/ERR_INTERNET_DISCONNECTED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_SOCKET_NOT_CONNECTED|ERR_EMPTY_RESPONSE|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_NET_PARTIAL_TRANSFER|offline|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 			);
 			server.setNetworkCut(true);
 			const relaunched = await persistentProfile.relaunch({ offline: true });

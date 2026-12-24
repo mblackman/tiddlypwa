@@ -421,10 +421,10 @@ test.describe('Real-time SSE cross-device sync, multi-tab coordination & zero-kn
 
 				// Sever live TCP connections through the fault proxy so active SSE streams drop mid-stream
 				diagnostics.allowConsoleError(
-					/^Error$|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+					/^Error$|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 				);
 				diagnostics.allowRequestFailed(
-					/ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|network connection was lost|WebKit encountered an internal error/i,
+					/ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|NS_ERROR_NET_RESET|NS_ERROR_NET_PARTIAL_TRANSFER|network connection was lost|WebKit encountered an internal error|Connection refused|Connection reset by peer|Connection terminated unexpectedly/i,
 				);
 				server.setNetworkCut(true);
 
