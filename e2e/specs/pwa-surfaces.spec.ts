@@ -462,7 +462,7 @@ test.describe('PWA surfaces & auth flows', () => {
 			await syncModal.locator('.tc-modal-footer button').first().click();
 			await expect(syncModal).toHaveCount(0);
 
-			// Save a note while offline -> persists locally in IndexedDB
+			// Save a note while offline -> persists locally in IndexedDB and queues for sync
 			await putTiddler(page, {
 				title: 'OfflineMobileNote',
 				text: 'Saved while offline on mobile.',
@@ -470,12 +470,13 @@ test.describe('PWA surfaces & auth flows', () => {
 			await expect.poll(async () => (await getTiddler(page, 'OfflineMobileNote'))?.text).toBe(
 				'Saved while offline on mobile.',
 			);
+			await expect.poll(async () => (await getSyncStatus(page)).unsyncedCount).toBeGreaterThanOrEqual(1);
 
 			// Reconnect -> automatically transitions back to synced and flushes pending edits
 			await context.setOffline(false);
+			await expect.poll(async () => (await getSyncStatus(page)).unsyncedCount, { timeout: 15_000 }).toBe(0);
 			await expect(page.locator('body')).toHaveClass(/tiddlypwa-sync-state-synced/);
 			expect(await waitForSyncIdle(page)).toBe('synced');
-			expect((await getSyncStatus(page)).unsyncedCount).toBe(0);
 		} finally {
 			await context.close();
 		}
