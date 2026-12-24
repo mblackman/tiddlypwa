@@ -2,6 +2,33 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.12.0] - 2026-12-24
+
+### Added
+
+- **Cloudflare Tunnel Deployment Guide & Public Exposure Verification (`docs/cloudflare-tunnel.md`, `scripts/verify_public_exposure.sh`):**
+  - Added an end-to-end hardened production deployment guide for exposing TiddlyPWA over Cloudflare Tunnel (`cloudflared`) with strict public/admin separation.
+  - Added `scripts/verify_public_exposure.sh` to validate public listener hardening, admin isolation, header/CORS enforcement, and rate-limit behavior against live deployments.
+- **Dedicated Admin Listener & Strict Host Routing (`server/run.ts`, `server/app.ts`, `server/proxy.ts`, `docker-compose.yml`):**
+  - Added `ADMIN_PORT` / `--adminport`, `ADMIN_BIND_HOST` / `--adminbindhost`, `ADMIN_SOCKET` / `--adminsocket`, and `DISABLE_ADMIN` / `PUBLIC_ONLY` (`--disableadmin`, `--publiconly`) to isolate the Admin Console and admin RPCs onto a dedicated loopback/VPN port or UNIX socket while disabling Admin on the public listener.
+  - Added `PROXY_MODE` (`standard` or `cloudflare`), `TRUSTED_PROXY_IPS` CIDR allowlisting, opt-in `TRUST_FORWARDED_HOST` / `TRUST_FORWARDED_PREFIX`, `STRICT_HOST_ROUTING`, and clamped `SCHEDULER_INTERVAL_MS` (`5000..3600000`).
+
+### Security
+
+- **Server, Proxy, Auth & DoS Hardening (`server/app.ts`, `server/proxy.ts`, `server/device_proof.ts`, `server/sqlite.ts`, `server/routes/`, `server/watcher_runner.ts`, `server/admin_webauthn.ts`, `server/template_parser.ts`, `server/webpush.ts`):**
+  - Hardened proxy trust validation, admin isolation, constant-time exact halftoken matching (`isExactHalftokenForWiki`), JTI replay protection, device revocation checks, and DB `public_key` immutability.
+  - Added DoS caps, stricter security headers, CORS tightening, SSE backpressure handling, streaming backup improvements, watcher runner sandboxing/limits, and an expanded security regression test suite (`server/*.test.ts`).
+- **Docker & Supply-Chain Hardening (`Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh`):**
+  - Enforced strict `deno.lock` integrity verification (`deno cache --frozen`) and `--cached-only` container `HEALTHCHECK`.
+  - Added `mem_limit: 1g`, `pids_limit: 128`, and hardened `/tmp` (`noexec,nosuid,nodev,size=64m`) defaults in `docker-compose.yml`.
+
+### Fixed
+
+- **Revoked Device Re-Pairing Loops, Preboot Interception & Step-Up Dialog (`src/client/crypto/bootstrap-flow.ts`, `src/client/entries/preboot.ts`, `src/client/pwa/pairing-client.ts`, `src/client/pwa/devices-sharing.ts`, `plugins/tiddlypwa/`):**
+  - Returned `deviceRevoked` status from `verify_auth` and signed `bootstrap.json` probes without existence oracles, rejected revoked or conflicting target device IDs during pairing with `409 ETARGETDEVICEREVOKED`, and auto-rotated revoked local device identities on pairing/ticket registration.
+  - Skipped the preboot passphrase prompt when locally/remotely revoked or handling `#pair=` / `#ticket=`, improved returning modal autofill/focus hygiene, synced server clock offsets, wiped syncserver/metadata on remote wipe, and aligned step-up dialog actions side by side.
+- **Mobile E2E Reliability (`e2e/specs/pwa-surfaces.spec.ts`):** Waited for offline queue flush before reconnect in the mobile `pwa-surfaces` spec.
+
 ## [0.11.0] - 2026-12-23
 
 ### Added
