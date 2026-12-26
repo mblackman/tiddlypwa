@@ -25,9 +25,13 @@ Formatted with `deno fmt`.
 	 * @typedef {object} SplashPersonalizationData
 	 * @property {string} [bg] - Background CSS color token.
 	 * @property {string} [surface] - Surface CSS color token.
+	 * @property {string} [cardBg] - Card surface CSS color token.
+	 * @property {string} [subtleBg] - Subtle surface CSS color token.
 	 * @property {string} [fg] - Foreground CSS color token.
 	 * @property {string} [muted] - Muted text CSS color token.
 	 * @property {string} [accent] - Accent CSS color token.
+	 * @property {string} [border] - Subtle border CSS color token.
+	 * @property {string} [borderStrong] - Strong border CSS color token.
 	 * @property {string} [colorScheme] - CSS color-scheme value ('light' or 'dark').
 	 * @property {string} [title] - Cached wiki title.
 	 * @property {string} [subtitle] - Cached wiki subtitle.
@@ -594,9 +598,31 @@ Formatted with `deno fmt`.
 			if (!data) return;
 			if (data.bg) targetEl.style.setProperty('--tpwa-bg', data.bg);
 			if (data.surface) targetEl.style.setProperty('--tpwa-surface', data.surface);
+			if (data.cardBg) targetEl.style.setProperty('--tpwa-card-bg', data.cardBg);
+			else if (data.surface) {
+				targetEl.style.setProperty('--tpwa-card-bg', 'color-mix(in oklab, var(--tpwa-surface) 95%, var(--tpwa-fg) 5%)');
+			}
+			if (data.subtleBg) targetEl.style.setProperty('--tpwa-subtle-bg', data.subtleBg);
+			else if (data.surface) {
+				targetEl.style.setProperty(
+					'--tpwa-subtle-bg',
+					'color-mix(in oklab, var(--tpwa-surface) 91%, var(--tpwa-fg) 9%)',
+				);
+			}
 			if (data.fg) targetEl.style.setProperty('--tpwa-fg', data.fg);
-			if (data.muted) targetEl.style.setProperty('--tpwa-muted-raw', data.muted);
+			if (data.muted) {
+				targetEl.style.setProperty('--tpwa-muted-raw', data.muted);
+				targetEl.style.setProperty('--tpwa-muted', data.muted);
+			}
 			if (data.accent) targetEl.style.setProperty('--tpwa-accent', data.accent);
+			if (data.border) targetEl.style.setProperty('--tpwa-border', data.border);
+			else if (data.fg) {
+				targetEl.style.setProperty('--tpwa-border', 'color-mix(in oklab, var(--tpwa-fg) 13%, transparent)');
+			}
+			if (data.borderStrong) targetEl.style.setProperty('--tpwa-border-strong', data.borderStrong);
+			else if (data.fg) {
+				targetEl.style.setProperty('--tpwa-border-strong', 'color-mix(in oklab, var(--tpwa-fg) 22%, transparent)');
+			}
 			if (data.colorScheme) targetEl.style.setProperty('color-scheme', data.colorScheme);
 			if (data.layout) targetEl.setAttribute?.('data-tpwa-layout', data.layout);
 			if (data.hasBiometric) targetEl.setAttribute?.('data-tpwa-has-biometric', 'true');

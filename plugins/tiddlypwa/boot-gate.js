@@ -160,6 +160,21 @@ Formatted with `deno fmt`.
 			) {
 				globalThis.__tiddlypwaMarkBootHealthy();
 			}
+			const refreshSplash = () => {
+				try {
+					const adaptor = $tw?.syncadaptor;
+					if (adaptor && typeof adaptor.reflectSplashCache === 'function') {
+						adaptor.reflectSplashCache();
+					}
+				} catch (_e) {
+					// Ignore splash cache refresh errors
+				}
+			};
+			if (typeof globalThis !== 'undefined' && typeof globalThis.requestAnimationFrame === 'function') {
+				globalThis.requestAnimationFrame(refreshSplash);
+			} else {
+				refreshSplash();
+			}
 			triggerSplashExit();
 		};
 		if (hasRenderedPageContainer()) {

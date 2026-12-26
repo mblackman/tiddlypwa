@@ -279,14 +279,27 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 		private _registerWikiChangeListeners(): void {
 			this.wiki.addEventListener('change', (changes) => {
 				if (changes['$:/temp/TiddlyPWAPairIncludeKey']) this.updatePairUrl({ mintTicket: true });
+				const currentPalette = this.wiki.getTiddlerText('$:/palette', '').trim();
+				const hasThemeChange = Boolean(
+					changes['$:/palette'] ||
+						changes['$:/theme'] ||
+						(currentPalette && changes[currentPalette]) ||
+						Object.keys(changes).some((title) => {
+							const tags = this.wiki.getTiddler(title)?.fields?.tags;
+							return Array.isArray(tags) && tags.includes('$:/tags/Stylesheet');
+						}),
+				);
 				if (
 					changes['$:/SiteTitle'] ||
 					changes['$:/SiteSubtitle'] ||
-					changes['$:/palette'] ||
+					hasThemeChange ||
 					changes['$:/status/TiddlyPWABiometricConfigured'] ||
 					changes['$:/config/TiddlyPWA/Capture/AllowLockedCapture']
 				) {
 					this.reflectSplashCache();
+					if (hasThemeChange && typeof globalThis.requestAnimationFrame === 'function') {
+						globalThis.requestAnimationFrame(() => this.reflectSplashCache());
+					}
 				}
 				if (changes['$:/state/TiddlyPWA/WakeLockPinned']) this.syncWakeLockPin();
 				if (
@@ -493,6 +506,7 @@ function initMainModule(twRuntime: Tw5Runtime | undefined): void {
 				if (this.isReady()) this.syncAppBadge({ clearUnreadPush: true });
 			});
 			const cleanupOnUnload = () => {
+				if (this.isReady()) this.reflectSplashCache();
 				this.cancelPendingPluginSnapshot();
 				this.flushTabBroadcasts();
 				flushPendingSync();

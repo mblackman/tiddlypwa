@@ -375,6 +375,131 @@ export async function reflectSyncServers(host: PwaStorageHost): Promise<void> {
 	await host.updatePairUrl();
 }
 
+const COLOUR_MACRO_RE = /^<<\s*colour\s+(?:["']([^"']+)["']|([^\s>]+))\s*>>$/i;
+
+function cleanSplashColor(val: unknown): string {
+	if (!val || typeof val !== 'string') return '';
+	const v = val.trim();
+	if (!v || v.includes('<<') || v.includes('{{') || v.includes('var(') || v.includes('\n') || v.includes(';')) {
+		return '';
+	}
+	return v;
+}
+
+function cleanColorScheme(val: unknown): '' | 'light' | 'dark' {
+	if (!val || typeof val !== 'string') return '';
+	const v = val.trim().toLowerCase();
+	return v === 'dark' || v === 'light' ? v : '';
+}
+
+function inferColorSchemeFromColor(color: string): '' | 'light' | 'dark' {
+	const v = color.trim().toLowerCase();
+	let r = -1;
+	let g = -1;
+	let b = -1;
+	const hex6 = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/.exec(v);
+	if (hex6) {
+		r = parseInt(hex6[1].slice(0, 2), 16);
+		g = parseInt(hex6[1].slice(2, 4), 16);
+		b = parseInt(hex6[1].slice(4, 6), 16);
+	} else {
+		const hex3 = /^#([0-9a-f]{3})$/.exec(v);
+		if (hex3) {
+			r = parseInt(hex3[1][0] + hex3[1][0], 16);
+			g = parseInt(hex3[1][1] + hex3[1][1], 16);
+			b = parseInt(hex3[1][2] + hex3[1][2], 16);
+		} else {
+			const rgb = /^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})/.exec(v);
+			if (rgb) {
+				r = Number(rgb[1]);
+				g = Number(rgb[2]);
+				b = Number(rgb[3]);
+			}
+		}
+	}
+	if (r < 0 || g < 0 || b < 0) return '';
+	const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+	return luminance < 0.5 ? 'dark' : 'light';
+}
+
+function resolvePaletteColor(
+	host: PwaStorageHost,
+	paletteData: Record<string, unknown>,
+	key: string,
+	fallbackKey?: string,
+): string {
+	const visited = new Set<string>();
+	let currentKey = key;
+	for (let depth = 0; depth < 8 && currentKey && !visited.has(currentKey); depth++) {
+		visited.add(currentKey);
+		const raw = paletteData[currentKey];
+		if (typeof raw !== 'string') break;
+		const trimmed = raw.trim();
+		const match = COLOUR_MACRO_RE.exec(trimmed);
+		if (match) {
+			currentKey = (match[1] || match[2] || '').trim();
+			continue;
+		}
+		const cleaned = cleanSplashColor(trimmed);
+		if (cleaned) return cleaned;
+		break;
+	}
+	if (host.wiki.renderText) {
+		try {
+			const rendered = host.wiki.renderText(
+				'text/plain',
+				'text/vnd.tiddlywiki',
+				`\\import [[$:/core/macros/colour]]\n<<colour ${key}>>`,
+			);
+			const cleaned = cleanSplashColor(rendered);
+			if (cleaned) return cleaned;
+		} catch (_e) {
+			// Fall back to direct lookup
+		}
+	}
+	if (fallbackKey && fallbackKey !== key) {
+		return resolvePaletteColor(host, paletteData, fallbackKey);
+	}
+	return '';
+}
+
+function readComputedSplashTheme(): {
+	bg: string;
+	surface: string;
+	cardBg: string;
+	subtleBg: string;
+	fg: string;
+	muted: string;
+	accent: string;
+	border: string;
+	borderStrong: string;
+	colorScheme: '' | 'light' | 'dark';
+} | null {
+	if (typeof document === 'undefined' || typeof globalThis.getComputedStyle !== 'function') return null;
+	const pageContainer = document.querySelector?.('.tc-page-container');
+	if (!pageContainer) return null;
+	const cs = globalThis.getComputedStyle(pageContainer);
+	const pick = (...props: string[]): string => {
+		for (const prop of props) {
+			const val = cleanSplashColor(cs.getPropertyValue(prop));
+			if (val) return val;
+		}
+		return '';
+	};
+	return {
+		bg: pick('--suite-bg-canvas', '--mn-bg-app', '--tpwa-bg'),
+		surface: pick('--suite-surface-primary', '--mn-bg-surface', '--tpwa-surface'),
+		cardBg: pick('--suite-surface-card', '--tpwa-card-bg'),
+		subtleBg: pick('--suite-surface-subtle', '--tpwa-subtle-bg'),
+		fg: pick('--suite-fg-primary', '--mn-fg-primary', '--tpwa-fg'),
+		muted: pick('--suite-fg-muted', '--mn-fg-muted', '--tpwa-muted'),
+		accent: pick('--suite-accent', '--mn-accent', '--tpwa-accent'),
+		border: pick('--suite-border-subtle', '--tpwa-border'),
+		borderStrong: pick('--suite-border-strong', '--tpwa-border-strong'),
+		colorScheme: cleanColorScheme(cs.colorScheme),
+	};
+}
+
 export function reflectSplashCache(host: PwaStorageHost): void {
 	try {
 		const rawTitle = host.wiki.getTiddlerText('$:/SiteTitle', '').trim();
@@ -392,12 +517,15 @@ export function reflectSplashCache(host: PwaStorageHost): void {
 				string,
 				unknown
 			>;
-		const cleanColor = (val: unknown) => {
-			if (!val || typeof val !== 'string') return '';
-			const v = val.trim();
-			if (v.includes('<<') || v.includes('{{')) return '';
-			return v;
-		};
+		const computed = readComputedSplashTheme();
+		const bg = computed?.bg || resolvePaletteColor(host, paletteData, 'page-background', 'background');
+		const surface = computed?.surface || resolvePaletteColor(host, paletteData, 'tiddler-background', 'background');
+		const fg = computed?.fg || resolvePaletteColor(host, paletteData, 'foreground');
+		const muted = computed?.muted || resolvePaletteColor(host, paletteData, 'muted-foreground');
+		const accent = computed?.accent || resolvePaletteColor(host, paletteData, 'primary');
+		const colorScheme = computed?.colorScheme ||
+			cleanColorScheme(paletteTid?.fields?.['color-scheme']) ||
+			inferColorSchemeFromColor(bg || surface);
 		const rawAllowLocked = host.wiki.getTiddlerText('$:/config/TiddlyPWA/Capture/AllowLockedCapture', 'yes')
 			.trim()
 			.toLowerCase();
@@ -407,12 +535,16 @@ export function reflectSplashCache(host: PwaStorageHost): void {
 			subtitle: (subtitle && subtitle !== 'a reusable non-linear personal web notebook')
 				? subtitle
 				: 'Encrypted offline-first personal wiki',
-			bg: cleanColor(paletteData['page-background']),
-			surface: cleanColor(paletteData['tiddler-background']),
-			fg: cleanColor(paletteData['foreground']),
-			muted: cleanColor(paletteData['muted-foreground']),
-			accent: cleanColor(paletteData['primary']),
-			colorScheme: cleanColor(paletteTid?.fields?.['color-scheme']),
+			bg,
+			surface,
+			cardBg: computed?.cardBg || '',
+			subtleBg: computed?.subtleBg || '',
+			fg,
+			muted,
+			accent,
+			border: computed?.border || '',
+			borderStrong: computed?.borderStrong || '',
+			colorScheme,
 			layout: (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth <= 720) ? 'mobile' : 'desktop',
 			hasBiometric: Boolean(
 				host.biometricSession || host.wiki.getTiddlerText('$:/status/TiddlyPWABiometricConfigured', 'no') === 'yes',
