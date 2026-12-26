@@ -2,6 +2,15 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.12.1] - 2026-12-26
+
+### Fixed
+
+- **Dark Theme & Palette Matching on Refresh (`src/client/sync/sync-orchestrator.ts`, `src/client/entries/main.ts`, `plugins/tiddlypwa/splash.tid`, `plugins/tiddlypwa/bootstrap.js`, `plugins/tiddlypwa/boot-gate.js`):**
+  - Resolved `<<colour ...>>` indirection in TW5 palettes and captured live computed `--suite-*` / `--mn-*` / `--tpwa-*` theme tokens from mounted `.tc-page-container` in `reflectSplashCache()` so dark themes (such as Slipstream Dark) no longer fall back to light Vanilla colors on page reload.
+  - Applied cached derived tokens (`--tpwa-card-bg`, `--tpwa-subtle-bg`, `--tpwa-muted`, `--tpwa-border`, `--tpwa-border-strong`) directly on `#tiddlypwa-splash` and `.tiddlypwa-modal-wrapper` so stale light `:root` defaults cannot bleed into the loading screen or unlock modal.
+  - Refreshed the splash theme cache after `.tc-page-container` mounts, on `$:/theme` / active palette / stylesheet changes, and on `pagehide`.
+
 ## [0.12.0] - 2026-12-24
 
 ### Added
