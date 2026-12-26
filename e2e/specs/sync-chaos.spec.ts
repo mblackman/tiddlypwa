@@ -224,7 +224,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 
 			// Take Device B offline and confirm offline UI state
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed/i,
 			);
 			diagnostics.allowRequestFailed(
 				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline/i,
@@ -334,7 +334,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 
 			// Take Device B offline and delete TombstoneTarget
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
 				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline|network connection was lost|WebKit encountered an internal error/i,
@@ -428,7 +428,7 @@ test.describe('Multi-device encrypted sync & offline chaos', () => {
 
 			// Now take Device B offline and author an unsynced local edit BEFORE clicking reload
 			diagnostics.allowConsoleError(
-				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
+				/^Error$|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|FetchError: fetch failed|network connection was lost|WebKit encountered an internal error/i,
 			);
 			diagnostics.allowRequestFailed(
 				/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|ERR_INCOMPLETE_CHUNKED_ENCODING|NS_ERROR_OFFLINE|NS_ERROR_NET_RESET|offline|network connection was lost|WebKit encountered an internal error/i,

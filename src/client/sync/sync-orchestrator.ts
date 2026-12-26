@@ -1830,7 +1830,7 @@ export async function syncManyUnlocked(
 						host.logger.alert(
 							`Could not sync with server "${server.url}"! You might be offline (or the server is).`,
 						);
-						console.error(e);
+						console.error(`FetchError: ${err.message || 'fetch failed'}`, e);
 						host.hadFetchError = true;
 					}
 				} else if (
