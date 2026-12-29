@@ -9,6 +9,8 @@ import {
 	deriveVaultAdminKeyB64,
 	generateDeviceKeyPair,
 } from '../crypto/device-proof.ts';
+import * as cryptoEnvelope from '../shared/crypto_envelope.ts';
+import type { KeyEnvelopeV2 } from '../shared/crypto_envelope.ts';
 import { b64dec, b64enc, b64encSync } from '../shared/encoding.ts';
 import {
 	type DeviceIdentity,
@@ -664,33 +666,84 @@ export async function rpcToServer(
 	return json;
 }
 
+const inFlightInitialKeyEnvelopeUploads = new WeakMap<PwaStorageHost, Map<string, Promise<void>>>();
+
 export async function ensureInitialKeyEnvelopeUploaded(
 	host: PwaStorageHost,
 	server: PrimarySyncServerRecord,
 ): Promise<void> {
 	if (!server || !host.keyEnvelope || host.keyEnvelopeVersion || !host.mackey || !host.basebits) return;
+	const serverKey = typeof host.getServerSyncKey === 'function'
+		? host.getServerSyncKey(server)
+		: `${server.url}\0${server.token}`;
+	let hostInFlight = inFlightInitialKeyEnvelopeUploads.get(host);
+	if (!hostInFlight) {
+		hostInFlight = new Map();
+		inFlightInitialKeyEnvelopeUploads.set(host, hostInFlight);
+	}
+	const existing = hostInFlight.get(serverKey);
+	if (existing) {
+		return await existing;
+	}
+	const envelopeToUpload = host.keyEnvelope;
+	const stepUpDek = host.basebits;
+	const uploadPromise = (async () => {
+		try {
+			const res = typeof host.rpcToServer === 'function'
+				? await host.rpcToServer(
+					server,
+					{
+						op: 'update_key_envelope',
+						keyEnvelope: envelopeToUpload,
+						expectedVersion: 0,
+					},
+					{ stepUpDek },
+				)
+				: await rpcToServer(
+					host,
+					server,
+					{
+						op: 'update_key_envelope',
+						keyEnvelope: envelopeToUpload,
+						expectedVersion: 0,
+					},
+					{ stepUpDek },
+				);
+			if (typeof res?.keyEnvelopeVersion === 'number') {
+				host.keyEnvelopeVersion = res.keyEnvelopeVersion;
+				await host.saveMetadata();
+				host.reflectCryptoStatus();
+			}
+		} catch (e) {
+			const rpcErr = e as
+				| { status?: number; data?: { keyEnvelope?: KeyEnvelopeV2; keyEnvelopeVersion?: number } }
+				| null;
+			if (rpcErr?.status === 409) {
+				const conflictData = rpcErr.data || {};
+				if (
+					conflictData.keyEnvelope &&
+					cryptoEnvelope.validateEnvelopeStructure(conflictData.keyEnvelope).valid &&
+					typeof conflictData.keyEnvelopeVersion === 'number'
+				) {
+					host.keyEnvelope = conflictData.keyEnvelope;
+					host.keyEnvelopeVersion = conflictData.keyEnvelopeVersion;
+					host.salt = b64dec(conflictData.keyEnvelope.passphraseSlot.salt);
+					await host.saveMetadata();
+					host.reflectCryptoStatus();
+				}
+				return;
+			}
+			throw e;
+		}
+	})();
+	hostInFlight.set(serverKey, uploadPromise);
 	try {
-		const res = await rpcToServer(
-			host,
-			server,
-			{
-				op: 'update_key_envelope',
-				keyEnvelope: host.keyEnvelope,
-				expectedVersion: 0,
-			},
-			{ stepUpDek: host.basebits },
-		);
-		if (typeof res?.keyEnvelopeVersion === 'number') {
-			host.keyEnvelopeVersion = res.keyEnvelopeVersion;
-			await host.saveMetadata();
-			host.reflectCryptoStatus();
+		await uploadPromise;
+	} finally {
+		hostInFlight.delete(serverKey);
+		if (hostInFlight.size === 0) {
+			inFlightInitialKeyEnvelopeUploads.delete(host);
 		}
-	} catch (e) {
-		const rpcErr = e as { status?: number } | null;
-		if (rpcErr?.status === 409) {
-			return;
-		}
-		throw e;
 	}
 }
 

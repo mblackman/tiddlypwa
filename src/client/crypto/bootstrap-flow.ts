@@ -7,7 +7,12 @@
 
 import { migrateLegacyServerPlugins } from '../plugins/plugin-lifecycle.ts';
 import { applyPendingWikiSeed } from '../plugins/template-seeder.ts';
-import { clearDeviceRevokedFlags, clearLocalDeviceIdentity, updateServerClockOffset } from '../pwa/devices-sharing.ts';
+import {
+	clearDeviceRevokedFlags,
+	clearLocalDeviceIdentity,
+	ensureInitialKeyEnvelopeUploaded,
+	updateServerClockOffset,
+} from '../pwa/devices-sharing.ts';
 import {
 	type CompletedPairingResult,
 	extractHalftokenFromPathname,
@@ -31,7 +36,6 @@ import {
 import { IdbStore } from '../storage/idb-store.ts';
 import { clearTwLocationHash, isSafariNonStandalone, suppressSyncerBeforeUnload } from '../tw5/tw5-bridge.ts';
 import { buildDeviceProofHeader } from './device-proof.ts';
-import { pushKeyEnvelopeToServers } from './session.ts';
 
 const V1_ARGON2_PARAMS = { m: 1 << 17, t: 2, p: 1 } as const;
 
@@ -1847,10 +1851,9 @@ export function afterUnlock(
 				const servers = host.db ? await host.getSyncServers() : [];
 				const online = typeof navigator === 'undefined' || navigator.onLine !== false;
 				if (servers.length > 0 && online) {
-					const confirmedVersion = await pushKeyEnvelopeToServers(host, host.keyEnvelope, host.basebits);
-					host.keyEnvelopeVersion = confirmedVersion;
-					await host.saveMetadata();
-					host.reflectCryptoStatus();
+					for (const server of servers) {
+						await ensureInitialKeyEnvelopeUploaded(host, server);
+					}
 				}
 			} catch (e) {
 				console.warn('Failed to upload auto-upgraded v2 key envelope:', e);

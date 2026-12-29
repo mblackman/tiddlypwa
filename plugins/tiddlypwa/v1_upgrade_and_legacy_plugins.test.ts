@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertExists, assertNotEquals } from '@std/assert';
 import { runGetStatus } from '../../src/client/crypto/bootstrap-flow.ts';
 import * as pluginLifecycle from '../../src/client/plugins/plugin-lifecycle.ts';
+import { ensureInitialKeyEnvelopeUploaded } from '../../src/client/pwa/devices-sharing.ts';
 import * as cryptoEnvelope from '../../src/client/shared/crypto_envelope.ts';
 import { b64dec, b64encSync } from '../../src/client/shared/encoding.ts';
 import { type PwaStorageHost, setTw, type Tw5Runtime, utfenc } from '../../src/client/shared/runtime.ts';
@@ -907,4 +908,64 @@ Deno.test('Bug #6: freshDb legacy v1 unlock verifies auth before upgrading and h
 		globalThis.fetch = origFetch;
 		setTw(null);
 	}
+});
+
+Deno.test('v1 -> v2 upgrade: concurrent bootstrap-flow and sync ensureInitialKeyEnvelopeUploaded share a single update_key_envelope RPC', async () => {
+	const v1Salt = new Uint8Array(32).fill(33);
+	const dek = new Uint8Array(32).fill(44);
+	const kek = new Uint8Array(32).fill(55);
+	const envelope = await cryptoEnvelope.createV2Envelope({
+		dek,
+		kekBytes: kek,
+		passphraseSalt: v1Salt,
+		kdfParams: cryptoEnvelope.DEFAULT_KDF_PARAMS,
+	});
+	const server = { url: 'https://wiki.example.com/tid.dly', token: 'tok-race', lastSeq: 0, lastSync: new Date(0) };
+
+	let updateCalls = 0;
+	let releaseRpc!: () => void;
+	const rpcGate = new Promise<void>((resolve) => {
+		releaseRpc = resolve;
+	});
+
+	const run = createMockHostForBootstrap({
+		salt: v1Salt,
+		freshDb: false,
+		passwords: ['race-pass'],
+		expectedBasebits: dek,
+		primaryServer: server,
+		rpcHandler: async (_srv, payload) => {
+			if (payload.op === 'update_key_envelope') {
+				updateCalls++;
+				await rpcGate;
+				if (updateCalls > 1) {
+					const err = new Error('Conflict') as Error & { status?: number; data?: Record<string, unknown> };
+					err.status = 409;
+					err.data = { error: 'ECONFLICT', keyEnvelope: envelope, keyEnvelopeVersion: 1 };
+					throw err;
+				}
+				return { ok: true, keyEnvelopeVersion: 1 };
+			}
+			if (payload.op === 'get_legacy_plugins') {
+				return { plugins: [], count: 0 };
+			}
+			return { ok: true };
+		},
+	});
+
+	// Simulate finishBoot() releasing boot while both bootstrap-flow and initial sync upload the v2 envelope concurrently.
+	run.host.keyEnvelope = envelope;
+	run.host.keyEnvelopeVersion = 0;
+	run.host.basebits = dek;
+	run.host.mackey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+
+	const p1 = ensureInitialKeyEnvelopeUploaded(run.host, server);
+	const p2 = ensureInitialKeyEnvelopeUploaded(run.host, server);
+	releaseRpc();
+	await Promise.all([p1, p2]);
+
+	assertEquals(updateCalls, 1, 'concurrent ensureInitialKeyEnvelopeUploaded calls must single-flight to 1 RPC');
+	assertEquals(run.host.keyEnvelopeVersion, 1);
+
+	setTw(null);
 });
