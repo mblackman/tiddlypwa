@@ -2,6 +2,16 @@
 
 All notable changes to TiddlyPWA are documented in this file.
 
+## [0.12.2] - 2027-01-01
+
+### Fixed
+
+- **Offline Single-File Export & `file://` Manifest Startup (`plugins/tiddlypwa/save-dialog-export.tid`, `plugins/web-app-manifest/main.js`):**
+  - Excluded `$:/plugins/mblackman/web-app-manifest` and legacy `$:/plugins/valpackett/*` plugins from the single-file export `publishFilter` so exported offline HTML files no longer embed the TiddlyPWA manifest plugin or `<link rel="manifest" href="./manifest.webmanifest"/>`.
+  - Updated `buildManifest()` in `web-app-manifest` to derive `pageUrl` from `new URL(loc.href)` (clearing `.search` and `.hash`) instead of `new URL(loc.pathname, loc.origin)`, fixing the `TypeError: URL constructor: null is not a valid URL.` startup crash on `file://` opaque origins.
+- **Initial Key Envelope Upload Race (`src/client/crypto/bootstrap-flow.ts`, `src/client/pwa/devices-sharing.ts`):**
+  - Single-flighted initial v2 key envelope upload to prevent `409` races during concurrent unlock/sync initialization.
+
 ## [0.12.1] - 2026-12-26
 
 ### Fixed
