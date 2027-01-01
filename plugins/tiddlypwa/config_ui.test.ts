@@ -197,3 +197,11 @@ Deno.test('Consolidated settings preserve config keys, widget messages, and tran
 	assert(pairSrc.includes('<$text text={{$:/temp/TiddlyPWAPairClaimDevice}}/>'));
 	assertEquals(pairSrc.includes('\u2014'), false, 'config-pair.tid must not contain em-dashes');
 });
+
+Deno.test('save-dialog-export strips TiddlyPWA and web-app-manifest plugins from single-file exports', () => {
+	const exportSrc = readPluginFile('save-dialog-export.tid');
+	assert(exportSrc.includes('-[prefix[$:/plugins/mblackman/tiddlypwa]]'));
+	assert(exportSrc.includes('-[prefix[$:/plugins/mblackman/web-app-manifest]]'));
+	assert(exportSrc.includes('-[prefix[$:/plugins/valpackett/tiddlypwa]]'));
+	assert(exportSrc.includes('-[prefix[$:/plugins/valpackett/web-app-manifest]]'));
+});

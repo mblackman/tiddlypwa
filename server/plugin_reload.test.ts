@@ -268,3 +268,31 @@ Deno.test('Plugin Deletion Flow: unregisterPluginTiddlers removes deleted plugin
 	assertEquals(htmlAfterDelete.includes('DELETEME_RAW_MARKUP_MARKER'), false);
 	assertEquals(htmlAfterDelete.includes(customPluginTitle), false);
 });
+
+Deno.test('Single-file export publishFilter strips tiddlypwa and web-app-manifest plugins and manifest link', () => {
+	const exportDialog = Deno.readTextFileSync('./plugins/tiddlypwa/save-dialog-export.tid');
+	const match = exportDialog.match(/publishFilter="([^"]+)"/);
+	assertEquals(Boolean(match), true, 'save-dialog-export.tid must declare a publishFilter');
+	const publishFilter = match![1];
+
+	const $tw = tiddlywiki.TiddlyWiki();
+	$tw.boot.argv = ['output/build-wiki'];
+	const prevPluginPath = Deno.env.get('TIDDLYWIKI_PLUGIN_PATH');
+	Deno.env.set('TIDDLYWIKI_PLUGIN_PATH', 'output/plugins');
+	try {
+		$tw.boot.boot();
+	} finally {
+		if (prevPluginPath === undefined) {
+			Deno.env.delete('TIDDLYWIKI_PLUGIN_PATH');
+		} else {
+			Deno.env.set('TIDDLYWIKI_PLUGIN_PATH', prevPluginPath);
+		}
+	}
+
+	const exportedHtml = $tw.wiki.renderTiddler('text/plain', '$:/core/save/all', { variables: { publishFilter } });
+	assertEquals(exportedHtml.includes('"$:/plugins/mblackman/tiddlypwa"'), false);
+	assertEquals(exportedHtml.includes('$:/plugins/mblackman/web-app-manifest'), false);
+	assertEquals(exportedHtml.includes('manifest.webmanifest'), false);
+	assertEquals(exportedHtml.includes('window.$tw.boot.suppressBoot = true'), false);
+	assertEquals(exportedHtml.includes('tiddlypwa-splash'), false);
+});

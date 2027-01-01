@@ -67,12 +67,14 @@ Formatted with `deno fmt`.
 	/**
 	 * Builds the personalized Web App Manifest object from wiki tiddlers and location.
 	 * @param {$tw.Wiki} wiki - TiddlyWiki wiki instance.
-	 * @param {{ href: string, origin: string, pathname: string, protocol?: string }} loc - Window location.
+	 * @param {{ href: string, origin?: string, pathname?: string, protocol?: string }} loc - Window location.
 	 * @returns {Record<string, unknown>} Web App Manifest object.
 	 */
 	function buildManifest(wiki, loc) {
 		const scopeUrl = new URL('./', loc.href);
-		const pageUrl = new URL(loc.pathname, loc.origin);
+		const pageUrl = new URL(loc.href);
+		pageUrl.search = '';
+		pageUrl.hash = '';
 		const appName = wiki.renderTiddler('text/plain', '$:/plugins/mblackman/web-app-manifest/name');
 		/** @type {ManifestIcon[]} */
 		const icons = [];

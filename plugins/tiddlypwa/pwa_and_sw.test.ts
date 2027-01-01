@@ -73,6 +73,69 @@ Deno.test('P1-9: web-app-manifest emits absolute id, start_url, scope, short_nam
 	assert(manifest.launch_handler && Array.isArray(manifest.launch_handler.client_mode));
 });
 
+Deno.test('web-app-manifest handles file:// opaque origin ("null") without throwing URL TypeError', () => {
+	const link = { rel: '', href: '' };
+	const _document = {
+		head: { appendChild: () => {} },
+		body: { appendChild: () => {}, removeChild: () => {} },
+		querySelector: () => link,
+		createElement: () => ({}),
+	};
+	const _location = {
+		protocol: 'file:',
+		origin: 'null',
+		pathname: '/Users/alice/Downloads/my%20wiki.html',
+		href: 'file:///Users/alice/Downloads/my%20wiki.html?foo=1#Tiddler',
+	};
+	const _tw: {
+		browser: boolean;
+		__tiddlypwa_manifest__?: string;
+		wiki: {
+			renderTiddler: (_type: string, title: string) => string;
+			getTiddlersWithTag: () => string[];
+			getTiddler: () => null;
+			addEventListener: () => void;
+		};
+		rootWidget: { addEventListener: () => void };
+	} = {
+		browser: true,
+		wiki: {
+			renderTiddler: (_type: string, title: string) => title.endsWith('/name') ? 'Offline Wiki' : '#ffffff',
+			getTiddlersWithTag: () => [],
+			getTiddler: () => null,
+			addEventListener: () => {},
+		},
+		rootWidget: { addEventListener: () => {} },
+	};
+	const MockURL = Object.assign(
+		function (input: string, base?: string) {
+			return new URL(input, base);
+		},
+		{
+			createObjectURL: () => 'blob:manifest',
+			revokeObjectURL: () => {},
+		},
+	);
+
+	const exports: { startup?: () => void } = {};
+	new Function('$tw', 'document', 'location', 'URL', 'Blob', 'exports', manifestSource)(
+		_tw,
+		_document,
+		_location,
+		MockURL,
+		Blob,
+		exports,
+	);
+	exports.startup!();
+
+	const manifest = JSON.parse(_tw.__tiddlypwa_manifest__ ?? '{}');
+	assertEquals(manifest.name, 'Offline Wiki');
+	assertEquals(manifest.id, 'file:///Users/alice/Downloads/my%20wiki.html');
+	assertEquals(manifest.start_url, 'file:///Users/alice/Downloads/my%20wiki.html');
+	assertEquals(manifest.scope, 'file:///Users/alice/Downloads/');
+	assert(link.href.startsWith('data:application/manifest+json;charset=utf-8,'));
+});
+
 Deno.test('P0-6 & P1-1 & P1-2: sw.js scopes cache per tenant, bypasses bootstrap.json, strips ?token=, and drops OPTIONS', async () => {
 	interface SwEvent {
 		waitUntil?: (p: Promise<unknown>) => void;
